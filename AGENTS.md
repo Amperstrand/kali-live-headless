@@ -3,6 +3,17 @@
 Operational truth for agents working this repo. The README covers what the
 project *is*; this file covers how to work on it safely and what to watch.
 
+## No self-hosted CI (owner decision, 2026-12-04)
+
+There are **no self-hosted runners**: the `legion-vm` fleet was removed and
+`gate (self-hosted)` in `ci.yml` runs on `workflow_dispatch` only. Nothing on our
+hardware starts, polls for or executes CI jobs. Do not install, re-register,
+restart, repair or "restore" a runner — not to fix a red run, not to get the gate
+green. `tools/github-runner-install.sh`, rule 40 below and the runner chapters of
+`docs/` are history, not a procedure. Tests that need our hardware are run by
+hand. Any CI that ever runs on our hardware again must be **manually approved AND
+manually triggered**.
+
 ## Architecture rule (the one that matters)
 
 This repo is a **thin overlay on the official upstream**

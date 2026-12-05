@@ -69,8 +69,10 @@ jobs:
 
   gate-selfhosted:
     name: gate (self-hosted)
-    # Never run untrusted fork code on a persistent runner.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # Manual trigger only (owner decision, 2026-12-04): there is no self-hosted
+    # runner, so a push or PR must not queue this gate. CI on our hardware must be
+    # manually approved AND manually triggered.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: [self-hosted, legion-vm]
     timeout-minutes: 30
     steps:
