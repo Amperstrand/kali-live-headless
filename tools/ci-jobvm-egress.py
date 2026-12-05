@@ -32,6 +32,7 @@ import argparse
 import asyncio
 import fnmatch
 import ipaddress
+import re
 import socket
 import os
 import sys
@@ -132,16 +133,52 @@ def split_hostport(text, default_port):
 
 
 async def read_head(reader):
-    """Read request line + headers up to the blank line; return the raw bytes."""
+    """Read request line + headers up to the blank line.
+
+    Returns (head, extra), or (None, b"") when the client gives up or the
+    head is too large. `extra` is whatever was read beyond the blank line:
+    the start of a TLS handshake after CONNECT, or of a request body. It
+    belongs to the tunnel and must be forwarded — it used to be dropped,
+    which stalls any client that does not wait for the reply first
+    (independent review, 2026-12-05).
+    """
     head = b""
-    while b"\r\n\r\n" not in head and b"\n\n" not in head:
+    while True:
+        ends = []
+        i = head.find(b"\r\n\r\n")
+        if i >= 0:
+            ends.append(i + 4)
+        j = head.find(b"\n\n")
+        if j >= 0:
+            ends.append(j + 2)
+        if ends:
+            end = min(ends)
+            return head[:end], head[end:]
         chunk = await reader.read(4096)
         if not chunk:
-            return None
+            return None, b""
         head += chunk
         if len(head) > MAX_HEADER_BYTES:
-            return None
-    return head
+            return None, b""
+
+
+def strip_proxy_headers(block):
+    """Drop Proxy-* headers (line endings preserved): they are addressed to
+    the proxy, not to the origin, and have no business travelling on."""
+    keep = []
+    for line in re.split(b"(?<=\n)", block):
+        if line.split(b":", 1)[0].strip().lower().startswith(b"proxy-"):
+            continue
+        keep.append(line)
+    return b"".join(keep)
+
+
+def printable(text):
+    """A log field must not carry control characters (a request line can)."""
+    return "".join(c if 32 <= ord(c) < 127 else "?" for c in str(text))
+
+
+NAT64_NETWORKS = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
 
 
 def public_sockaddrs(infos):
@@ -156,6 +193,10 @@ def public_sockaddrs(infos):
     kept = []
     for family, _stype, _proto, _canon, sockaddr in infos:
         ip = ipaddress.ip_address(sockaddr[0])
+        # The standard library (3.12 here) calls the NAT64 translation prefixes
+        # global; an address behind one can be anything. They are not candidates.
+        if ip.version == 6 and any(ip in net for net in NAT64_NETWORKS):
+            continue
         if ip.is_global and not ip.is_multicast and not ip.is_reserved:
             kept.append((family, sockaddr))
     return kept
@@ -215,14 +256,14 @@ class Proxy:
 
     def record(self, verdict, host, port, note=""):
         line = "%s %s %s:%s%s\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), verdict,
-                                     host, port, (" " + note) if note else "")
+                                     printable(host), printable(port), (" " + printable(note)) if note else "")
         self.log_fh.write(line)
         self.log_fh.flush()
 
     async def handle(self, creader, cwriter):
         peer = cwriter.get_extra_info("peername")
         try:
-            head = await asyncio.wait_for(read_head(creader), timeout=30)
+            head, extra = await asyncio.wait_for(read_head(creader), timeout=30)
             if head is None:
                 self.record("DENY", "?", "?", "no request head from %s" % (peer,))
                 return
@@ -262,11 +303,15 @@ class Proxy:
             if kind == "connect":
                 cwriter.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
                 await cwriter.drain()
+                if extra:
+                    swriter.write(extra)          # already read from the client: pass it on
+                    await swriter.drain()
             else:
                 # origin-form request line with the path from the absolute URI
                 method = line.split()[0]
                 rest = head.split(b"\r\n", 1)[1] if b"\r\n" in head else head.split(b"\n", 1)[1]
-                swriter.write(method.encode("latin-1") + b" " + path.encode("latin-1") + b" HTTP/1.1\r\n" + rest)
+                swriter.write(method.encode("latin-1") + b" " + path.encode("latin-1") + b" HTTP/1.1\r\n"
+                              + strip_proxy_headers(rest) + extra)
                 await swriter.drain()
             await asyncio.gather(pipe(creader, swriter), pipe(sreader, cwriter))
         except (ConnectionError, TimeoutError, OSError):
@@ -320,7 +365,139 @@ def self_test():
         got = len(public_sockaddrs(infos(*addrs)))
         if got != want:
             raise SystemExit(f"ci-jobvm-egress: self-test: public_sockaddrs({addrs}) kept {got}, want {want}")
-    print("ci-jobvm-egress: self-test: %d address-filter cases" % 11)
+    nat64 = "64:ff9b::a9fe:a9fe"           # the well-known NAT64 prefix in front of 169.254.169.254
+    if public_sockaddrs(infos(nat64)):
+        raise SystemExit("ci-jobvm-egress: self-test: a NAT64-translated address was kept")
+    print("ci-jobvm-egress: self-test: %d address-filter cases" % 12)
+    # An independent review's corpus (2026-12-05): every line must be refused,
+    # by the allowlist's label-boundary match, before anything is resolved.
+    refused = [
+        "CONNECT github.com.evil.example:443 HTTP/1.1", "CONNECT evil.example@github.com:443 HTTP/1.1",
+        "CONNECT github.com@evil.example:443 HTTP/1.1", "CONNECT github.com.:443 HTTP/1.1",
+        "CONNECT [::ffff:127.0.0.1]:443 HTTP/1.1", "CONNECT [64:ff9b::a9fe:a9fe]:80 HTTP/1.1",
+        "CONNECT 2852039166:80 HTTP/1.1", "CONNECT 0x7f.1:80 HTTP/1.1", "CONNECT 0177.0.0.1:80 HTTP/1.1",  # leak-ok: octal for 127.0.0.1, an adversarial request-line fixture
+        "CONNECT 127.1:80 HTTP/1.1", "GET http://user@deb.debian.org/ HTTP/1.1",
+        "GET http://evil.example@deb.debian.org/ HTTP/1.1", "GET http://deb.debian.org@evil.example/ HTTP/1.1",
+        "GET http://[::1]/ HTTP/1.1",
+    ]
+    for line in refused:
+        kind, host, port, _path = parse_target(line)
+        if kind is not None and allowed(host, port, entries):
+            raise SystemExit(f"ci-jobvm-egress: self-test: {line!r} passed the allowlist as {host!r}")
+    print("ci-jobvm-egress: self-test: %d adversarial request lines refused" % len(refused))
+    # The real handler, against a local server standing in for the origin:
+    # bytes read past the head must travel on, Proxy-* headers must not, and
+    # a control character in a request line must not reach the log.
+    import io
+    import threading
+
+    received, port, ready = [], [], threading.Event()
+
+    def serve():
+        """One origin: accepts one connection, keeps what it was sent."""
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        port.append(srv.getsockname()[1])
+        srv.listen(1)
+        srv.settimeout(10)
+        ready.set()
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            srv.close()
+            return
+        conn.settimeout(10)
+        data = b""
+        try:
+            while True:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        except OSError:
+            pass
+        conn.close()
+        srv.close()
+        received.append(data)
+
+    class Client:
+        """What handle() needs from the client's writer: collect, never block."""
+
+        def __init__(self):
+            self.out = b""
+
+        def get_extra_info(self, name):
+            return ("127.0.0.1", 1)
+
+        def write(self, data):
+            self.out += data
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            pass
+
+    async def exchange(request, entries):
+        """One request through Proxy.handle: (what the origin received, what
+        the client was sent, what was logged). The origin is started only
+        when the handler tries to connect — a request denied before that
+        needs no server."""
+        global resolve_public, open_outbound
+        received.clear()
+        port.clear()
+        ready.clear()
+
+        async def fake_outbound(candidates, port_, timeout):
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            while not ready.wait(0.01):
+                await asyncio.sleep(0)
+            reader, writer = await asyncio.open_connection("127.0.0.1", port[0])
+            threads.append(thread)
+            return reader, writer
+
+        threads = []
+        saved = resolve_public, open_outbound
+        resolve_public = lambda host, port_, timeout: asyncio.sleep(0, result=[(socket.AF_INET, ("127.0.0.1", port_))])
+        open_outbound = fake_outbound
+        try:
+            log = io.StringIO()
+            reader = asyncio.StreamReader()
+            reader.feed_data(request)
+            reader.feed_eof()
+            client = Client()
+            await Proxy(entries, log, 5).handle(reader, client)
+        finally:
+            resolve_public, open_outbound = saved
+        for thread in threads:
+            thread.join(10)
+        return (received[-1] if received else b""), client.out, log.getvalue()
+
+    async def handler_checks():
+        def need(cond, what):
+            if not cond:
+                raise SystemExit("ci-jobvm-egress: self-test: " + what)
+
+        # CONNECT, with the client's first bytes already behind the head
+        got, out, _log = await exchange(b"CONNECT github.com:443 HTTP/1.1\r\n\r\nCLIENT-HELLO",
+                                        [("github.com", None)])
+        need(out.startswith(b"HTTP/1.1 200"), "CONNECT was not established")
+        need(got == b"CLIENT-HELLO", "bytes read past a CONNECT head did not travel on: %r" % got)
+        # plain HTTP: Proxy-* headers do not travel, the body does
+        got, out, _log = await exchange(
+            b"POST http://deb.debian.org/x HTTP/1.1\r\nHost: deb.debian.org\r\nProxy-Connection: keep-alive\r\n"
+            b"Content-Length: 5\r\n\r\nabcde", [("deb.debian.org", 80)])
+        need(got == b"POST /x HTTP/1.1\r\nHost: deb.debian.org\r\nContent-Length: 5\r\n\r\nabcde",
+             "the origin received %r" % got)
+        # a control character in a request line does not reach the log
+        got, out, log = await exchange(b"GET http://deb\x1b[2J.debian.org/ HTTP/1.1\r\n\r\n",
+                                       [("deb.debian.org", 80)])
+        need("\x1b" not in log and "DENY" in log, "a control character reached the log: %r" % log)
+
+    asyncio.run(handler_checks())
+    print("ci-jobvm-egress: self-test: bytes past the head travel on; Proxy-* headers do not; "
+          "the log carries no control characters")
     for line in ("GET /index.html HTTP/1.1", "GET https://github.com/ HTTP/1.1", "CONNECT bad:x HTTP/1.1",
                  "CONNECT [::1]:99999 HTTP/1.1", "GARBAGE", "CONNECT a:1 b c HTTP/1.1"):
         if parse_target(line)[0] is not None:

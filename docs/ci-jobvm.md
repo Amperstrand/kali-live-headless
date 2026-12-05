@@ -231,6 +231,22 @@ but its logs were never stored: the runner's upload to the results storage
 was refused 40 times. The proxy log names every refused host; the self-test
 pins the hosts a runner needs, so a removed line fails `--self-test`.
 
+An independent review (2026-12-05) read the proxy and found three real
+defects — all fixed, with tests that failed first: bytes read past a
+request head were dropped (a client that sends data right after
+`CONNECT`, or the start of a request body, stalled); `Proxy-*` headers
+travelled on to the origin; a control character in a request line reached
+the log. Its corpus of fourteen adversarial request lines — odd address
+notations, `@` in authorities, a trailing dot, IPv4-mapped and NAT64
+addresses — was already refused by the allowlist's label-boundary match,
+and is now part of `--self-test`. One gap it exposed: the standard library
+calls the NAT64 translation prefixes globally reachable; they are excluded
+from candidates explicitly now.
+
+QEMU runs with a seccomp filter on its system calls, with memory merging
+switched off and guest memory kept out of core dumps (2026-12-05; the
+verification boot and the dry run pass under it).
+
 Adding a host is a decision: every entry is a way for untrusted code to talk
 out. Do it per project and per factory run — `CI_JOBVM_ALLOWLIST`, a copy of
 this list with the additions (section 3) — not in the default list.
@@ -296,6 +312,31 @@ registration, deny-by-default egress with a log.
   version 63 days after a newer release. Rebuild the image (bump the profile).
 - `config.sh --check` is not a check in runner 2.338.2 (it is the interactive
   setup); the tools do not call it.
+- A repository's own `rust-toolchain.toml` outranks the image's default
+  toolchain, and the image does not read it: a pull request that adds or
+  changes that file runs a toolchain `image verify` never saw (review,
+  2026-12-05). The profile should take the version from the repository, and
+  the job should assert that the active toolchain is the image's.
+- The manifest is not yet every input: `cargo install` pins no `--version`,
+  apt versions are not recorded, and the crates cache follows a branch name.
+- The runner's own `_diag` logs die with the VM; the serial console and
+  GitHub's job log are all that remains of a failed job.
+- Proxy log lines carry no VM identity (one proxy per factory run).
+- The allowlist entry `productionresultssa*.blob.core.windows.net` names a
+  namespace anyone may create a storage account in (review; not verified).
+  Narrow it to the accounts actually seen, and extend it from the proxy's
+  log when GitHub moves.
+- The default display device stays in the guest: with `-nodefaults` or
+  `-vga none` the cloud image does not come up (bisected 2026-12-05; cause
+  not investigated).
+- A VM that has to go is terminated, not asked: an idle guest that is asked
+  through the monitor does not shut down within a minute (the request
+  reaches QEMU; the guest stalls while its start-up script is still
+  running). Measured 2026-12-05; the stall itself is not explained.
+- The host has nested virtualisation enabled, so a guest can run VMs inside
+  the VM. Other lanes may need it; the owner decides. Not changed.
+- The factory's calls to GitHub run as root — it must be root for the
+  namespace and QEMU setup.
 
 ## 10. Hardware through labgrid (design — not built, not verified on hardware)
 
@@ -353,9 +394,25 @@ broker must therefore be tested for the crash case, not trusted.)
 | USB (`USBDevice`) | QEMU USB passthrough of exactly the named devices | the unprivileged QEMU must be given access to those nodes, without disturbing the exporter's own udev rules — unverified |
 | power (`NetworkPowerPort`) | not passed: stays with the broker | whether a job needs to switch power at all |
 
-**What has to be proven before this exists** (hardware, by hand): USB
-passthrough under an unprivileged QEMU; coexistence with labgrid's udev
-rules and the exporter; behaviour across a device reset inside the VM.
+**A lent board is a hostile USB device.** Job code that can reflash a board
+can make it re-enumerate as anything, and whichever kernel enumerates it is
+then attacked by it — USB2Shell (CVE-2026-98232, disclosed 2026-12) gets
+root from a crafted USB device on an unpatched Linux. So a board must never
+hang off the VM host's own USB stack: not through `usb-host`, not exported
+from it by USB/IP, not on a machine that holds credentials. Two shapes are
+safe. A **separate device host** — a labgrid exporter on its own small
+machine, which the job reaches only over the network: serial and power
+through the broker, USB by USB/IP *from the device host into the VM*, so
+that only the guest kernel and the device host ever see the device. Or a
+**whole USB controller passed to the VM by VFIO** (needs IOMMU, and a
+controller per concurrent job). The table above says what the VM receives;
+it does not say the host may touch the device. After every lease, a health
+check; a place that fails it is quarantined until a person looks (the LAVA
+and Twister pattern).
+
+**What has to be proven before this exists** (hardware, by hand): USB/IP
+from a device host into the VM, or VFIO of a controller; coexistence with
+labgrid's exporter; behaviour across a device reset.
 
 **What can be built and tested first, with no hardware:** the broker's
 logic against a stand-in for `labgrid-client` — FIFO order; a place held

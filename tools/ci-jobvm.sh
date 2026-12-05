@@ -420,22 +420,27 @@ start_vm() {
         umask 022
         qemu-img create -q -f qcow2 -b "$IMAGE" -F qcow2 disk.qcow2 "${DISK_GB}G"
         : > serial.log
-        exec qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp "$SMP" -m "$MEM" \
+        # The guest is untrusted: no memory merging with other VMs, no guest
+        # memory in a core dump, and a seccomp filter on the system calls QEMU
+        # makes itself (spawning the guestfwd helper stays allowed). NOT used:
+        # -nodefaults and -vga none — with either the cloud image does not
+        # come up (bisected 2026-12-05 on diagnostic boots; cause not
+        # investigated), so the default display device stays.
+        exec qemu-system-x86_64 -machine q35,accel=kvm,mem-merge=off,dump-guest-core=off -cpu host -smp "$SMP" -m "$MEM" \
             -drive file=disk.qcow2,if=virtio,format=qcow2,discard=unmap \
             -drive file=seed.iso,if=virtio,media=cdrom,format=raw,readonly=on \
             -nic "$nic" \
+            -sandbox on \
             -display none -no-reboot -serial file:serial.log \
             -monitor unix:monitor.sock,server,nowait' &
     QEMU_PID=$!
     echo "$QEMU_PID" > "$1/qemu.pid"
 }
 
-poweroff_vm() { [ -S "$1/monitor.sock" ] && { printf 'system_poweroff\n' | socat - "UNIX-CONNECT:$1/monitor.sock" >/dev/null 2>&1 || true; }; }
-
 wait_vm() {
     # $1 = job dir. Echo the milestones; return when QEMU has exited. A VM that
-    # overstays (no job within the idle timeout, or past its watchdog) is asked
-    # once to power off and killed once if it does not within 60 s.
+    # overstays (no job within the idle timeout, or past its watchdog) is
+    # terminated, and killed if it has not exited 30 s later.
     local dir=$1 pid=$QEMU_PID start now total seen=0
     local watchdog=${VM_WATCHDOG:-$JOB_TIMEOUT} stop_at=0 reason=
     start=$(date +%s)
@@ -458,13 +463,19 @@ wait_vm() {
                 reason="VM watchdog (${watchdog} s)"
             fi
             if [ -n "$reason" ]; then
+                # Terminated, not asked. Its disk is a tmpfs layer that is
+                # deleted either way, and an idle guest that is asked through
+                # the monitor does not shut down within a minute (2026-12-05,
+                # measured: the request reaches QEMU, the guest starts to shut
+                # down and stalls while its start-up script is still running).
+                # A VM that has run its job powers off by itself.
                 log "removing the job VM: $reason"
-                poweroff_vm "$dir"
-                stop_at=$((now + 60))
+                kill "$pid" 2>/dev/null || true
+                stop_at=$((now + 30))
             fi
         elif [ "$now" -ge "$stop_at" ]; then
-            log "VM did not power off within 60 s — killing it"
-            kill "$pid" 2>/dev/null || true
+            log "VM did not exit within 30 s of being terminated — killing it"
+            kill -9 "$pid" 2>/dev/null || true
             stop_at=$((now + 30))
         fi
         sleep 2
@@ -606,12 +617,16 @@ cmd_run() {
             IMAGE=$pick
             log "image for $REPO_SLUG: $(basename "$IMAGE"), built $(man_get "${IMAGE%.qcow2}.manifest" built)"
         else
-            log "note: no image is built for $REPO_SLUG — using the newest project image, $(basename "$(readlink -f "$GOLDEN")")"
+            # No fallback to "the newest image": with several projects on a
+            # host that is another project's toolchain (independent review,
+            # 2026-12-05: this failed open).
+            die "no image is built for $REPO_SLUG. Build one — tools/ci-jobvm.sh image build --profile tools/ci-jobvm-profiles/<project>.sh, with PROFILE_PROJECT_URL naming the repository — or name one with --image"
         fi
     fi
     IMAGE=${IMAGE:-$GOLDEN}
     [ -r "$IMAGE" ] || { printf 'ci-jobvm: no image at %s (tools/ci-jobvm.sh image build --profile ...)\n' "$IMAGE" >&2; exit 3; }
     check_image_chain "$IMAGE"
+    runner_eol_check "$IMAGE"
     # The registration credential. A token limited to this one repository is
     # the right one (CI_JOBVM_GH_TOKEN, or _FILE: fine-grained, Administration
     # write, one repository). Without it the factory uses whatever gh is logged
@@ -659,7 +674,9 @@ cmd_run() {
         CUR_ID=
         if grep -q 'Running job:' "$STORE/logs/$id-serial.log"; then
             done=$((done + 1))
-            log "job $done/$JOBS done: $(grep -oE 'Job [^ ]+ completed with result: [A-Za-z]+' "$STORE/logs/$id-serial.log" | tail -1); VM wall ${VM_WALL:-?} s; layer deleted"
+            # The result line the runner prints to its own log is not on the
+            # console; what the guest reports is the runner's exit code.
+            log "job $done/$JOBS done: $(grep -a -oE 'Job [^ ]+ completed with result: [A-Za-z]+' "$STORE/logs/$id-serial.log" | tail -1)$(grep -a -oE 'runner exited rc=[0-9]+' "$STORE/logs/$id-serial.log" | tail -1); VM wall ${VM_WALL:-?} s; layer deleted"
         else
             log "VM $id ended without running a job (wall ${VM_WALL:-?} s); layer deleted"
         fi
@@ -986,6 +1003,22 @@ check_image_chain() {
         || die "$(basename "$img") was built on a different core image (built on ${want:0:12}…, the core is now ${have:0:12}…) — rebuild it: tools/ci-jobvm.sh image build --profile tools/ci-jobvm-profiles/$(man_get "$m" profile).sh"
     qemu-img info --backing-chain "$img" 2>/dev/null | grep -q "backing file: $CORE_IMAGE" \
         || die "$(basename "$img") does not sit on $CORE_IMAGE — rebuild it"
+}
+
+runner_eol_check() {
+    # $1 = image. GitHub stops assigning jobs to a runner version some time
+    # after a newer release, and publishes the dates per version. A factory
+    # whose runner is near its end says so before the first job, and refuses
+    # inside the last two weeks. An unreadable answer is reported, not fatal.
+    local v at left
+    v=$(man_get "$(readlink -f "$1" | sed 's/\.qcow2$//').manifest" runner_version)
+    [ -n "$v" ] || return 0
+    at=$(gh api "repos/$REPO_SLUG/actions/runners/deprecations/$v" --jq '.runtime_deprecates_at // empty' 2>/dev/null) \
+        || { log "note: could not read GitHub's end-of-life dates for runner $v"; return 0; }
+    [ -n "$at" ] || { log "runner $v: GitHub has announced no end-of-life date for it"; return 0; }
+    left=$(( ( $(date -u -d "$at" +%s) - $(date -u +%s) ) / 86400 ))
+    [ "$left" -ge 14 ] || die "runner $v is retired on $at ($left days left): rebuild the images with a newer runner (bump the core profile)"
+    log "note: runner $v is retired on $at ($left days left) — plan to rebuild the images"
 }
 
 image_for_repo() {
