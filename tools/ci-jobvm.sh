@@ -482,8 +482,12 @@ for host, port in (("github.com", 443), ("api.github.com", 443), ("codeload.gith
                    ("pipelinesghubeus23.actions.githubusercontent.com", 443), ("objects.githubusercontent.com", 443),
                    ("raw.githubusercontent.com", 443), ("deb.debian.org", 80), ("deb.debian.org", 443),
                    ("static.rust-lang.org", 443), ("index.crates.io", 443), ("static.crates.io", 443),
-                   ("sh.rustup.rs", 443), ("static.rustup.rs", 443)):
+                   ("sh.rustup.rs", 443), ("static.rustup.rs", 443),
+                   ("results-receiver.actions.githubusercontent.com", 443),
+                   ("productionresultssa10.blob.core.windows.net", 443)):
     assert m.allowed(host, port, e), (host, port)
+for host, port in (("anyonesaccount.blob.core.windows.net", 443), ("codeload.github.com.evil.net", 443)):
+    assert not m.allowed(host, port, e), host
 for host, port in (("192.168.13.208", 80), ("example.com", 443), ("169.254.169.254", 80)):
     assert not m.allowed(host, port, e), host
 print("ci-jobvm: self-test: allowlist %s ok (%d entries)" % (sys.argv[2].split("/")[-1], len(e)))

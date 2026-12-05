@@ -19,7 +19,9 @@ Usage:
   --allow FILE   one entry per line, `suffix` or `suffix:port`, `#` comments.
                  A destination matches when its host name equals the suffix or
                  ends with `.` + suffix, and the port matches (any of the
-                 default ports 80/443 when the entry has none).
+                 default ports 80/443 when the entry has none). An entry with
+                 a `*` is a glob matched against the whole host name instead
+                 (for an account family that must not become a whole domain).
   --log FILE     append one line per decision (default: stderr)
   --self-test    check the allowlist logic and the protocol handling without
                  any network.
@@ -28,6 +30,7 @@ Exit codes: 0 ok; 1 failure; 2 usage.
 """
 import argparse
 import asyncio
+import fnmatch
 import os
 import sys
 import time
@@ -56,11 +59,18 @@ def load_allowlist(path):
     return entries
 
 
+def host_matches(host, suffix):
+    """`host` equals `suffix`, is a subdomain of it, or matches it as a glob."""
+    if "*" in suffix:
+        return fnmatch.fnmatchcase(host, suffix)
+    return host == suffix or host.endswith("." + suffix)
+
+
 def allowed(host, port, entries):
     """True when (host, port) matches an allowlist entry."""
     host = (host or "").lower().strip("[]")
     for suffix, eport in entries:
-        if host != suffix and not host.endswith("." + suffix):
+        if not host_matches(host, suffix):
             continue
         if eport is None:
             if port in DEFAULT_PORTS:
@@ -210,8 +220,14 @@ class Proxy:
 
 
 def self_test():
-    entries = [("github.com", None), ("deb.debian.org", 80), ("api.github.com", 443), ("exact.org", 8443)]
+    entries = [("github.com", None), ("deb.debian.org", 80), ("api.github.com", 443), ("exact.org", 8443),
+               ("productionresultssa*.blob.core.windows.net", None)]
     cases = [
+        ("productionresultssa10.blob.core.windows.net", 443, True),
+        ("productionresultssa1.blob.core.windows.net", 80, True),
+        ("productionresultssa10.blob.core.windows.net.evil.net", 443, False),
+        ("evilproductionresultssa10.blob.core.windows.net", 443, False),
+        ("someoneelsesaccount.blob.core.windows.net", 443, False),
         ("github.com", 443, True), ("github.com", 80, True), ("GITHUB.COM", 443, True),
         ("api.github.com", 443, True), ("raw.githubusercontent.com", 443, False),
         ("evilgithub.com", 443, False), ("github.com.evil.net", 443, False),

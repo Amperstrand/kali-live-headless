@@ -6,10 +6,19 @@
 # proxy, which resolves the name on the host. Add hosts only when a job
 # proves it needs them — every entry is a way for untrusted code to talk out.
 
-# GitHub: Actions control plane (api, pipelines, results, artifact cache, token),
-# checkouts (github.com, codeload), release/blob storage (objects, raw).
+# GitHub, by function (Self-hosted runners reference, "Accessible domains by
+# function"): the two suffixes cover essential operations (github.com,
+# api.github.com, *.actions.githubusercontent.com), action downloads
+# (codeload.github.com), results-receiver, runner updates, release assets.
 github.com
 githubusercontent.com
+# Job logs, summaries, artifacts and caches are stored in Azure Blob Storage.
+# GitHub documents the wildcard `*.blob.core.windows.net` — every storage
+# account in Azure. Allowed here instead: the one account family seen on the
+# wire (runner 2.338.2, 2026-12-05: productionresultssa10, 40 attempts in one
+# job; refused then, so that job's logs were never stored). If logs go missing
+# again, the proxy log names the new account: add it here, by name.
+productionresultssa*.blob.core.windows.net
 
 # Debian packages (the guest image and apt in jobs).
 deb.debian.org:80
