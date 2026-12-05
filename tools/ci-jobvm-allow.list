@@ -1,0 +1,23 @@
+# Default egress allowlist for a job VM (tools/ci-jobvm-egress.py).
+# A line `suffix` allows the host and every subdomain on ports 80 and 443;
+# `suffix:port` narrows it. Everything else is denied and logged.
+#
+# A job VM needs no name resolution of its own: connections go through the
+# proxy, which resolves the name on the host. Add hosts only when a job
+# proves it needs them — every entry is a way for untrusted code to talk out.
+
+# GitHub: Actions control plane (api, pipelines, results, artifact cache, token),
+# checkouts (github.com, codeload), release/blob storage (objects, raw).
+github.com
+githubusercontent.com
+
+# Debian packages (the guest image and apt in jobs).
+deb.debian.org:80
+deb.debian.org:443
+
+# Rust: rustup (sh. and static.), toolchains, crates (index. and static.).
+rustup.rs
+static.rust-lang.org
+crates.io
+
+# JavaScript/Python/ESP hosts are NOT listed by default: add them per project.

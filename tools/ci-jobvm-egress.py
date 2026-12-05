@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""ci-jobvm-egress — the ONLY way out of a job VM.
+
+A job VM runs on QEMU user networking in restricted mode (restrict=on): it can
+reach NOTHING — not the host, not the site LAN, not the internet (measured
+2026-12-05: even a connection to a public IP address fails). The one exception
+is this proxy, wired in with QEMU's guestfwd: the VM sends it HTTP CONNECT
+(for https) or absolute-URI HTTP (for http) requests, the proxy checks the
+destination against an allowlist and, only then, connects from the host.
+
+So the VM's egress is deny-by-default with a record of every decision, and the
+host's own firewall, routes and NAT are not touched at all.
+
+Usage:
+  tools/ci-jobvm-egress.py --listen 127.0.0.1:3128 --allow FILE [--log FILE]
+                           [--connect-timeout 20]
+  tools/ci-jobvm-egress.py --self-test
+
+  --allow FILE   one entry per line, `suffix` or `suffix:port`, `#` comments.
+                 A destination matches when its host name equals the suffix or
+                 ends with `.` + suffix, and the port matches (any of the
+                 default ports 80/443 when the entry has none).
+  --log FILE     append one line per decision (default: stderr)
+  --self-test    check the allowlist logic and the protocol handling without
+                 any network.
+
+Exit codes: 0 ok; 1 failure; 2 usage.
+"""
+import argparse
+import asyncio
+import os
+import sys
+import time
+
+DEFAULT_PORTS = (80, 443)
+MAX_HEADER_BYTES = 16384
+
+
+def load_allowlist(path):
+    """Return [(suffix, port-or-None), ...] from the allowlist file."""
+    entries = []
+    with open(path, encoding="utf-8") as fh:
+        for n, line in enumerate(fh, 1):
+            text = line.split("#", 1)[0].strip().lower()
+            if not text:
+                continue
+            host, sep, port = text.rpartition(":")
+            if sep:
+                if not port.isdigit():
+                    raise SystemExit(f"ci-jobvm-egress: {path}:{n}: bad port in {text!r}")
+                entries.append((host, int(port)))
+            else:
+                entries.append((text, None))
+    if not entries:
+        raise SystemExit(f"ci-jobvm-egress: {path}: no allowlist entries")
+    return entries
+
+
+def allowed(host, port, entries):
+    """True when (host, port) matches an allowlist entry."""
+    host = (host or "").lower().strip("[]")
+    for suffix, eport in entries:
+        if host != suffix and not host.endswith("." + suffix):
+            continue
+        if eport is None:
+            if port in DEFAULT_PORTS:
+                return True
+        elif port == eport:
+            return True
+    return False
+
+
+def parse_target(line):
+    """Parse a request line.
+
+    Returns (kind, host, port, rest) with kind in {"connect", "absolute"} for a
+    request the proxy can serve, or (None, reason, None, None).
+    """
+    parts = line.split()
+    if len(parts) != 3:
+        return None, "malformed request line", None, None
+    method, target, _version = parts
+    if method.upper() == "CONNECT":
+        host, port = split_hostport(target, default_port=443)
+        if host is None:
+            return None, "bad CONNECT target", None, None
+        return "connect", host, port, None
+    if "://" in target:
+        scheme, _, rest = target.partition("://")
+        if scheme.lower() not in ("http", "https"):
+            return None, f"scheme {scheme!r} not proxied", None, None
+        authority, slash, path = rest.partition("/")
+        if scheme.lower() == "https":
+            # absolute-URI https cannot be relayed as plain HTTP: require CONNECT
+            return None, "https needs CONNECT", None, None
+        host, port = split_hostport(authority, default_port=80)
+        if host is None:
+            return None, "bad absolute-URI authority", None, None
+        return "absolute", host, port, "/" + path if slash else "/"
+    return None, "not a proxy request (origin-form target)", None, None
+
+
+def split_hostport(text, default_port):
+    """Split `host:port`, `[v6]:port` or a bare host; (None, None) when bad."""
+    text = text.strip()
+    if text.startswith("["):
+        host, _, rest = text[1:].partition("]")
+        if not rest.startswith(":"):
+            return None, None
+        port = rest[1:]
+    elif text.count(":") == 1:
+        host, port = text.split(":")
+    elif ":" in text:
+        return None, None  # bare IPv6 without brackets: not supported
+    else:
+        host, port = text, str(default_port)
+    if not host or not port.isdigit() or not 0 < int(port) < 65536:
+        return None, None
+    return host, int(port)
+
+
+async def read_head(reader):
+    """Read request line + headers up to the blank line; return the raw bytes."""
+    head = b""
+    while b"\r\n\r\n" not in head and b"\n\n" not in head:
+        chunk = await reader.read(4096)
+        if not chunk:
+            return None
+        head += chunk
+        if len(head) > MAX_HEADER_BYTES:
+            return None
+    return head
+
+
+async def pipe(reader, writer):
+    try:
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                break
+            writer.write(data)
+            await writer.drain()
+    except (ConnectionError, TimeoutError, OSError):
+        pass
+    finally:
+        try:
+            writer.close()
+        except (ConnectionError, OSError):
+            pass
+
+
+class Proxy:
+    def __init__(self, entries, log_fh, connect_timeout):
+        self.entries = entries
+        self.log_fh = log_fh
+        self.connect_timeout = connect_timeout
+
+    def record(self, verdict, host, port, note=""):
+        line = "%s %s %s:%s%s\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), verdict,
+                                     host, port, (" " + note) if note else "")
+        self.log_fh.write(line)
+        self.log_fh.flush()
+
+    async def handle(self, creader, cwriter):
+        peer = cwriter.get_extra_info("peername")
+        try:
+            head = await asyncio.wait_for(read_head(creader), timeout=30)
+            if head is None:
+                self.record("DENY", "?", "?", "no request head from %s" % (peer,))
+                return
+            line = head.split(b"\r\n", 1)[0].split(b"\n", 1)[0].decode("latin-1")
+            kind, host, port, path = parse_target(line)
+            if kind is None:
+                self.record("DENY", "?", "?", host)   # host holds the reason
+                cwriter.write(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                await cwriter.drain()
+                return
+            if not allowed(host, port, self.entries):
+                self.record("DENY", host, port, "not on the allowlist")
+                cwriter.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n"
+                              b"\r\n")
+                await cwriter.drain()
+                return
+            try:
+                sreader, swriter = await asyncio.wait_for(
+                    asyncio.open_connection(host, port), timeout=self.connect_timeout)
+            except (OSError, TimeoutError) as exc:
+                self.record("FAIL", host, port, "connect from the host: %s" % exc.__class__.__name__)
+                cwriter.write(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                await cwriter.drain()
+                return
+            self.record("ALLOW", host, port, kind)
+            if kind == "connect":
+                cwriter.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                await cwriter.drain()
+            else:
+                # origin-form request line with the path from the absolute URI
+                method = line.split()[0]
+                rest = head.split(b"\r\n", 1)[1] if b"\r\n" in head else head.split(b"\n", 1)[1]
+                swriter.write(method.encode("latin-1") + b" " + path.encode("latin-1") + b" HTTP/1.1\r\n" + rest)
+                await swriter.drain()
+            await asyncio.gather(pipe(creader, swriter), pipe(sreader, cwriter))
+        except (ConnectionError, TimeoutError, OSError):
+            pass
+        finally:
+            try:
+                cwriter.close()
+            except (ConnectionError, OSError):
+                pass
+
+
+def self_test():
+    entries = [("github.com", None), ("deb.debian.org", 80), ("api.github.com", 443), ("exact.org", 8443)]
+    cases = [
+        ("github.com", 443, True), ("github.com", 80, True), ("GITHUB.COM", 443, True),
+        ("api.github.com", 443, True), ("raw.githubusercontent.com", 443, False),
+        ("evilgithub.com", 443, False), ("github.com.evil.net", 443, False),
+        ("deb.debian.org", 80, True), ("deb.debian.org", 443, False),
+        ("api.github.com", 8443, False), ("exact.org", 8443, True), ("exact.org", 443, False),
+        ("x.deb.debian.org", 80, True), ("", 443, False),
+    ]
+    for host, port, want in cases:
+        got = allowed(host, port, entries)
+        if got != want:
+            raise SystemExit(f"ci-jobvm-egress: self-test: allowed({host!r},{port}) = {got}, want {want}")
+    checks = [
+        ("CONNECT api.github.com:443 HTTP/1.1", ("connect", "api.github.com", 443, None)),
+        ("CONNECT github.com:80 HTTP/1.1", ("connect", "github.com", 80, None)),
+        ("GET http://deb.debian.org/debian/dists/trixie/InRelease HTTP/1.1",
+         ("absolute", "deb.debian.org", 80, "/debian/dists/trixie/InRelease")),
+        ("GET http://deb.debian.org:8080/ HTTP/1.1", ("absolute", "deb.debian.org", 8080, "/")),
+    ]
+    for line, want in checks:
+        got = parse_target(line)
+        if got != want:
+            raise SystemExit(f"ci-jobvm-egress: self-test: parse({line!r}) = {got}, want {want}")
+    for line in ("GET /index.html HTTP/1.1", "GET https://github.com/ HTTP/1.1", "CONNECT bad:x HTTP/1.1",
+                 "CONNECT [::1]:99999 HTTP/1.1", "GARBAGE", "CONNECT a:1 b c HTTP/1.1"):
+        if parse_target(line)[0] is not None:
+            raise SystemExit(f"ci-jobvm-egress: self-test: {line!r} must be refused")
+    print("ci-jobvm-egress: self-test ok (%d allowlist cases, %d request lines)" % (len(cases), len(checks) + 6))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(add_help=True, description=__doc__.split("\n\n", 1)[0])
+    ap.add_argument("--listen", default="127.0.0.1:3128", help="host:port on the HOST side (default 127.0.0.1:3128)")
+    ap.add_argument("--allow", help="allowlist file (required unless --self-test)")
+    ap.add_argument("--log", help="append decisions here (default: stderr)")
+    ap.add_argument("--connect-timeout", type=float, default=20.0)
+    ap.add_argument("--self-test", action="store_true")
+    args = ap.parse_args()
+    if args.self_test:
+        return self_test()
+    if not args.allow:
+        ap.error("--allow FILE is required")
+    entries = load_allowlist(args.allow)
+    log_fh = open(args.log, "a", encoding="utf-8") if args.log else sys.stderr
+    host, port = split_hostport(args.listen, default_port=None)
+    if host is None:
+        ap.error("--listen must be host:port")
+    proxy = Proxy(entries, log_fh, args.connect_timeout)
+
+    async def serve():
+        server = await asyncio.start_server(proxy.handle, host, port)
+        log_fh.write("ci-jobvm-egress: listening on %s:%d with %d allowlist entries\n" % (host, port, len(entries)))
+        log_fh.flush()
+        async with server:
+            await server.serve_forever()
+
+    try:
+        asyncio.run(serve())
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
