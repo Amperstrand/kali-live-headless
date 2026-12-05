@@ -1,7 +1,9 @@
 # CI in throwaway VMs — one VM per job (`tools/ci-jobvm.sh`)
 
-Status: **prototype, proven on one host (2026-12-05).** Not yet part of the
-stick image; the stick path is designed but not run (section 7).
+Status: **prototype, proven on one host (2026-12-05).** Every job so far ran
+in a VM that existed only for that job, with no way to reach the VM host or
+the site network, and left the internet only through the hub. Not yet part of
+the stick image; the stick path is designed but not run (section 8).
 
 ## 1. The model
 
@@ -26,10 +28,14 @@ What a job cannot do, by construction:
 | become root in the VM | the runner user is in no privileged group | `image verify`: `runner groups runner`, `sudo group 0` |
 | leave anything behind for the next job | layer and seed live in tmpfs and are deleted at exit; the one-time registration deregisters itself | after every job: 0 layers, 0 VMs, GitHub lists 0 runners |
 | use IPv6 | `ipv6=off` on the NIC | `ipv6 global addresses: 0` |
+| get a name on the allowlist to mean an address on the site network | the proxy resolves first, keeps public addresses only, and connects to an address it checked | `localhost` / `127.0.0.1` deliberately allowlisted: refused, "resolves to no public address" |
+| leave the VM host by any way but the hub | the proxy, the VM and the factory's own GitHub calls run in a network namespace whose only route is a WireGuard tunnel to the hub; the tool refuses to start unless, from inside, the internet reports the hub's address | from the namespace: the internet reports the hub; the site LAN, the hub itself, and every other tunnel on it are unreachable; with a wrong expected address the tool refuses to run |
+| run as root on the VM host | the proxy and QEMU run as the system user `ci-jobvm` (group `kvm`, nothing else); the golden image is read-only to it | `ps`: the VM runs as `ci-jobvm` |
 
 What it does **not** protect against: a bug in QEMU/KVM on the host (the
 usual VM-escape caveat), and whatever the allowlist permits. Keep the host
-worth compromising off the VM host, or accept the risk knowingly.
+worth compromising off the VM host, or accept the risk knowingly. The
+factory's registration token is whatever `gh` is logged in as.
 
 ## 2. Pieces
 
@@ -69,11 +75,15 @@ stick: a fine-grained token limited to the one repo, entered at boot
 
 ## 3. Runbook (prototype, QEMU directly on a host)
 
-Needs root (KVM, tmpfs), `qemu-system-x86_64`, `qemu-img`, `genisoimage`,
-`nc`, `socat`, `python3`, `gh` logged in as a repository admin. Disk: ~2 GB
-for base + golden; RAM: the VM's memory plus a little.
+Needs root (KVM, netns, tmpfs), `qemu-system-x86_64`, `qemu-img`,
+`genisoimage`, `nc`, `socat`, `setpriv`, `python3`, `wireguard-tools`,
+`curl`, `gh` logged in as a repository admin. Disk: ~2 GB for base +
+golden; RAM: the VM's memory plus a little.
 
 ```sh
+tools/ci-jobvm.sh install                                  # once: VM user, proxy, allowlist, store
+tools/ci-jobvm.sh net-up                                   # per boot, BY HAND: the CI tunnel
+tools/ci-jobvm.sh net-status                               # handshake + the address the internet sees
 tools/ci-jobvm.sh --self-test                              # no root, no VM
 tools/ci-jobvm.sh image base                               # once: download + verify the base
 tools/ci-jobvm.sh image build --profile tools/ci-jobvm-profiles/micronuts.sh
@@ -82,7 +92,44 @@ tools/ci-jobvm.sh dry-run                                   # probe a job VM's i
 tools/ci-jobvm.sh run --repo Amperstrand/micronuts --jobs 1  # BY HAND: one VM, one job, gone
 tools/ci-jobvm.sh status --repo Amperstrand/micronuts
 tools/ci-jobvm.sh clean --repo Amperstrand/micronuts        # after a crash
+tools/ci-jobvm.sh net-down                                 # when no VM and no factory is running
 ```
+
+`dry-run`, `run` and `image build` re-execute themselves inside the
+namespace and refuse to start without it — and refuse again unless, from
+inside, the internet reports the hub's address (pinned on the machine by
+`tools/ci-jobvm.sh net-pin` into `/etc/ci-jobvm/exit-ip`, or given as
+`CI_JOBVM_EXIT_IP`; deliberately not in this repository). No tunnel, no
+fallback: a job simply does not run.
+
+## 4. The hub end
+
+One WireGuard interface on the hub, separate in keys, port and subnet from
+every tunnel that already existed there (`wg0` for the sticks, `wgfleet`,
+`wg-mgmt`):
+
+```
+[Interface]   wgci   10.99.2.1/24   ListenPort 51823   enabled at boot
+[Peer]        one per CI machine, AllowedIPs a single /32
+```
+
+What CI traffic may do there — and measured from inside a CI namespace:
+
+| To | Result |
+|---|---|
+| the internet (`wgci` → `eth0`, masqueraded as the hub's address) | works |
+| the hub itself, on any of its addresses (tunnel, sticks, fleet, management, public) | unreachable |
+| networks behind other tunnels (`10.50.0.0/24`, `10.51.0.0/16`) and peers' addresses | unreachable |
+| new connections into CI from elsewhere on the hub | dropped |
+
+Two findings from bringing it up, both closed at the top of the hub's
+forwarding chain and in its input chain: the hub's own SSH answered on its
+other tunnel addresses (input chain allowed 22 from anywhere), and a network
+behind the sticks' tunnel was reachable (that tunnel's `FORWARD -o wg0
+ACCEPT` rule accepts regardless of where a packet came from). The rules live
+in `wgci.conf` (`PostUp`/`PostDown`) so they survive a hub reboot. To remove
+the tunnel from the hub: `systemctl disable --now wg-quick@wgci`, delete
+`/etc/wireguard/wgci.conf`, remove the two `ufw` rules commented `wgci`.
 
 `run` keeps one job VM waiting; a job that is already queued is picked up
 within seconds. With `--jobs N` it repeats: after each job the VM is destroyed
@@ -99,7 +146,7 @@ and nothing else changes in the job: `cargo`, `rustc`, `git`, `curl` work
 through the proxy via the standard `https_proxy` variables the runner process
 exports to the job.
 
-## 4. Measurements (ai-legion, i9-10900KF, 2026-12-05)
+## 5. Measurements (ai-legion, i9-10900KF, 2026-12-05)
 
 | | |
 |---|---|
@@ -109,8 +156,9 @@ exports to the job.
 | golden image | 1.26 GiB on disk, 24 GiB virtual; build 6 min |
 | layer cost per job | tens of MB in tmpfs |
 | runner online → job assigned | < 30 s when a job is already queued |
+| job with all traffic through the hub (same firmware-build job) | 78 s; GitHub stored its log (535 lines); the hub's CI-tunnel counters moved ~6.7 MB |
 
-## 5. The egress allowlist
+## 6. The egress allowlist
 
 Deny by default. The default list, with GitHub's own grouping (Self-hosted
 runners reference, "Accessible domains by function"):
@@ -136,7 +184,7 @@ Adding a host is a decision: every entry is a way for untrusted code to talk
 out. Do it per project, in the workflow's own allowlist copy (`--allow`), not
 in the default list.
 
-## 6. Trigger policy (owner decision, 2026-12-04)
+## 7. Trigger policy (owner decision, 2026-12-04)
 
 CI on our hardware is never automatic. Two things are true at once:
 
@@ -150,7 +198,7 @@ boundary (a fork's author edits the file): the boundary is the per-job VM and
 the allowlist. To run a fork's code at all, gate it on a maintainer label in
 a `pull_request_target`-style trusted workflow — not implemented.
 
-## 7. The stick
+## 8. The stick
 
 Nothing here conflicts with the stick's VM model; the prototype simply runs
 its pieces directly on a host instead of through the stick's tools.
@@ -163,15 +211,23 @@ its pieces directly on a host instead of through the stick's tools.
 | golden image | `$CI_JOBVM_STORE/golden-*.qcow2` on a disk | the VM store (`vm-store.conf`) or rebuilt by `ci-vm-bootstrap` |
 | layers | tmpfs | tmpfs (`ram-store`) |
 | registration token | the operator's `gh` login | a fine-grained token for the one repository, entered at boot, never persisted |
+| the tunnel | `wgci` inside a namespace: created and brought up in the host's namespace (its UDP socket reaches the hub over the site uplink), then moved in; this host's key is `/etc/wireguard/wgci.key` | the same shape with a key derived per boot; the stick's own `wg0` stays what it is |
 | VM lifecycle | QEMU command line | `virsh` (`vm-deploy`'s domain shape), one domain per job |
 
 The same three properties carry over unchanged: one VM per job, one-time
 registration, deny-by-default egress with a log.
 
-## 8. Known gaps
+## 9. Known gaps
 
 - One job at a time; a warm pool (one idle VM plus one starting) is not
   implemented.
+- The factory registers runners with whatever `gh` is logged in as — on the
+  prototype that is the operator's own login. A token limited to the one
+  repository is the right credential; the tool does not yet take one.
+- Fork pull requests are not wired up: the lane workflow only runs for
+  same-repository pull requests and dispatch.
+- The tunnel is brought up by hand per boot (`net-up`), by decision; nothing
+  re-establishes it automatically.
 - No hardware passthrough (`hostusb`/`vfio`): a job cannot touch a board.
 - The prototype host's own networking is untouched, which also means its
   egress is the site uplink — not a tunnel.

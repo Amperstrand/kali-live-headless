@@ -6,15 +6,28 @@
 # configuration, runs the job, powers off — and the layer is deleted. Nothing
 # a job writes outlives it. The layer and the seed live in tmpfs only.
 #
-# Its network is QEMU user networking in RESTRICTED mode: the VM cannot reach
-# the host, the site LAN, or the internet (measured 2026-12-05: not even a
-# public IP address answers). Its one way out is tools/ci-jobvm-egress.py,
-# wired in with guestfwd: deny-by-default, allowlisted, every decision
-# logged. The host's own firewall, routes and NAT are not touched.
+# Four walls, each one measured:
+#   1. The VM's network is QEMU user networking in RESTRICTED mode: it cannot
+#      reach the host, the site LAN, or the internet (not even a public IP
+#      address answers). Its one way out is tools/ci-jobvm-egress.py, wired in
+#      with guestfwd: deny-by-default, allowlisted by host name, the name
+#      resolved first and only public addresses connected to, every decision
+#      logged.
+#   2. Everything of the factory — the VM, the proxy, its own GitHub calls —
+#      runs in a network namespace whose ONLY route is a WireGuard tunnel to
+#      the hub. No tunnel, no network: the tool refuses to start a job unless,
+#      from inside that namespace, the internet reports the hub's address.
+#      The host's own firewall, routes and NAT are not touched.
+#   3. The proxy and QEMU run as an unprivileged system user (group kvm), not
+#      as root. The golden image is read-only to that user.
+#   4. The runner user inside the VM has no sudo.
 #
-# On the live stick the same pieces apply; see docs/ci-jobvm.md.
+# Built for untrusted jobs; on the live stick the same pieces apply, see
+# docs/ci-jobvm.md.
 #
 # Usage:
+#   tools/ci-jobvm.sh install
+#   tools/ci-jobvm.sh net-up | net-down | net-status
 #   tools/ci-jobvm.sh image base
 #   tools/ci-jobvm.sh image build --profile FILE [--smp N] [--mem MB]
 #   tools/ci-jobvm.sh image verify [--image IMAGE]
@@ -27,6 +40,17 @@
 #   tools/ci-jobvm.sh clean [--repo OWNER/NAME]
 #   tools/ci-jobvm.sh --self-test
 #
+#   install        once, as root: the system user that runs the proxy and the
+#                  VMs (member of the kvm group, nothing else), the proxy and
+#                  the allowlist in /usr/local/lib/ci-jobvm (readable by that
+#                  user), the store in /var/lib/ci-jobvm. Re-run after
+#                  editing the proxy or the allowlist.
+#   net-up        the CI network: a namespace whose only route is a WireGuard
+#                  tunnel to the hub. By hand, per boot. The tunnel's own key
+#                  is /etc/wireguard/wgci.key; the hub's key is pinned below.
+#   net-down      remove it (nothing of the factory may be running).
+#   net-status    handshake, routes, and the address the internet sees.
+#   net-pin       pin the hub's public address on this machine (once).
 #   image base    download the Debian cloud base and verify it against the
 #                 SHA-512 pinned in this script (once; ~350 MB).
 #   image build   build the golden image: boot a build VM from the base with
@@ -61,15 +85,20 @@
 #               runs-on: [self-hosted, Linux, X64, ci-jobvm]
 #   --smp/--mem/--disk-gb   VM size; defaults 4 vCPU / 4096 MB / 24 GB.
 #
-# Environment:
-#   CI_JOBVM_STORE   persistent dir: base/, golden.qcow2, logs/ (default
-#                    /root/src/ci-jobvm-store)
-#   CI_JOBVM_RAM     tmpfs dir for per-job layers and seeds (default
-#                    /dev/shm/ci-jobvm) — refused when it is not tmpfs
+# Environment (defaults):
+#   CI_JOBVM_STORE    /var/lib/ci-jobvm/store   base/, golden*.qcow2, logs/
+#   CI_JOBVM_RAM      /dev/shm/ci-jobvm          per-job layers and seeds (tmpfs only)
+#   CI_JOBVM_LIB      /usr/local/lib/ci-jobvm    the proxy + allowlist the VM user runs
+#   CI_JOBVM_NS       ci-jobvm                   the network namespace
+#   CI_JOBVM_EXIT_IP  (else /etc/ci-jobvm/exit-ip) the hub's public address — the
+#                     only address CI traffic may leave as. NOT in this file:
+#                     the hub's address is not committed to a public repository.
+#                     `tools/ci-jobvm.sh net-pin` resolves the hub's name,
+#                     checks the result is a public address, and pins it.
 #
-# Needs: root (KVM), qemu-system-x86_64, qemu-img, genisoimage, nc, socat,
-# python3, gh (logged in as a repository admin — the JIT registration needs
-# it).
+# Needs: root (KVM, netns), qemu-system-x86_64, qemu-img, genisoimage, nc,
+# socat, setpriv, python3, wireguard-tools, curl, gh (logged in as a
+# repository admin — the JIT registration needs it).
 #
 # Exit codes: 0 ok; 1 a step or check failed; 2 usage; 3 prerequisite missing.
 set -euo pipefail
@@ -79,8 +108,22 @@ die() { printf 'ci-jobvm: %s\n' "$*" >&2; exit 1; }
 usage() { sed -n '2,/^# Exit codes/p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 log() { printf 'ci-jobvm: %s\n' "$*"; }
 
-STORE=${CI_JOBVM_STORE:-/root/src/ci-jobvm-store}
+STORE=${CI_JOBVM_STORE:-/var/lib/ci-jobvm/store}
 RAM=${CI_JOBVM_RAM:-/dev/shm/ci-jobvm}
+LIB=${CI_JOBVM_LIB:-/usr/local/lib/ci-jobvm}
+VM_USER=ci-jobvm
+VM_USER_CMD=(setpriv --reuid="$VM_USER" --regid="$VM_USER" --init-groups)
+NS=${CI_JOBVM_NS:-ci-jobvm}
+WG_IF=wgci
+WG_KEY=/etc/wireguard/wgci.key
+# The hub's CI tunnel. Its public key is PINNED: a different key is a
+# different server, and the tunnel must not come up with it.
+WG_HUB_PUB=${CI_JOBVM_WG_HUB_PUB:-3cleVsgwwwutvW9jS8sMU3efcHUrgyENLBS66TBb5gE=}
+WG_HUB_ENDPOINT=${CI_JOBVM_WG_HUB_ENDPOINT:-inr2.cashu.exchange:51823}
+WG_ADDR=10.99.2.2                 # this machine's /32 in the CI tunnel (the hub is 10.99.2.1)
+EXIT_IP=${CI_JOBVM_EXIT_IP:-}               # the hub's public address; net-pin writes it down
+EXIT_IP_FILE=/etc/ci-jobvm/exit-ip
+WG_DNS=${CI_JOBVM_DNS:-9.9.9.9 149.112.112.112}
 GOLDEN=${CI_JOBVM_IMAGE:-$STORE/golden.qcow2}
 BASE_IMAGE=$STORE/base/debian-13-genericcloud-amd64.qcow2
 BASE_NAME=debian-13-genericcloud-amd64.qcow2
@@ -92,6 +135,7 @@ BASE_SHA512=f5bb8e84eb2b99de53f38b2cfaad68364bdcebace3007235c367678f03b628d18b09
 PROFILE=
 PROFILE_FILE=
 IMAGE_CMD=
+ARGS=("$@")
 ALLOWLIST=$HERE/ci-jobvm-allow.list
 LABEL=ci-jobvm
 PROXY_IN_VM=10.0.2.100        # where the VM reaches the egress proxy (guestfwd)
@@ -116,7 +160,7 @@ need_cmds() {
 }
 need_root() { [ "$(id -u)" = 0 ] || { printf 'ci-jobvm: run as root (KVM, tmpfs layers)\n' >&2; exit 3; }; }
 need_tmpfs_ram() {
-    mkdir -p "$RAM" && chmod 700 "$RAM"
+    mkdir -p "$RAM" && chmod 755 "$RAM"      # job dirs are 700 and belong to the VM user
     [ "$(findmnt -n -o FSTYPE -T "$RAM" 2>/dev/null)" = tmpfs ] \
         || die "$RAM is not tmpfs (CI_JOBVM_RAM): layers and seeds carry one-time secrets and must never reach a disk"
     local avail
@@ -125,6 +169,127 @@ need_tmpfs_ram() {
         || die "only ${avail:-?} MB free in $RAM; a ${MEM} MB job VM wants >= $((MEM + 2048)) MB"
 }
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+ns_running() { ip netns list 2>/dev/null | grep -qw "$NS"; }
+vm_count() { ps -eo user,comm --no-headers | awk -v u="$VM_USER" '$1 == u && $2 ~ /^qemu-system/' | wc -l; }
+
+start_proxy() {
+    # $1 = port, $2 = the decision log. Root opens it and hands it to the
+    # proxy as its standard error: the proxy runs as the unprivileged VM user
+    # and must neither open nor own it (no --log: that would re-open the path).
+    # Inside the namespace its 127.0.0.1 is the namespace's own: nothing
+    # outside can reach the proxy.
+    [ -r "$LIB/ci-jobvm-egress.py" ] || { printf 'ci-jobvm: %s is missing — tools/ci-jobvm.sh install\n' "$LIB/ci-jobvm-egress.py" >&2; exit 3; }
+    "${VM_USER_CMD[@]}" python3 "$LIB/ci-jobvm-egress.py" --listen "127.0.0.1:$1" \
+        --allow "$LIB/ci-jobvm-allow.list" 2>>"$2" &
+    PROXY_PID=$!
+}
+
+load_exit_ip() {
+    # $1 = "required" makes a missing pin fatal.
+    [ -n "$EXIT_IP" ] || EXIT_IP=$(head -n 1 "$EXIT_IP_FILE" 2>/dev/null || true)
+    if [ -z "$EXIT_IP" ] && [ "${1:-}" = required ]; then
+        die "no expected exit address pinned — tools/ci-jobvm.sh net-pin (or set CI_JOBVM_EXIT_IP)"
+    fi
+}
+
+cmd_net_pin() {
+    # Resolves the hub's name and pins the address as the only address CI
+    # traffic may leave as. Check it out of band once (on the hub:
+    # curl -s https://api.ipify.org): a wrong pin makes every job refuse to run.
+    need_root
+    need_cmds getent install python3
+    local host=${1:-} ip
+    [ -n "$host" ] || host=${WG_HUB_ENDPOINT%:*}
+    ip=$(getent hosts "$host" | awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {print $1; exit}')
+    [ -n "${ip:-}" ] || die "could not resolve $host"
+    python3 -c 'import ipaddress, sys; a = ipaddress.ip_address(sys.argv[1]); sys.exit(0 if a.is_global else 1)' "$ip" \
+        || die "$host resolves to $ip, which is not a public address — not pinning it"
+    install -d -m 755 /etc/ci-jobvm
+    printf '%s\n' "$ip" > "$EXIT_IP_FILE.tmp" && chmod 644 "$EXIT_IP_FILE.tmp" && mv -f "$EXIT_IP_FILE.tmp" "$EXIT_IP_FILE"
+    log "exit address pinned: $ip (from $host) — the only address CI traffic may leave as"
+}
+
+need_tunnel() {
+    # Fail closed: no job without the tunnel, and no job unless the internet
+    # reports the hub's address for this namespace.
+    ns_running || die "no CI network: the namespace $NS is not up (tools/ci-jobvm.sh net-up)"
+    [ -n "${CI_JOBVM_IN_NS:-}" ] || die "this command must run inside the namespace $NS"
+    load_exit_ip required
+    local seen
+    seen=$(curl -fsS -m 15 https://api.ipify.org 2>/dev/null) \
+        || die "no egress through the tunnel (no handshake with the hub?) — not starting"
+    [ "$seen" = "$EXIT_IP" ] || die "CI egress is $seen, not the hub's $EXIT_IP — refusing to run"
+}
+
+cmd_install() {
+    need_root
+    need_cmds install useradd usermod setpriv
+    id "$VM_USER" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$VM_USER"
+    getent group kvm >/dev/null || die "no kvm group on this host"
+    usermod -a -G kvm "$VM_USER"
+    install -d -m 755 "$LIB" "$STORE" "$STORE/logs" "$STORE/base" "$STORE/build"
+    install -m 755 "$HERE/ci-jobvm-egress.py" "$LIB/ci-jobvm-egress.py"
+    install -m 644 "$HERE/ci-jobvm-allow.list" "$LIB/ci-jobvm-allow.list"
+    log "installed: user $VM_USER ($(id -nG "$VM_USER")), proxy + allowlist in $LIB, store $STORE"
+}
+
+cmd_net_up() {
+    need_root
+    need_cmds ip wg
+    [ -r "$WG_KEY" ] || die "no client key at $WG_KEY — create it (wg genkey) and register its public key as a /32 peer on the hub's $WG_IF"
+    if ns_running; then log "namespace $NS is already up"; cmd_net_status; return 0; fi
+    ip link show "$WG_IF" >/dev/null 2>&1 && die "an interface $WG_IF exists outside the namespace — remove it first"
+    ip netns add "$NS"
+    # Created and brought up HERE so its UDP socket lives in the host's own
+    # namespace and reaches the hub over the site uplink; then moved in. Inside,
+    # the tunnel is the only route: if it is down, nothing gets out at all.
+    ip link add "$WG_IF" type wireguard
+    wg set "$WG_IF" private-key "$WG_KEY"
+    wg set "$WG_IF" peer "$WG_HUB_PUB" endpoint "$WG_HUB_ENDPOINT" allowed-ips 0.0.0.0/0 persistent-keepalive 25
+    ip link set dev "$WG_IF" mtu 1420 up
+    ip link set "$WG_IF" netns "$NS"
+    ip netns exec "$NS" ip link set lo up
+    ip netns exec "$NS" ip addr add "$WG_ADDR/32" dev "$WG_IF"
+    ip netns exec "$NS" ip link set "$WG_IF" up
+    ip netns exec "$NS" ip route add default dev "$WG_IF"
+    mkdir -p "/etc/netns/$NS"
+    : > "/etc/netns/$NS/resolv.conf"
+    local d
+    for d in $WG_DNS; do printf 'nameserver %s\n' "$d" >> "/etc/netns/$NS/resolv.conf"; done
+    log "namespace $NS is up: its only route is $WG_IF -> $WG_HUB_ENDPOINT"
+    cmd_net_status
+}
+
+cmd_net_down() {
+    need_root
+    need_cmds ip
+    ns_running || { log "namespace $NS is not up"; return 0; }
+    if [ "$(vm_count)" != 0 ] || ps -eo user,args --no-headers | awk -v u="$VM_USER" '$1 == u && $3 ~ /ci-jobvm-egress/' | grep -q .; then
+        die "a job VM or the egress proxy is running — stop the factory first"
+    fi
+    ip netns exec "$NS" ip link del "$WG_IF" 2>/dev/null || true
+    ip netns del "$NS"
+    log "namespace $NS removed (its interface went with it)"
+}
+
+cmd_net_status() {
+    need_cmds ip wg curl
+    if ! ns_running; then log "namespace $NS is not up"; return 1; fi
+    local hs seen age
+    load_exit_ip
+    hs=$(ip netns exec "$NS" wg show "$WG_IF" latest-handshakes 2>/dev/null | awk '{print $2}')
+    if [ -n "${hs:-}" ] && [ "$hs" != 0 ]; then
+        age=$(( $(date +%s) - hs ))
+        log "handshake with the hub: ${age} s ago"
+    else
+        log "handshake with the hub: NONE"
+    fi
+    log "routes: $(ip netns exec "$NS" ip -4 route | tr '\n' ';')"
+    seen=$(ip netns exec "$NS" curl -fsS -m 12 https://api.ipify.org 2>/dev/null || true)
+    log "address the internet sees for CI: ${seen:-none} (pinned: ${EXIT_IP:-none})"
+    [ -n "$EXIT_IP" ] && [ "${seen:-}" = "$EXIT_IP" ]
+}
+
 
 # --- guest scripts (user-data; cloud-init runs a "#!" user-data as a script) ----
 
@@ -207,18 +372,26 @@ make_seed() {
 
 start_vm() {
     # $1 = job dir, $2 = proxy port
-    qemu-img create -q -f qcow2 -b "$IMAGE" -F qcow2 "$1/disk.qcow2" "${DISK_GB}G"
-    : > "$1/serial.log"
     # restrict=on: no host, no site LAN, no internet — only guestfwd (the proxy),
     # and nothing at all when no proxy port is given (verification boots).
     local nic="user,model=virtio-net-pci,restrict=on,ipv6=off"
     [ -n "${2:-}" ] && nic="$nic,guestfwd=tcp:$PROXY_IN_VM:$2-cmd:nc 127.0.0.1 $2"
-    qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp "$SMP" -m "$MEM" \
-        -drive file="$1/disk.qcow2,if=virtio,format=qcow2,discard=unmap" \
-        -drive file="$1/seed.iso,if=virtio,media=cdrom,format=raw,readonly=on" \
-        -nic "$nic" \
-        -display none -no-reboot -serial "file:$1/serial.log" \
-        -monitor "unix:$1/monitor.sock,server,nowait" &
+    # As the unprivileged VM user, in its own job directory: a QEMU fault is a
+    # fault in that account, not in root's.
+    # One exec chain (setpriv -> env -> sh -> qemu): the PID taken here is QEMU's.
+    # A new process sees nothing of this shell: every value is passed explicitly.
+    "${VM_USER_CMD[@]}" env -C "$1" IMAGE="$IMAGE" DISK_GB="$DISK_GB" SMP="$SMP" MEM="$MEM" nic="$nic" \
+        sh -c '
+        set -e
+        umask 022
+        qemu-img create -q -f qcow2 -b "$IMAGE" -F qcow2 disk.qcow2 "${DISK_GB}G"
+        : > serial.log
+        exec qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp "$SMP" -m "$MEM" \
+            -drive file=disk.qcow2,if=virtio,format=qcow2,discard=unmap \
+            -drive file=seed.iso,if=virtio,media=cdrom,format=raw,readonly=on \
+            -nic "$nic" \
+            -display none -no-reboot -serial file:serial.log \
+            -monitor unix:monitor.sock,server,nowait' &
     QEMU_PID=$!
     echo "$QEMU_PID" > "$1/qemu.pid"
 }
@@ -233,7 +406,9 @@ wait_vm() {
     local watchdog=${VM_WATCHDOG:-$JOB_TIMEOUT} stop_at=0 reason=
     start=$(date +%s)
     while kill -0 "$pid" 2>/dev/null; do
-        total=$(wc -l < "$dir/serial.log")
+        # the serial log appears once the VM process has started (it runs as
+        # another user, in the background): not there yet simply means nothing
+        [ -f "$dir/serial.log" ] && total=$(wc -l < "$dir/serial.log") || total=0
         if [ "$total" -gt "$seen" ]; then
             sed -n "$((seen + 1)),${total}p" "$dir/serial.log" \
                 | grep -E 'CI_JOBVM(_IMAGE)?:|Running job:|completed with result|Job result|A session for this runner already exists|Cannot connect|note:|FAIL ' \
@@ -243,7 +418,7 @@ wait_vm() {
         fi
         now=$(date +%s)
         if [ "$stop_at" = 0 ]; then
-            if ! grep -q 'Running job:' "$dir/serial.log" && [ $((now - start)) -ge "$IDLE_TIMEOUT" ]; then
+            if ! grep -q 'Running job:' "$dir/serial.log" 2>/dev/null && [ $((now - start)) -ge "$IDLE_TIMEOUT" ]; then
                 reason="no job within ${IDLE_TIMEOUT} s"
             elif [ $((now - start)) -ge "$watchdog" ]; then
                 reason="VM watchdog (${watchdog} s)"
@@ -333,14 +508,14 @@ cmd_dry_run() {
     port=$(free_port)
     mkdir -p "$RAM"
     : > "$RAM/dry-egress.log"
-    python3 "$HERE/ci-jobvm-egress.py" --listen "127.0.0.1:$port" --allow "$ALLOWLIST" --log "$RAM/dry-egress.log" & PROXY_PID=$!
+    start_proxy "$port" "$RAM/dry-egress.log"
     trap cleanup EXIT INT TERM
     sleep 0.5
     kill -0 "$PROXY_PID" 2>/dev/null || die "the egress proxy did not start"
     name=dry-$(date +%s)
     dir=$RAM/$name
     CUR_ID=$name
-    mkdir -m 700 "$dir"
+    install -d -m 700 -o "$VM_USER" -g "$VM_USER" "$dir"
     guest_script_dry "$port" "$host_ip" "$lan_ip" > "$dir/user-data"
     make_seed "$dir"
     log "dry run: booting $name from $(basename "$IMAGE") — ${SMP} vCPU, ${MEM} MB, layer in $RAM"
@@ -395,7 +570,7 @@ cmd_run() {
     mkdir -p "$RAM" "$STORE/logs"
     started=$(date +%Y%m%dT%H%M%SZ)
     : > "$RAM/egress.log"                      # one log per factory run (tmpfs)
-    python3 "$HERE/ci-jobvm-egress.py" --listen "127.0.0.1:$port" --allow "$ALLOWLIST" --log "$RAM/egress.log" & PROXY_PID=$!
+    start_proxy "$port" "$RAM/egress.log"
     trap cleanup EXIT INT TERM
     sleep 0.5
     kill -0 "$PROXY_PID" 2>/dev/null || die "the egress proxy did not start"
@@ -406,7 +581,7 @@ cmd_run() {
         id="$LABEL-$(date -u +%Y%m%dT%H%M%SZ)-$$"
         dir=$RAM/$id
         CUR_ID=$id
-        mkdir -m 700 "$dir"
+        install -d -m 700 -o "$VM_USER" -g "$VM_USER" "$dir"
         if ! jit=$(mint_jit "$REPO_SLUG" "$id"); then
             teardown_vm "$dir"; CUR_ID=
             die "could not mint a one-time runner configuration for $REPO_SLUG (needs a repository admin token)"
@@ -436,12 +611,12 @@ cmd_status() {
     need_cmds gh
     gh api "repos/$REPO_SLUG/actions/runners?per_page=100" \
         --jq ".runners[] | select(.name | startswith(\"$LABEL-\")) | \"\(.name)  \(.status)  busy=\(.busy)  ephemeral=\(.ephemeral)\""
-    log "layers in $RAM: $(find "$RAM" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l); job VMs running: $(pgrep -fc "qemu-system-x86_64.*$RAM/" || true)"
+    log "layers in $RAM: $(find "$RAM" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l); job VMs running: $(vm_count)"
 }
 
 cmd_clean() {
     local d
-    if pgrep -f "qemu-system-x86_64.*$RAM/" >/dev/null 2>&1; then
+    if [ "$(vm_count)" != 0 ]; then
         die "a job VM is still running — stop the factory first (layers are in use)"
     fi
     for d in "$RAM"/*/; do
@@ -635,14 +810,13 @@ cmd_image_build() {
     mkdir -p "$STORE/build" "$STORE/logs" "$RAM"
     port=$(free_port)
     : > "$STORE/logs/image-build-egress.log"
-    python3 "$HERE/ci-jobvm-egress.py" --listen "127.0.0.1:$port" --allow "$ALLOWLIST" \
-        --log "$STORE/logs/image-build-egress.log" & PROXY_PID=$!
+    start_proxy "$port" "$STORE/logs/image-build-egress.log"
     trap cleanup EXIT INT TERM
     sleep 0.5
     kill -0 "$PROXY_PID" 2>/dev/null || die "the egress proxy did not start"
     bid=build-$PROFILE-$(date +%s)
     bdir=$STORE/build/$bid
-    mkdir -p "$bdir"
+    install -d -m 700 -o "$VM_USER" -g "$VM_USER" "$bdir"
     IMAGE=$BASE_IMAGE
     VM_WATCHDOG=5400
     IDLE_TIMEOUT=$VM_WATCHDOG      # a build VM has no job to wait for
@@ -714,7 +888,7 @@ cmd_image_verify() {
     dir=$RAM/$name
     CUR_ID=$name
     trap cleanup EXIT INT TERM
-    mkdir -m 700 "$dir"
+    install -d -m 700 -o "$VM_USER" -g "$VM_USER" "$dir"
     IMAGE=$img
     guest_script_verify > "$dir/user-data"
     make_seed "$dir"
@@ -769,7 +943,7 @@ shift
 case "$cmd" in
     -h|--help) usage ;;
     --self-test) cmd_self_test; exit $? ;;
-    dry-run|run|status|clean) ;;
+    dry-run|run|status|clean|install|net-up|net-down|net-status|net-pin) ;;
     image)
         IMAGE_CMD=${1:-}
         [ -n "$IMAGE_CMD" ] || usage
@@ -797,7 +971,24 @@ while [ $# -gt 0 ]; do
         *) printf 'ci-jobvm: unknown option for %s: %s\n\n' "$cmd" "$1" >&2; usage ;;
     esac
 done
+# Everything that can carry job traffic runs inside the CI namespace, or not
+# at all. This re-executes the same command there; inside, need_tunnel proves
+# the egress address before any VM starts.
 case "$cmd" in
+    dry-run|run|image-build)
+        if [ -z "${CI_JOBVM_IN_NS:-}" ]; then
+            ns_running || die "no CI network: bring the tunnel up first (tools/ci-jobvm.sh net-up). Nothing runs without it."
+            exec ip netns exec "$NS" env CI_JOBVM_IN_NS=1 "$0" "${ARGS[@]}"
+        fi
+        need_tunnel ;;
+esac
+
+case "$cmd" in
+    install) cmd_install ;;
+    net-up) cmd_net_up ;;
+    net-down) cmd_net_down ;;
+    net-status) cmd_net_status ;;
+    net-pin) cmd_net_pin "${1:-}"; exit $? ;;
     dry-run) cmd_dry_run ;;
     run) cmd_run ;;
     status) cmd_status ;;
