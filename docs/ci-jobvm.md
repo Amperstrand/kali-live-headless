@@ -41,7 +41,7 @@ factory's registration token is whatever `gh` is logged in as.
 
 | File | Role |
 |---|---|
-| `tools/ci-jobvm.sh` | the factory: `image base`, `image build`, `image verify`, `image info`, `dry-run`, `run`, `status`, `clean`, `--self-test` |
+| `tools/ci-jobvm.sh` | the factory: `image base`, `image build`, `image verify`, `image info`, `image script`, `dry-run`, `run`, `status`, `clean`, `net-*`, `--self-test` |
 | `tools/ci-jobvm-egress.py` | the egress proxy (Python 3, standard library only) |
 | `tools/ci-jobvm-allow.list` | the default allowlist: GitHub's documented hosts, Debian, Rust |
 | `tools/ci-jobvm-profiles/<project>.sh` | what a project's golden image contains (packages, toolchain, crates cache, pinned runner) |
@@ -53,12 +53,23 @@ directory publishes a `SHA512SUMS` but no detached signature; the pin was
 taken over TLS on 2026-12-05). The build VM runs on the same restricted
 network as a job VM — `apt`, `rustup` and `cargo` all go through the proxy —
 and installs what the profile lists. `actions/runner` is verified against the
-digest GitHub publishes for the release asset. A manifest next to the image
+digest GitHub publishes for the release asset. A profile is a shell file of
+`PROFILE_*` variables; `PROFILE_RUST_TARGETS` may be empty (a host-only
+project) and `PROFILE_CARGO_INSTALL` lists cargo tools to compile once into
+the image, instead of by every job. `tools/ci-jobvm.sh image script
+--profile FILE` prints the script the build VM runs — for reading, and for
+`sh -n`; `--self-test` parses every shipped profile's script under dash. A manifest next to the image
 records every input and the image's own SHA-256.
 
 Every build ends with `image verify`: the captured image is booted the way a
 job boots it (layer in tmpfs, no network at all) and checked — the runner's
 listener starts, `rustc` and targets, the runner user has no sudo.
+
+That verification boot is the gate. The same listener check *inside the
+build VM* has aborted in every build so far (2026-12-05; unexplained — not
+the proxy variables, not 4 vCPU / 4 GB, not an account created in the same
+boot), so it prints its exit status and the listener's own output, and it
+decides nothing.
 
 ### The one-time registration
 
@@ -69,9 +80,11 @@ registration and is never written outside tmpfs or passed as a process
 argument (it travels on stdin into the seed ISO).
 
 The call needs a token with administration rights on **that one repository**.
-On the prototype host the factory uses the operator's own `gh` login. For the
-stick: a fine-grained token limited to the one repo, entered at boot
-(section 7).
+On the prototype host the factory uses the operator's own `gh` login — or,
+better, `CI_JOBVM_GH_TOKEN` (or `CI_JOBVM_GH_TOKEN_FILE`): a fine-grained
+token limited to the one repository (Administration: write). The credential
+stays with the factory; a job VM only ever gets its one-time configuration.
+For the stick: the same kind of token, entered at boot (section 8).
 
 ## 3. Runbook (prototype, QEMU directly on a host)
 
@@ -101,6 +114,12 @@ inside, the internet reports the hub's address (pinned on the machine by
 `tools/ci-jobvm.sh net-pin` into `/etc/ci-jobvm/exit-ip`, or given as
 `CI_JOBVM_EXIT_IP`; deliberately not in this repository). No tunnel, no
 fallback: a job simply does not run.
+
+A project that needs more hosts than the default allowlist gets them for one
+factory run only: `CI_JOBVM_ALLOWLIST=<file>`, a copy of the default list
+with the additions. The factory refuses a list that drops a default entry
+(an override may add, never remove), logs what was added, and uses the list
+for that run only.
 
 ## 4. The hub end
 
@@ -157,6 +176,7 @@ exports to the job.
 | layer cost per job | tens of MB in tmpfs |
 | runner online → job assigned | < 30 s when a job is already queued |
 | job with all traffic through the hub (same firmware-build job) | 78 s; GitHub stored its log (535 lines); the hub's CI-tunnel counters moved ~6.7 MB |
+| second project, `tollgate-s3-rs` (host-only image, 1.1 GiB, build 10 min incl. `cargo-deny` + `cargo-audit`) | 5 jobs (fmt, clippy, test, deny, audit), one VM each, 11–69 s job time, 30–88 s VM lifetime; all five in ~5 min, one at a time, cold caches; afterwards 0 layers / 0 VMs / 0 runners |
 
 ## 6. The egress allowlist
 
@@ -181,8 +201,8 @@ was refused 40 times. The proxy log names every refused host; the self-test
 pins the hosts a runner needs, so a removed line fails `--self-test`.
 
 Adding a host is a decision: every entry is a way for untrusted code to talk
-out. Do it per project, in the workflow's own allowlist copy (`--allow`), not
-in the default list.
+out. Do it per project and per factory run — `CI_JOBVM_ALLOWLIST`, a copy of
+this list with the additions (section 3) — not in the default list.
 
 ## 7. Trigger policy (owner decision, 2026-12-04)
 
@@ -221,9 +241,13 @@ registration, deny-by-default egress with a log.
 
 - One job at a time; a warm pool (one idle VM plus one starting) is not
   implemented.
-- The factory registers runners with whatever `gh` is logged in as — on the
-  prototype that is the operator's own login. A token limited to the one
-  repository is the right credential; the tool does not yet take one.
+- Without `CI_JOBVM_GH_TOKEN` the factory registers runners with whatever `gh`
+  is logged in as — on the prototype that is the operator's own login, which
+  is far more than a factory needs. The token is the right credential; it is
+  not minted yet.
+- The listener check inside the build VM aborts in every build (section 2);
+  the verification boot is what gates an image.
+- One image per project on the host's disk (~1.1–1.3 GiB each).
 - Fork pull requests are not wired up: the lane workflow only runs for
   same-repository pull requests and dispatch.
 - The tunnel is brought up by hand per boot (`net-up`), by decision; nothing

@@ -59,6 +59,8 @@
 #                 its published digest —, the Rust toolchain, a crates cache),
 #                 clean it, and capture it. Writes golden-<profile>.qcow2,
 #                 points golden.qcow2 at it, and records a manifest.
+#   image script  print the build VM's script for a profile — what `image
+#                 build` runs in the guest. For reading, and for `sh -n`.
 #   image verify  boot the golden image as a job does (layer in tmpfs, no
 #                 network at all) and check what every job depends on: the
 #                 runner's listener starts, rustc and targets, the runner user
@@ -90,6 +92,8 @@
 #   CI_JOBVM_RAM      /dev/shm/ci-jobvm          per-job layers and seeds (tmpfs only)
 #   CI_JOBVM_LIB      /usr/local/lib/ci-jobvm    the proxy + allowlist the VM user runs
 #   CI_JOBVM_NS       ci-jobvm                   the network namespace
+#   CI_JOBVM_GH_TOKEN (or _FILE)  the registration credential for `run`: a token
+#                     for ONE repository. Without it, whatever gh is logged in as.
 #   CI_JOBVM_EXIT_IP  (else /etc/ci-jobvm/exit-ip) the hub's public address — the
 #                     only address CI traffic may leave as. NOT in this file:
 #                     the hub's address is not committed to a public repository.
@@ -171,6 +175,32 @@ need_tmpfs_ram() {
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 ns_running() { ip netns list 2>/dev/null | grep -qw "$NS"; }
 vm_count() { ps -eo user,comm --no-headers | awk -v u="$VM_USER" '$1 == u && $2 ~ /^qemu-system/' | wc -l; }
+
+allowlist_missing_entries() {
+    # $1 = a candidate allowlist, $2 = the list it must contain in full.
+    # Prints the entries of $2 that $1 lacks (entry = a non-comment line).
+    grep -vE '^[[:space:]]*(#|$)' "$2" | grep -vxFf <(grep -vE '^[[:space:]]*(#|$)' "$1") || true
+}
+
+prepare_allowlist() {
+    # A project may need hosts the default list has not (CI_JOBVM_ALLOWLIST).
+    # Such a list may only ADD: every default entry must be in it, so the
+    # boundary a job VM can rely on is the same everywhere. Widening egress is
+    # a decision, so it is per factory run and never an edit of the installed
+    # default: checked here, copied to where the unprivileged proxy can read
+    # it (it could not read a file under an operator's home), removed on exit.
+    local n_def n_new missing
+    [ -n "${CI_JOBVM_ALLOWLIST:-}" ] || return 0
+    rm -f "$LIB/ci-jobvm-allow.list.run"      # a copy left by an interrupted run
+    [ -r "$CI_JOBVM_ALLOWLIST" ] || die "CI_JOBVM_ALLOWLIST is not readable: $CI_JOBVM_ALLOWLIST"
+    missing=$(allowlist_missing_entries "$CI_JOBVM_ALLOWLIST" "$HERE/ci-jobvm-allow.list")
+    [ -z "$missing" ] || die "CI_JOBVM_ALLOWLIST may add to the default list, not remove from it; missing: $(printf '%s' "$missing" | tr '\n' ' ')"
+    ALLOWLIST=$LIB/ci-jobvm-allow.list.run
+    install -m 644 "$CI_JOBVM_ALLOWLIST" "$ALLOWLIST"
+    n_def=$(grep -cvE '^[[:space:]]*(#|$)' "$HERE/ci-jobvm-allow.list")
+    n_new=$(grep -cvE '^[[:space:]]*(#|$)' "$ALLOWLIST")
+    log "egress allowlist for this factory run: $CI_JOBVM_ALLOWLIST — $n_new entries (the default: $n_def); added: $(comm -13 <(grep -vE '^[[:space:]]*(#|$)' "$HERE/ci-jobvm-allow.list" | sort) <(grep -vE '^[[:space:]]*(#|$)' "$ALLOWLIST" | sort) | tr '\n' ' ')"
+}
 
 start_proxy() {
     # $1 = port, $2 = the decision log. Root opens it and hands it to the
@@ -486,6 +516,7 @@ cleanup() {
     trap - EXIT INT TERM
     [ -n "$CUR_ID" ] && teardown_vm "$RAM/$CUR_ID"
     [ -n "$PROXY_PID" ] && kill "$PROXY_PID" 2>/dev/null
+    [ -n "${CI_JOBVM_ALLOWLIST:-}" ] && rm -f "$LIB/ci-jobvm-allow.list.run"
     [ -n "$REPO_SLUG" ] && [ -n "$CUR_ID" ] && deregister "$REPO_SLUG" "$CUR_ID"
     log "exit $rc"
     exit "$rc"
@@ -508,8 +539,9 @@ cmd_dry_run() {
     port=$(free_port)
     mkdir -p "$RAM"
     : > "$RAM/dry-egress.log"
-    start_proxy "$port" "$RAM/dry-egress.log"
     trap cleanup EXIT INT TERM
+    prepare_allowlist
+    start_proxy "$port" "$RAM/dry-egress.log"
     sleep 0.5
     kill -0 "$PROXY_PID" 2>/dev/null || die "the egress proxy did not start"
     name=dry-$(date +%s)
@@ -563,15 +595,29 @@ cmd_run() {
     [ -n "$REPO_SLUG" ] || usage
     IMAGE=${IMAGE:-$GOLDEN}
     [ -r "$IMAGE" ] || { printf 'ci-jobvm: no golden image at %s (tools/ci-jobvm-image.sh build --profile ...)\n' "$IMAGE" >&2; exit 3; }
-    gh auth status >/dev/null 2>&1 || { printf 'ci-jobvm: gh is not logged in\n' >&2; exit 3; }
+    # The registration credential. A token limited to this one repository is
+    # the right one (CI_JOBVM_GH_TOKEN, or _FILE: fine-grained, Administration
+    # write, one repository). Without it the factory uses whatever gh is logged
+    # in as — on a personal machine that is usually far more than a CI factory
+    # needs. The credential stays with the factory: a job VM only ever gets its
+    # one-time configuration, which is good for a single job.
+    if [ -n "${CI_JOBVM_GH_TOKEN:-}" ]; then
+        GH_TOKEN=$CI_JOBVM_GH_TOKEN
+    elif [ -n "${CI_JOBVM_GH_TOKEN_FILE:-}" ]; then
+        [ -r "$CI_JOBVM_GH_TOKEN_FILE" ] || { printf 'ci-jobvm: CI_JOBVM_GH_TOKEN_FILE is not readable: %s\n' "$CI_JOBVM_GH_TOKEN_FILE" >&2; exit 3; }
+        GH_TOKEN=$(head -n 1 "$CI_JOBVM_GH_TOKEN_FILE")
+    fi
+    [ -n "${GH_TOKEN:-}" ] && export GH_TOKEN
+    gh auth status >/dev/null 2>&1 || { printf 'ci-jobvm: no registration credential (gh is not logged in, CI_JOBVM_GH_TOKEN is not set)\n' >&2; exit 3; }
     need_tmpfs_ram
     local port done=0 id dir jit labels started
     port=$(free_port)
     mkdir -p "$RAM" "$STORE/logs"
     started=$(date +%Y%m%dT%H%M%SZ)
     : > "$RAM/egress.log"                      # one log per factory run (tmpfs)
-    start_proxy "$port" "$RAM/egress.log"
     trap cleanup EXIT INT TERM
+    prepare_allowlist
+    start_proxy "$port" "$RAM/egress.log"
     sleep 0.5
     kill -0 "$PROXY_PID" 2>/dev/null || die "the egress proxy did not start"
     local labels="$LABEL"
@@ -685,6 +731,24 @@ PY
     grep -q '^Zm9vYmFy$' "$tmp/run" && echo "ci-jobvm: self-test: the one-time configuration lands in the guest script"
     grep -q -- '--jitconfig "$(cat /run/ci-jobvm/jit)"' "$tmp/run" \
         && echo "ci-jobvm: self-test: the configuration is passed to the runner from a file, not an argument"
+    # Every shipped profile: its image script must parse under /bin/sh (the guest
+    # runs dash). A quoting slip in the heredoc costs an image build otherwise.
+    nprof=0
+    for prof in "$HERE"/ci-jobvm-profiles/*.sh; do
+        [ -r "$prof" ] || continue
+        load_profile "$prof"
+        guest_script_image 3128 > "$tmp/image"
+        sh -n "$tmp/image" || die "self-test: $prof: the image script does not parse under /bin/sh"
+        nprof=$((nprof + 1))
+    done
+    echo "ci-jobvm: self-test: $nprof profile(s): image scripts parse under $(readlink -f /bin/sh)"
+    # A project allowlist may add to the default, never remove from it.
+    [ -z "$(allowlist_missing_entries "$HERE/ci-jobvm-allow.list" "$HERE/ci-jobvm-allow.list")" ] \
+        || die "self-test: the default allowlist is not contained in itself"
+    grep -v 'github.com' "$HERE/ci-jobvm-allow.list" > "$tmp/narrow.list"
+    [ -n "$(allowlist_missing_entries "$tmp/narrow.list" "$HERE/ci-jobvm-allow.list")" ] \
+        || die "self-test: an allowlist that drops a default entry was accepted"
+    echo "ci-jobvm: self-test: an allowlist override may add to the default, not remove from it"
     if command -v genisoimage >/dev/null 2>&1 && command -v xorriso >/dev/null 2>&1; then
         cp "$tmp/dry" "$tmp/user-data"; printf 'instance-id: t\n' > "$tmp/meta-data"
         make_seed "$tmp"
@@ -714,7 +778,11 @@ load_profile() {
     local v
     # shellcheck source=/dev/null
     . "$1"
-    for v in NAME PACKAGES RUST_TOOLCHAIN RUST_COMPONENTS RUST_TARGETS PROJECT_URL PROJECT_REF RUNNER_VERSION RUNNER_SHA256; do
+    # PROFILE_RUST_TARGETS may be empty (a host-only project); PROFILE_CARGO_INSTALL
+    # is optional (cargo tools each job would otherwise compile from source).
+    PROFILE_RUST_TARGETS=${PROFILE_RUST_TARGETS:-}
+    PROFILE_CARGO_INSTALL=${PROFILE_CARGO_INSTALL:-}
+    for v in NAME PACKAGES RUST_TOOLCHAIN RUST_COMPONENTS PROJECT_URL PROJECT_REF RUNNER_VERSION RUNNER_SHA256; do
         eval "val=\${PROFILE_$v:-}"
         [ -n "$val" ] || die "$1: PROFILE_$v is not set"
     done
@@ -726,6 +794,14 @@ load_profile() {
         *[!0-9.]*|'') die "$1: PROFILE_RUST_TOOLCHAIN must be an exact stable version (e.g. 1.99.0)" ;;
     esac
     PROFILE=$(basename "$1" .sh)
+}
+
+cmd_image_script() {
+    # Print the guest build script for a profile: for reading, and for `sh -n`
+    # (the self-test parses every shipped profile's script this way).
+    [ -n "$PROFILE_FILE" ] || { printf 'ci-jobvm: image script needs --profile FILE\n' >&2; exit 2; }
+    load_profile "$PROFILE_FILE"
+    guest_script_image 3128
 }
 
 ensure_base() {
@@ -782,12 +858,30 @@ echo "CI_JOBVM_IMAGE: rustc \$(runuser -u runner -- sh -c '~/.cargo/bin/rustc --
 echo "CI_JOBVM_IMAGE: crates cache for $PROFILE_PROJECT_URL@$PROFILE_PROJECT_REF"
 runuser -u runner -- sh -c 'git clone -q --depth 1 --branch $PROFILE_PROJECT_REF $PROFILE_PROJECT_URL /home/runner/project-cache && cd /home/runner/project-cache && ~/.cargo/bin/cargo fetch --locked 2>&1 | tail -1; cd /home/runner && rm -rf /home/runner/project-cache' \\
     || echo "CI_JOBVM_IMAGE: note: the crates cache could not be filled (jobs will fetch crates themselves)"
+# Optional: the project's cargo tools, compiled once here instead of by every
+# job. (Same heredoc rules: profile variables expand on the host, the loop
+# variable is escaped for the guest, no backticks.)
+if [ -n "$PROFILE_CARGO_INSTALL" ]; then
+    echo "CI_JOBVM_IMAGE: cargo install $PROFILE_CARGO_INSTALL (into the image)"
+    runuser -u runner -- sh -c 'set -e; for t in $PROFILE_CARGO_INSTALL; do ~/.cargo/bin/cargo install --locked "\$t" >/tmp/cargo-install.log 2>&1 || { tail -3 /tmp/cargo-install.log; exit 1; }; done' \\
+        || { echo "CI_JOBVM_IMAGE: FAIL cargo install"; systemctl poweroff; }
+    echo "CI_JOBVM_IMAGE: cargo tools: \$(runuser -u runner -- sh -c 'for t in $PROFILE_CARGO_INSTALL; do ~/.cargo/bin/"\$t" --version 2>&1 | head -1; done' | tr '\n' ';')"
+fi
 # (No backticks in this heredoc: it is unquoted, so backticks would run on the
 # host.) The listener's version print is the non-interactive sanity check: it
 # loads the runner's runtime. config.sh is NOT used: in runner 2.338.2
 # "config.sh --check" is not a check but the start of the interactive setup
 # (2026-12-05: it looped on "What is the URL of your repository?").
-echo "CI_JOBVM_IMAGE: runner listener: $(cd /opt/actions-runner && timeout 60 runuser -u runner -- ./bin/Runner.Listener --version </dev/null 2>&1 | tail -1)"
+# KNOWN, UNEXPLAINED (2026-12-05): in the build VM this check has aborted in
+# every build so far, while the identical command in a fresh boot of the
+# captured image answers with the version (image verify — the gate; every
+# build ends with it). Refuted: the proxy variables, 4 vCPU / 4 GB, an
+# account created in the same boot. So it prints the exit status and the
+# listener's own first lines here — "last line only" hid them — and it
+# decides nothing; the verification boot does.
+( cd /opt/actions-runner && timeout 60 runuser -u runner -- ./bin/Runner.Listener --version </dev/null >/tmp/listener.out 2>&1 ); lrc=\$?
+echo "CI_JOBVM_IMAGE: runner listener (build VM): rc=\$lrc, output: \$(head -4 /tmp/listener.out | tr '\n' '|')"
+rm -f /tmp/listener.out
 echo "CI_JOBVM_IMAGE: sizes: \$(du -sh /home/runner/.rustup /home/runner/.cargo /opt/actions-runner 2>/dev/null | tr '\n' ' ')"
 rm -f "\$apt_conf"
 apt-get clean
@@ -828,6 +922,8 @@ cmd_image_build() {
     [ "${VM_RC:-1}" = 0 ] && grep -q 'CI_JOBVM_IMAGE: DONE' "$bdir/serial.log" \
         || { cp -f "$bdir/serial.log" "$STORE/logs/$bid-serial.log"; rm -rf "$bdir"; die "the build VM did not finish (log: $STORE/logs/$bid-serial.log)"; }
     cp -f "$bdir/serial.log" "$STORE/logs/$bid-serial.log"
+    grep -a 'runner listener (build VM)' "$bdir/serial.log" | grep -aq 'rc=0, output: [0-9]' \
+        || log "note: the runner's listener did not answer in the build VM — $(grep -a 'runner listener (build VM)' "$bdir/serial.log" | tail -1 | sed 's/^.*rc=/rc=/' | cut -c1-200); the verification boot decides"
     out=$STORE/golden-$PROFILE.qcow2
     tmp=$out.tmp.$$
     log "capturing the golden image (compressed qcow2)"
@@ -949,7 +1045,7 @@ case "$cmd" in
         [ -n "$IMAGE_CMD" ] || usage
         shift
         case "$IMAGE_CMD" in
-            base|build|verify|info) ;;
+            base|build|verify|info|script) ;;
             *) printf 'ci-jobvm: unknown image command: %s\n\n' "$IMAGE_CMD" >&2; usage ;;
         esac
         cmd=image-$IMAGE_CMD ;;
@@ -999,4 +1095,5 @@ case "$cmd" in
     image-build) cmd_image_build ;;
     image-verify) cmd_image_verify ;;
     image-info) cmd_image_info ;;
+    image-script) cmd_image_script ;;
 esac
