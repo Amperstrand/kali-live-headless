@@ -261,3 +261,74 @@ registration, deny-by-default egress with a log.
   version 63 days after a newer release. Rebuild the image (bump the profile).
 - `config.sh --check` is not a check in runner 2.338.2 (it is the interactive
   setup); the tools do not call it.
+
+## 10. Hardware through labgrid (design — not built, not verified on hardware)
+
+Some projects need a board, and several of them need the same board. The
+question is how a job VM gets one without the properties of sections 1
+and 4 giving way.
+
+**The rule: a job VM never learns that a coordinator exists.** It already
+cannot reach one — its only route is the tunnel to the hub, and the
+coordinator listens on the site network (`dry-run`: `deny-lan`). The only
+way to get a device is to be lent one, and the lending happens outside
+the VM.
+
+```
+job VM ── no route to the coordinator ────────────────┐
+   │  exactly the lent device (USB passthrough / a serial socket)
+   ▼                                                  │
+QEMU (unprivileged) ◄── starts it with the device ── the factory
+                                                       │  asks, per job
+                                            the hardware broker (host side)
+                                                       │  acquire / release, tagged
+                                                       ▼
+                                            the labgrid coordinator
+```
+
+**A job asks by label, never by call.** A hardware job names a place as an
+extra runner label (`runs-on: [..., ci-jobvm, hw-stm32-ccid]`). The factory
+creates a VM for such a job only once the broker holds a lease on that
+place, and passes exactly that place's devices to the VM. The lease lasts
+as long as the VM: nothing to forget, nothing a job can hold longer than
+its own lifetime, and no API inside the VM to misuse. Queueing is where it
+already is — the job waits in GitHub's queue.
+
+**The broker** (part of the factory process, started by `run`, gone with
+it — no daemon) keeps one FIFO per place and grants the next lease when:
+
+- the place is free on the coordinator — held by nobody, human sessions
+  included; a hold is a hold regardless of who holds it;
+- no job VM of this factory holds it;
+- a per-place pause since the last job lease has elapsed, so a person is
+  never starved by a queue of jobs.
+
+Acquisitions carry a tag naming the lease, so only the broker can release
+what it took. On VM exit the lease is released at once; a factory that
+dies releases in its exit path, and `clean` releases what a crash left
+behind. (Acquisitions on this coordinator outlive the process that made
+them: on 2026-12-05 `labgrid-client who` listed holds five days old. The
+broker must therefore be tested for the crash case, not trusted.)
+
+**How a place's devices reach the VM** depends on the place's resources:
+
+| Resource | To the VM | Open |
+|---|---|---|
+| serial (`SerialPort`, `NetworkSerialPort`) | a socket QEMU offers as a serial device — no device node needed | — |
+| USB (`USBDevice`) | QEMU USB passthrough of exactly the named devices | the unprivileged QEMU must be given access to those nodes, without disturbing the exporter's own udev rules — unverified |
+| power (`NetworkPowerPort`) | not passed: stays with the broker | whether a job needs to switch power at all |
+
+**What has to be proven before this exists** (hardware, by hand): USB
+passthrough under an unprivileged QEMU; coexistence with labgrid's udev
+rules and the exporter; behaviour across a device reset inside the VM.
+
+**What can be built and tested first, with no hardware:** the broker's
+logic against a stand-in for `labgrid-client` — FIFO order; a place held
+by anyone is not granted; release on VM exit and on factory death; the
+pause. The stand-in must model the real client's behaviour (`acquire`
+refuses a held place; `who`'s output; tags), or it proves nothing.
+
+Status (2026-12-05): designed after reading the live coordinator's state
+through the client (13 places, 3 held by other sessions). No code, no
+lease taken, nothing acquired.
+
