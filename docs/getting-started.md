@@ -1,5 +1,8 @@
 # Getting started
 
+> **Status (owner decision, 2026-12-04): no self-hosted CI.** Step 5 ("Register
+> the CI runner") is history: do not register a runner.
+
 From a Linux workstation to a booted stick, a secured VM, and a CI
 runner — in the order that keeps every step verifiable. Read the
 [README threat model](../README.md#threat-model--read-this-before-use)

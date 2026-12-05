@@ -1,5 +1,9 @@
 # Ephemeral vs persistent runners — the fleet decision (#42)
 
+> **Superseded (owner decision, 2026-12-04): no self-hosted CI.** The fleet this
+> record decided on was removed; persistent vs ephemeral is moot unless CI on our
+> hardware is manually approved and triggered again.
+
 *Evidence gathered 2026-11-06 against the production fleet (9 orgs,
 15+ services on ai-legion, ~5 months of operational history across the
 campaign). Decision requested by roadmap Phase 3 item 5.*

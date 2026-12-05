@@ -1,5 +1,9 @@
 # Hosting secure VMs and a CI runner on the Legion live stick
 
+> **Status (owner decision, 2026-12-04): no self-hosted CI.** The runner part of
+> this runbook ("GitHub Actions runner") is history: do not install or register a
+> runner. CI on our hardware needs manual approval AND a manual trigger.
+
 This is the operator runbook for the Legion host and its `vps-ci` guest: a
 19 vCPU / 25 GB / 100 GB Debian 13 VM on the NTFS store, reachable only
 through `inr2.cashu.exchange:22023`, with a key-only SSH contract, a FIPS
