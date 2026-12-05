@@ -312,6 +312,7 @@ cleanup() {
     [ -n "$CUR_ID" ] && teardown_vm "$RAM/$CUR_ID"
     [ -n "$PROXY_PID" ] && kill "$PROXY_PID" 2>/dev/null
     [ -n "$REPO_SLUG" ] && [ -n "$CUR_ID" ] && deregister "$REPO_SLUG" "$CUR_ID"
+    log "exit $rc"
     exit "$rc"
 }
 
@@ -389,9 +390,11 @@ cmd_run() {
     [ -r "$IMAGE" ] || { printf 'ci-jobvm: no golden image at %s (tools/ci-jobvm-image.sh build --profile ...)\n' "$IMAGE" >&2; exit 3; }
     gh auth status >/dev/null 2>&1 || { printf 'ci-jobvm: gh is not logged in\n' >&2; exit 3; }
     need_tmpfs_ram
-    local port done=0 id dir jit labels
+    local port done=0 id dir jit labels started
     port=$(free_port)
-    mkdir -p "$RAM"
+    mkdir -p "$RAM" "$STORE/logs"
+    started=$(date +%Y%m%dT%H%M%SZ)
+    : > "$RAM/egress.log"                      # one log per factory run (tmpfs)
     python3 "$HERE/ci-jobvm-egress.py" --listen "127.0.0.1:$port" --allow "$ALLOWLIST" --log "$RAM/egress.log" & PROXY_PID=$!
     trap cleanup EXIT INT TERM
     sleep 0.5
@@ -424,7 +427,8 @@ cmd_run() {
         fi
         deregister "$REPO_SLUG" "$id"
     done
-    log "factory finished: $done job(s). Egress decisions are in $RAM/egress.log"
+    cp -f "$RAM/egress.log" "$STORE/logs/egress-$started.log"
+    log "factory finished: $done job(s). Egress decisions: $(grep -cE ' (ALLOW|DENY|FAIL) ' "$RAM/egress.log") — $STORE/logs/egress-$started.log"
 }
 
 cmd_status() {
