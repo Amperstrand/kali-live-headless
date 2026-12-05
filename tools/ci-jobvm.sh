@@ -181,8 +181,11 @@ CI_JOBVM_JIT
 chown runner:runner /run/ci-jobvm/jit && chmod 600 /run/ci-jobvm/jit
 echo "CI_JOBVM: runner starting ($2)"
 cd /opt/actions-runner
-runuser -u runner -- env https_proxy="\$https_proxy" http_proxy="\$http_proxy" HTTPS_PROXY="\$HTTPS_PROXY" \
-    HTTP_PROXY="\$HTTP_PROXY" no_proxy="\$no_proxy" NO_PROXY="\$NO_PROXY" \
+# PATH: jobs call cargo/rustc/rustup unqualified (as on GitHub's runners), but
+# rustup installed them into the runner user's home and the process inherits
+# the system PATH — without this every job would fail with "cargo: not found".
+runuser -u runner -- env PATH="/home/runner/.cargo/bin:\$PATH" https_proxy="\$https_proxy" http_proxy="\$http_proxy" \
+    HTTPS_PROXY="\$HTTPS_PROXY" HTTP_PROXY="\$HTTP_PROXY" no_proxy="\$no_proxy" NO_PROXY="\$NO_PROXY" \
     ./run.sh --jitconfig "\$(cat /run/ci-jobvm/jit)"
 rc=\$?
 rm -f /run/ci-jobvm/jit
