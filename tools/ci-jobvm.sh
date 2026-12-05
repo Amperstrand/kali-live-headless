@@ -15,6 +15,10 @@
 # On the live stick the same pieces apply; see docs/ci-jobvm.md.
 #
 # Usage:
+#   tools/ci-jobvm.sh image base
+#   tools/ci-jobvm.sh image build --profile FILE [--smp N] [--mem MB]
+#   tools/ci-jobvm.sh image verify [--image IMAGE]
+#   tools/ci-jobvm.sh image info [--image IMAGE]
 #   tools/ci-jobvm.sh dry-run [--image IMAGE] [--smp N] [--mem MB]
 #   tools/ci-jobvm.sh run --repo OWNER/NAME [--jobs N] [--label L]...
 #                      [--image IMAGE] [--smp N] [--mem MB] [--disk-gb N]
@@ -23,6 +27,19 @@
 #   tools/ci-jobvm.sh clean [--repo OWNER/NAME]
 #   tools/ci-jobvm.sh --self-test
 #
+#   image base    download the Debian cloud base and verify it against the
+#                 SHA-512 pinned in this script (once; ~350 MB).
+#   image build   build the golden image: boot a build VM from the base with
+#                 the same restricted network and proxy as a job VM, install
+#                 what the profile lists (packages, the runner — verified by
+#                 its published digest —, the Rust toolchain, a crates cache),
+#                 clean it, and capture it. Writes golden-<profile>.qcow2,
+#                 points golden.qcow2 at it, and records a manifest.
+#   image verify  boot the golden image as a job does (layer in tmpfs, no
+#                 network at all) and check what every job depends on: the
+#                 runner's listener starts, rustc and targets, the runner user
+#                 has no sudo. Every build ends with this; VERDICT: PASS/FAIL.
+#   image info    what a golden image is made of (its manifest).
 #   dry-run   boot one job VM with no runner and no GitHub: it probes its own
 #             network (allowlisted internet, host, site LAN, direct routes)
 #             and powers off. Prints VERDICT: PASS/FAIL and the timings.
@@ -37,9 +54,9 @@
 #             scripts parse, a seed ISO is built and listed, a layer carries
 #             its backing file.
 #
-#   --image   golden image (tools/ci-jobvm-image.sh); default
-#               $CI_JOBVM_STORE/golden.qcow2. dry-run also accepts the bare
-#               Debian cloud base (no runner in it).
+#   --image   golden image; default $CI_JOBVM_STORE/golden.qcow2 (the newest
+#               build). dry-run also accepts the bare Debian cloud base.
+#   --profile for image build: tools/ci-jobvm-profiles/<project>.sh
 #   --label   extra runner label (repeatable). Jobs target the default:
 #               runs-on: [self-hosted, Linux, X64, ci-jobvm]
 #   --smp/--mem/--disk-gb   VM size; defaults 4 vCPU / 4096 MB / 24 GB.
@@ -66,6 +83,15 @@ STORE=${CI_JOBVM_STORE:-/root/src/ci-jobvm-store}
 RAM=${CI_JOBVM_RAM:-/dev/shm/ci-jobvm}
 GOLDEN=${CI_JOBVM_IMAGE:-$STORE/golden.qcow2}
 BASE_IMAGE=$STORE/base/debian-13-genericcloud-amd64.qcow2
+BASE_NAME=debian-13-genericcloud-amd64.qcow2
+BASE_DIR_URL=https://cloud.debian.org/images/cloud/trixie/latest
+# Pinned 2026-12-05 from $BASE_DIR_URL/SHA512SUMS (fetched over TLS; the
+# directory publishes no detached signature). The base is what every golden
+# image is built from, so a different file must never be accepted silently.
+BASE_SHA512=f5bb8e84eb2b99de53f38b2cfaad68364bdcebace3007235c367678f03b628d18b09fc20ee214c25c85a6f3e6eb4cdb68fce9978337e8939ca1f35d76ecf8407
+PROFILE=
+PROFILE_FILE=
+IMAGE_CMD=
 ALLOWLIST=$HERE/ci-jobvm-allow.list
 LABEL=ci-jobvm
 PROXY_IN_VM=10.0.2.100        # where the VM reaches the egress proxy (guestfwd)
@@ -180,11 +206,14 @@ start_vm() {
     # $1 = job dir, $2 = proxy port
     qemu-img create -q -f qcow2 -b "$IMAGE" -F qcow2 "$1/disk.qcow2" "${DISK_GB}G"
     : > "$1/serial.log"
-    # restrict=on: no host, no site LAN, no internet — only guestfwd (the proxy).
+    # restrict=on: no host, no site LAN, no internet — only guestfwd (the proxy),
+    # and nothing at all when no proxy port is given (verification boots).
+    local nic="user,model=virtio-net-pci,restrict=on,ipv6=off"
+    [ -n "${2:-}" ] && nic="$nic,guestfwd=tcp:$PROXY_IN_VM:$2-cmd:nc 127.0.0.1 $2"
     qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp "$SMP" -m "$MEM" \
         -drive file="$1/disk.qcow2,if=virtio,format=qcow2,discard=unmap" \
         -drive file="$1/seed.iso,if=virtio,media=cdrom,format=raw,readonly=on" \
-        -nic "user,model=virtio-net-pci,restrict=on,ipv6=off,guestfwd=tcp:$PROXY_IN_VM:$2-cmd:nc 127.0.0.1 $2" \
+        -nic "$nic" \
         -display none -no-reboot -serial "file:$1/serial.log" \
         -monitor "unix:$1/monitor.sock,server,nowait" &
     QEMU_PID=$!
@@ -204,8 +233,8 @@ wait_vm() {
         total=$(wc -l < "$dir/serial.log")
         if [ "$total" -gt "$seen" ]; then
             sed -n "$((seen + 1)),${total}p" "$dir/serial.log" \
-                | grep -E 'CI_JOBVM:|Running job:|completed with result|Job result|A session for this runner already exists|Cannot connect' \
-                | sed -E 's/^.*(CI_JOBVM:|Running job:|completed with result|Job result|A session for this runner already exists|Cannot connect)/\1/' \
+                | grep -E 'CI_JOBVM(_IMAGE)?:|Running job:|completed with result|Job result|A session for this runner already exists|Cannot connect|note:|FAIL ' \
+                | sed -E 's/^.*(CI_JOBVM(_IMAGE)?:|Running job:|completed with result|Job result|A session for this runner already exists|Cannot connect|note:|FAIL )/\1/' \
                 | cut -c1-170 || true
             seen=$total
         fi
@@ -491,6 +520,235 @@ PY
     log "self-test finished"
 }
 
+# --- golden image -------------------------------------------------------------
+
+load_profile() {
+    # $1 = profile file. Every PROFILE_* variable is required: an image with an
+    # unknown toolchain or an unpinned runner is not a reproducible image.
+    local v
+    # shellcheck source=/dev/null
+    . "$1"
+    for v in NAME PACKAGES RUST_TOOLCHAIN RUST_COMPONENTS RUST_TARGETS PROJECT_URL PROJECT_REF RUNNER_VERSION RUNNER_SHA256; do
+        eval "val=\${PROFILE_$v:-}"
+        [ -n "$val" ] || die "$1: PROFILE_$v is not set"
+    done
+    case "$PROFILE_RUNNER_SHA256" in
+        *[!0-9a-f]*|'') die "$1: PROFILE_RUNNER_SHA256 must be a lowercase hex sha256" ;;
+    esac
+    [ ${#PROFILE_RUNNER_SHA256} -eq 64 ] || die "$1: PROFILE_RUNNER_SHA256 must be 64 hex digits"
+    case "$PROFILE_RUST_TOOLCHAIN" in
+        *[!0-9.]*|'') die "$1: PROFILE_RUST_TOOLCHAIN must be an exact stable version (e.g. 1.99.0)" ;;
+    esac
+    PROFILE=$(basename "$1" .sh)
+}
+
+ensure_base() {
+    # The Debian cloud base, verified against the pinned SHA-512.
+    local dir=$STORE/base
+    [ -r "$BASE_IMAGE" ] && return 0
+    need_cmds curl sha512sum
+    mkdir -p "$dir"
+    log "downloading the Debian cloud base (~350 MB) — once"
+    curl -fsSL --retry 3 --max-time 900 -o "$BASE_IMAGE.part" "$BASE_DIR_URL/$BASE_NAME" \
+        || die "could not download $BASE_DIR_URL/$BASE_NAME"
+    printf '%s  %s\n' "$BASE_SHA512" "$BASE_IMAGE.part" | sha512sum -c - >/dev/null \
+        || { rm -f "$BASE_IMAGE.part"; die "the downloaded base does not match the pinned SHA-512 — not accepted"; }
+    mv "$BASE_IMAGE.part" "$BASE_IMAGE" && chmod 444 "$BASE_IMAGE"
+    log "base image verified against the pinned SHA-512: ${BASE_SHA512:0:16}…"
+}
+
+guest_script_image() {
+    # $1 = proxy port. Requires load_profile. POSIX sh for the guest.
+    guest_common "$1"
+    cat <<BUILD
+export DEBIAN_FRONTEND=noninteractive
+apt_conf=/etc/apt/apt.conf.d/95ci-jobvm-proxy
+printf 'Acquire::http::Proxy "http://$PROXY_IN_VM:$1";\nAcquire::https::Proxy "http://$PROXY_IN_VM:$1";\n' > "\$apt_conf"
+echo "CI_JOBVM_IMAGE: apt: $(echo $PROFILE_PACKAGES | wc -w) packages"
+apt-get update -qq && apt-get install -y -qq --no-install-recommends $PROFILE_PACKAGES >/dev/null \\
+    || { echo "CI_JOBVM_IMAGE: FAIL apt"; systemctl poweroff; }
+id runner >/dev/null 2>&1 || useradd -m -s /bin/bash runner
+echo "CI_JOBVM_IMAGE: runner $PROFILE_RUNNER_VERSION (digest-pinned)"
+curl -fsSL --retry 3 -o /tmp/runner.tgz \\
+    https://github.com/actions/runner/releases/download/v$PROFILE_RUNNER_VERSION/actions-runner-linux-x64-$PROFILE_RUNNER_VERSION.tar.gz \\
+    || { echo "CI_JOBVM_IMAGE: FAIL runner download"; systemctl poweroff; }
+echo "$PROFILE_RUNNER_SHA256  /tmp/runner.tgz" | sha256sum -c - >/dev/null \\
+    || { echo "CI_JOBVM_IMAGE: FAIL runner digest"; systemctl poweroff; }
+mkdir -p /opt/actions-runner && tar -xzf /tmp/runner.tgz -C /opt/actions-runner && rm -f /tmp/runner.tgz
+chown -R runner:runner /opt/actions-runner
+( cd /opt/actions-runner && ./bin/installdependencies.sh >/dev/null 2>&1 ) \\
+    || echo "CI_JOBVM_IMAGE: note: installdependencies.sh did not succeed on \$(. /etc/os-release && echo \$PRETTY_NAME)"
+echo "CI_JOBVM_IMAGE: rust $PROFILE_RUST_TOOLCHAIN (+ $PROFILE_RUST_COMPONENTS; target $PROFILE_RUST_TARGETS)"
+# rustup-init takes one --component per flag (a space-separated list is
+# "unexpected argument") and one --target per flag.
+# (This heredoc is unquoted: the profile variables expand on the host, the
+# loop variables must be escaped so they expand in the guest.)
+set -- $PROFILE_RUST_COMPONENTS
+comps=""
+for c in "\$@"; do comps="\$comps --component \$c"; done
+set -- $PROFILE_RUST_TARGETS
+targets=""
+for t in "\$@"; do targets="\$targets --target \$t"; done
+runuser -u runner -- sh -c "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain $PROFILE_RUST_TOOLCHAIN \$comps \$targets > /tmp/rustup.log 2>&1" \
+    || { tail -5 /tmp/rustup.log; echo "CI_JOBVM_IMAGE: FAIL rustup"; systemctl poweroff; }
+# shellcheck disable=SC2088  # the tilde expands in the guest's shell, as runner
+echo "CI_JOBVM_IMAGE: rustc \$(runuser -u runner -- sh -c '~/.cargo/bin/rustc --version')"
+echo "CI_JOBVM_IMAGE: crates cache for $PROFILE_PROJECT_URL@$PROFILE_PROJECT_REF"
+runuser -u runner -- sh -c 'git clone -q --depth 1 --branch $PROFILE_PROJECT_REF $PROFILE_PROJECT_URL /home/runner/project-cache && cd /home/runner/project-cache && ~/.cargo/bin/cargo fetch --locked 2>&1 | tail -1; cd /home/runner && rm -rf /home/runner/project-cache' \\
+    || echo "CI_JOBVM_IMAGE: note: the crates cache could not be filled (jobs will fetch crates themselves)"
+# (No backticks in this heredoc: it is unquoted, so backticks would run on the
+# host.) The listener's version print is the non-interactive sanity check: it
+# loads the runner's runtime. config.sh is NOT used: in runner 2.338.2
+# "config.sh --check" is not a check but the start of the interactive setup
+# (2026-12-05: it looped on "What is the URL of your repository?").
+echo "CI_JOBVM_IMAGE: runner listener: $(cd /opt/actions-runner && timeout 60 runuser -u runner -- ./bin/Runner.Listener --version </dev/null 2>&1 | tail -1)"
+echo "CI_JOBVM_IMAGE: sizes: \$(du -sh /home/runner/.rustup /home/runner/.cargo /opt/actions-runner 2>/dev/null | tr '\n' ' ')"
+rm -f "\$apt_conf"
+apt-get clean
+rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /home/runner/.cache
+rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*.pub
+cloud-init clean --logs --machine-id
+fstrim -av 2>/dev/null | tail -1 || true
+echo "CI_JOBVM_IMAGE: DONE"
+systemctl poweroff
+BUILD
+}
+
+cmd_image_build() {
+    [ -n "$PROFILE_FILE" ] || usage
+    load_profile "$PROFILE_FILE"
+    need_root
+    need_cmds qemu-system-x86_64 qemu-img genisoimage nc socat python3
+    ensure_base
+    local port bdir bid out tmp manifest
+    mkdir -p "$STORE/build" "$STORE/logs" "$RAM"
+    port=$(free_port)
+    : > "$STORE/logs/image-build-egress.log"
+    python3 "$HERE/ci-jobvm-egress.py" --listen "127.0.0.1:$port" --allow "$ALLOWLIST" \
+        --log "$STORE/logs/image-build-egress.log" & PROXY_PID=$!
+    trap cleanup EXIT INT TERM
+    sleep 0.5
+    kill -0 "$PROXY_PID" 2>/dev/null || die "the egress proxy did not start"
+    bid=build-$PROFILE-$(date +%s)
+    bdir=$STORE/build/$bid
+    mkdir -p "$bdir"
+    IMAGE=$BASE_IMAGE
+    VM_WATCHDOG=5400
+    IDLE_TIMEOUT=$VM_WATCHDOG      # a build VM has no job to wait for
+    guest_script_image "$port" > "$bdir/user-data"
+    make_seed "$bdir"
+    log "image build: $bid from $(basename "$BASE_IMAGE") — ${SMP} vCPU, ${MEM} MB; layer on disk in $STORE/build"
+    start_vm "$bdir" "$port"
+    wait_vm "$bdir"
+    [ "${VM_RC:-1}" = 0 ] && grep -q 'CI_JOBVM_IMAGE: DONE' "$bdir/serial.log" \
+        || { cp -f "$bdir/serial.log" "$STORE/logs/$bid-serial.log"; rm -rf "$bdir"; die "the build VM did not finish (log: $STORE/logs/$bid-serial.log)"; }
+    cp -f "$bdir/serial.log" "$STORE/logs/$bid-serial.log"
+    out=$STORE/golden-$PROFILE.qcow2
+    tmp=$out.tmp.$$
+    log "capturing the golden image (compressed qcow2)"
+    qemu-img convert -c -O qcow2 "$bdir/disk.qcow2" "$tmp" && chmod 444 "$tmp" && mv -f "$tmp" "$out"
+    rm -rf "$bdir"
+    ln -sfn "$(basename "$out")" "$STORE/golden.qcow2"
+    manifest=$STORE/golden-$PROFILE.manifest
+    {
+        printf 'profile=%s\n' "$PROFILE"
+        printf 'built=%s\n' "$(date -u +%FT%TZ)"
+        printf 'base=%s\n' "$BASE_NAME"
+        printf 'base_sha512=%s\n' "$BASE_SHA512"
+        printf 'runner_version=%s\n' "$PROFILE_RUNNER_VERSION"
+        printf 'runner_sha256=%s\n' "$PROFILE_RUNNER_SHA256"
+        printf 'rust_toolchain=%s\n' "$PROFILE_RUST_TOOLCHAIN"
+        printf 'rust_components=%s\n' "$PROFILE_RUST_COMPONENTS"
+        printf 'rust_targets=%s\n' "$PROFILE_RUST_TARGETS"
+        printf 'project_cache=%s@%s\n' "$PROFILE_PROJECT_URL" "$PROFILE_PROJECT_REF"
+        printf 'packages=%s\n' "$PROFILE_PACKAGES"
+        printf 'golden_sha256=%s\n' "$(sha256sum "$out" | cut -d' ' -f1)"
+        printf 'golden_bytes=%s\n' "$(stat -c %s "$out")"
+        printf 'build_log=%s\n' "$STORE/logs/$bid-serial.log"
+        printf 'egress_log=%s\n' "$STORE/logs/image-build-egress.log"
+    } > "$manifest"
+    kill "$PROXY_PID" 2>/dev/null; PROXY_PID=
+    trap - EXIT INT TERM
+    log "golden image: $out ($(du -h "$out" | cut -f1)), manifest: $manifest; golden.qcow2 -> $(basename "$out")"
+    log "verifying the captured image, booted the way a job boots it"
+    IMAGE=$out cmd_image_verify
+}
+
+guest_script_verify() {
+    # POSIX sh; no network needed.
+    cat <<VERIFY
+#!/bin/sh
+exec >/dev/console 2>&1
+echo "CI_JOBVM_CHECK: listener \$(cd /opt/actions-runner && timeout 60 runuser -u runner -- ./bin/Runner.Listener --version </dev/null 2>&1 | tail -1)"
+echo "CI_JOBVM_CHECK: rustc \$(runuser -u runner -- /home/runner/.cargo/bin/rustc --version 2>&1)"
+echo "CI_JOBVM_CHECK: targets \$(runuser -u runner -- /home/runner/.cargo/bin/rustup target list --installed 2>/dev/null | tr '\n' ' ')"
+echo "CI_JOBVM_CHECK: runner groups \$(id -nG runner 2>&1)"
+echo "CI_JOBVM_CHECK: sudo group \$(id -nG runner 2>/dev/null | grep -cw sudo)"
+echo "CI_JOBVM_CHECK: root fs \$(df -h / | awk 'NR==2{print \$2}')"
+echo "CI_JOBVM_CHECK: DONE"
+systemctl poweroff
+VERIFY
+}
+
+cmd_image_verify() {
+    # Boots the golden image as a job VM would (layer in tmpfs, no network at
+    # all) and checks what every job depends on. Verdict from the VM's own output.
+    need_root
+    need_cmds qemu-system-x86_64 qemu-img genisoimage
+    local img=${IMAGE:-$GOLDEN} port dir name line
+    [ -r "$img" ] || { printf 'ci-jobvm: no image at %s\n' "$img" >&2; exit 3; }
+    need_tmpfs_ram
+    VM_WATCHDOG=240
+    name=verify-$(date +%s)
+    dir=$RAM/$name
+    CUR_ID=$name
+    trap cleanup EXIT INT TERM
+    mkdir -m 700 "$dir"
+    IMAGE=$img
+    guest_script_verify > "$dir/user-data"
+    make_seed "$dir"
+    log "verify: booting $name from $(basename "$(readlink -f "$img")")"
+    start_vm "$dir" ""
+    wait_vm "$dir"
+    teardown_vm "$dir"
+    CUR_ID=
+    line=$STORE/logs/$name-serial.log
+    log "VM gone; wall ${VM_WALL:-?} s (qemu rc ${VM_RC:-?})"
+    python3 - "$line" <<'PY'
+import re, sys
+text = open(sys.argv[1], errors="replace").read()
+get = lambda key: (re.search(r"CI_JOBVM_CHECK: " + key + r" (.*)", text) or [None, ""])[1].strip()
+bad = []
+lis = get("listener")
+if not re.fullmatch(r"\d+\.\d+\.\d+", lis): bad.append(f"runner listener: {lis!r}, want a version number")
+if not get("rustc").startswith("rustc "): bad.append(f"rustc: {get('rustc')!r}")
+if "thumbv7em" not in get("targets") and "x86_64" not in get("targets"): bad.append(f"targets: {get('targets')!r}")
+if "sudo" in get("runner groups").split(): bad.append("the runner user is in the sudo group (jobs must not have root)")
+if get("sudo group") != "0": bad.append("the runner user can sudo")
+if "CI_JOBVM_CHECK: DONE" not in text: bad.append("the verification VM did not finish")
+for l in text.splitlines():
+    if "CI_JOBVM_CHECK:" in l:
+        print("  " + re.sub(r"^.*(CI_JOBVM_CHECK:)", r"\1", l)[:160])
+print("VERDICT: " + ("PASS" if not bad else "FAIL — " + "; ".join(bad)))
+sys.exit(0 if not bad else 1)
+PY
+}
+
+cmd_image_info() {
+    local img=${IMAGE:-$GOLDEN} m
+    need_cmds qemu-img
+    [ -e "$img" ] || { printf 'ci-jobvm: no image at %s\n' "$img" >&2; exit 3; }
+    qemu-img info "$img" | grep -E 'virtual size|disk size|backing file' | sed 's/^/  /'
+    if [ -L "$img" ] || [ -f "${img%.qcow2}.manifest" ]; then
+        m=${img%.qcow2}.manifest
+        [ -f "$m" ] || { log "no manifest next to $img: its provenance is unknown"; return 0; }
+        sed 's/^/  /' "$m"
+        printf '  sha256 now: %s\n' "$(sha256sum "$img" | cut -d' ' -f1)"
+    else
+        log "no manifest for $img: its provenance is unknown"
+    fi
+}
+
 # --- argument parsing ----------------------------------------------------------
 
 cmd=${1:-}
@@ -500,6 +758,15 @@ case "$cmd" in
     -h|--help) usage ;;
     --self-test) cmd_self_test; exit $? ;;
     dry-run|run|status|clean) ;;
+    image)
+        IMAGE_CMD=${1:-}
+        [ -n "$IMAGE_CMD" ] || usage
+        shift
+        case "$IMAGE_CMD" in
+            base|build|verify|info) ;;
+            *) printf 'ci-jobvm: unknown image command: %s\n\n' "$IMAGE_CMD" >&2; usage ;;
+        esac
+        cmd=image-$IMAGE_CMD ;;
     *) printf 'ci-jobvm: unknown command: %s\n\n' "$cmd" >&2; usage ;;
 esac
 
@@ -514,6 +781,7 @@ while [ $# -gt 0 ]; do
         --disk-gb) DISK_GB=${2:?}; shift 2 ;;
         --idle-timeout) IDLE_TIMEOUT=${2:?}; shift 2 ;;
         --job-timeout) JOB_TIMEOUT=${2:?}; shift 2 ;;
+        --profile) PROFILE_FILE=${2:?}; shift 2 ;;
         *) printf 'ci-jobvm: unknown option for %s: %s\n\n' "$cmd" "$1" >&2; usage ;;
     esac
 done
@@ -522,4 +790,10 @@ case "$cmd" in
     run) cmd_run ;;
     status) cmd_status ;;
     clean) cmd_clean ;;
+    image-base)
+        need_cmds curl sha512sum
+        ensure_base ;;
+    image-build) cmd_image_build ;;
+    image-verify) cmd_image_verify ;;
+    image-info) cmd_image_info ;;
 esac
