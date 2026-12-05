@@ -31,6 +31,8 @@ Exit codes: 0 ok; 1 failure; 2 usage.
 import argparse
 import asyncio
 import fnmatch
+import ipaddress
+import socket
 import os
 import sys
 import time
@@ -142,6 +144,52 @@ async def read_head(reader):
     return head
 
 
+def public_sockaddrs(infos):
+    """Keep only (family, sockaddr) pairs whose address is a public unicast address.
+
+    The allowlist is by name. A name that resolves to something on the site
+    network (rebinding, a search domain, a split-horizon record) must not turn
+    into a connection to the site network: private, loopback, link-local,
+    reserved and multicast addresses are dropped here, and the connection is
+    then made to the address that was checked — not to the name again.
+    """
+    kept = []
+    for family, _stype, _proto, _canon, sockaddr in infos:
+        ip = ipaddress.ip_address(sockaddr[0])
+        if ip.is_global and not ip.is_multicast and not ip.is_reserved:
+            kept.append((family, sockaddr))
+    return kept
+
+
+class NonPublicAddress(Exception):
+    """The allowed name resolves to no public address."""
+
+
+async def resolve_public(host, port, timeout):
+    """Resolve `host` and keep only its public addresses (raises NonPublicAddress)."""
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await asyncio.wait_for(loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout=timeout)
+    except (OSError, TimeoutError) as exc:
+        raise OSError("name did not resolve: %s" % exc.__class__.__name__) from exc
+    candidates = public_sockaddrs(infos)
+    if not candidates:
+        raise NonPublicAddress("%s resolves to no public address" % host)
+    return candidates
+
+
+async def open_outbound(candidates, port, timeout):
+    """Connect to one of the addresses that were checked — never to the name again."""
+    last = None
+    for family, sockaddr in candidates:
+        try:
+            return await asyncio.wait_for(
+                asyncio.open_connection(sockaddr[0], port, family=family), timeout=timeout)
+        except (OSError, TimeoutError) as exc:
+            last = exc
+    raise last
+
+
 async def pipe(reader, writer):
     try:
         while True:
@@ -192,8 +240,19 @@ class Proxy:
                 await cwriter.drain()
                 return
             try:
-                sreader, swriter = await asyncio.wait_for(
-                    asyncio.open_connection(host, port), timeout=self.connect_timeout)
+                candidates = await resolve_public(host, port, self.connect_timeout)
+            except NonPublicAddress:
+                self.record("DENY", host, port, "resolves to no public address")
+                cwriter.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                await cwriter.drain()
+                return
+            except (OSError, TimeoutError) as exc:
+                self.record("FAIL", host, port, "resolve: %s" % exc)
+                cwriter.write(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                await cwriter.drain()
+                return
+            try:
+                sreader, swriter = await open_outbound(candidates, port, self.connect_timeout)
             except (OSError, TimeoutError) as exc:
                 self.record("FAIL", host, port, "connect from the host: %s" % exc.__class__.__name__)
                 cwriter.write(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
@@ -250,6 +309,18 @@ def self_test():
         got = parse_target(line)
         if got != want:
             raise SystemExit(f"ci-jobvm-egress: self-test: parse({line!r}) = {got}, want {want}")
+    def infos(*addrs):
+        fam = socket.AF_INET6 if ":" in addrs[0] else socket.AF_INET
+        return [(fam, socket.SOCK_STREAM, 6, "", (a, 443)) for a in addrs]
+    pub, v6 = "9.9.9.9", "2620:fe::fe"  # leak-ok: Quad9 public resolvers, the "public" fixtures
+    for addrs, want in ((("10.0.0.1",), 0), (("127.0.0.1",), 0), (("169.254.169.254",), 0),
+                        (("192.168.13.1",), 0), (("100.64.0.1",), 0), (("224.0.0.1",), 0),  # leak-ok: CGNAT shared space and multicast, unroutable filter fixtures
+                        (("::1",), 0), (("fe80::1",), 0), ((pub,), 1), ((v6,), 1),
+                        (("10.0.0.1", pub, "::1"), 1)):
+        got = len(public_sockaddrs(infos(*addrs)))
+        if got != want:
+            raise SystemExit(f"ci-jobvm-egress: self-test: public_sockaddrs({addrs}) kept {got}, want {want}")
+    print("ci-jobvm-egress: self-test: %d address-filter cases" % 11)
     for line in ("GET /index.html HTTP/1.1", "GET https://github.com/ HTTP/1.1", "CONNECT bad:x HTTP/1.1",
                  "CONNECT [::1]:99999 HTTP/1.1", "GARBAGE", "CONNECT a:1 b c HTTP/1.1"):
         if parse_target(line)[0] is not None:
