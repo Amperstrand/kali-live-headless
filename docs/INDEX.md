@@ -25,7 +25,7 @@ navigating the 30+ docs that accreted around it.
 
 ## VM hosting & the runner fleet
 - [`ci-campaign-accounting.md`](ci-campaign-accounting.md) — what the hosted-CI reduction bought, measured
-- [`runner-ephemerality-decision.md`](runner-ephemerality-decision.md) — why the fleet stays persistent (#42: the evidence)
+- [`runner-ephemerality-decision.md`](runner-ephemerality-decision.md) — the 2026-11-06 record (#42), superseded: the fleet was removed; see `ci-jobvm.md`
 - [`vm-host-legion.md`](vm-host-legion.md) — the operator runbook: host, store, network, security table, runners, ops
 - [`ci-jobvm.md`](ci-jobvm.md) — CI in throwaway VMs: one QEMU VM per job, one-time runner registration, deny-by-default egress proxy (`tools/ci-jobvm.sh`); prototype, stick path designed
 - [`vm-checklist.md`](vm-checklist.md) — the id→property contract `vm-check` asserts after every boot
