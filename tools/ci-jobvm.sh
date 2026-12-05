@@ -53,12 +53,16 @@
 #   net-pin       pin the hub's public address on this machine (once).
 #   image base    download the Debian cloud base and verify it against the
 #                 SHA-512 pinned in this script (once; ~350 MB).
-#   image build   build the golden image: boot a build VM from the base with
-#                 the same restricted network and proxy as a job VM, install
-#                 what the profile lists (packages, the runner — verified by
-#                 its published digest —, the Rust toolchain, a crates cache),
-#                 clean it, and capture it. Writes golden-<profile>.qcow2,
-#                 points golden.qcow2 at it, and records a manifest.
+#   image build   build what a profile declares, in a build VM with the same
+#                 restricted network and proxy as a job VM, and record a
+#                 manifest. The core profile (PROFILE_LAYER=core) is built
+#                 once from the base: the system, the runner (verified by its
+#                 published digest), the fleet's toolchain. A project profile
+#                 is a small layer on the core holding only what differs — a
+#                 version of its own, extra packages, cargo tools — and it
+#                 runs only on the core it was built on. Writes
+#                 golden-<profile>.qcow2; a project image becomes golden.qcow2.
+#                 `run --repo` picks the image built for that repository.
 #   image script  print the build VM's script for a profile — what `image
 #                 build` runs in the guest. For reading, and for `sh -n`.
 #   image verify  boot the golden image as a job does (layer in tmpfs, no
@@ -530,6 +534,7 @@ cmd_dry_run() {
     IMAGE=${IMAGE:-$GOLDEN}
     [ -r "$IMAGE" ] || IMAGE=$BASE_IMAGE
     [ -r "$IMAGE" ] || { printf 'ci-jobvm: no image (looked for the golden image and %s)\n' "$BASE_IMAGE" >&2; exit 3; }
+    check_image_chain "$IMAGE"
     local host_ip lan_ip port dir name
     host_ip=$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
     lan_ip=$(ip route show default | awk '{print $3; exit}')
@@ -593,8 +598,20 @@ cmd_run() {
     need_root
     need_cmds qemu-system-x86_64 qemu-img genisoimage nc socat python3 gh
     [ -n "$REPO_SLUG" ] || usage
+    # The image built for this repository, if there is exactly one. With
+    # several projects on a host, "the newest image" is the wrong default.
+    if [ -z "${IMAGE:-}" ]; then
+        pick=$(image_for_repo "$REPO_SLUG") || exit 3
+        if [ -n "$pick" ]; then
+            IMAGE=$pick
+            log "image for $REPO_SLUG: $(basename "$IMAGE"), built $(man_get "${IMAGE%.qcow2}.manifest" built)"
+        else
+            log "note: no image is built for $REPO_SLUG — using the newest project image, $(basename "$(readlink -f "$GOLDEN")")"
+        fi
+    fi
     IMAGE=${IMAGE:-$GOLDEN}
-    [ -r "$IMAGE" ] || { printf 'ci-jobvm: no golden image at %s (tools/ci-jobvm-image.sh build --profile ...)\n' "$IMAGE" >&2; exit 3; }
+    [ -r "$IMAGE" ] || { printf 'ci-jobvm: no image at %s (tools/ci-jobvm.sh image build --profile ...)\n' "$IMAGE" >&2; exit 3; }
+    check_image_chain "$IMAGE"
     # The registration credential. A token limited to this one repository is
     # the right one (CI_JOBVM_GH_TOKEN, or _FILE: fine-grained, Administration
     # write, one repository). Without it the factory uses whatever gh is logged
@@ -610,7 +627,7 @@ cmd_run() {
     [ -n "${GH_TOKEN:-}" ] && export GH_TOKEN
     gh auth status >/dev/null 2>&1 || { printf 'ci-jobvm: no registration credential (gh is not logged in, CI_JOBVM_GH_TOKEN is not set)\n' >&2; exit 3; }
     need_tmpfs_ram
-    local port done=0 id dir jit labels started
+    local port done=0 id dir jit labels started pick
     port=$(free_port)
     mkdir -p "$RAM" "$STORE/logs"
     started=$(date +%Y%m%dT%H%M%SZ)
@@ -731,17 +748,72 @@ PY
     grep -q '^Zm9vYmFy$' "$tmp/run" && echo "ci-jobvm: self-test: the one-time configuration lands in the guest script"
     grep -q -- '--jitconfig "$(cat /run/ci-jobvm/jit)"' "$tmp/run" \
         && echo "ci-jobvm: self-test: the configuration is passed to the runner from a file, not an argument"
-    # Every shipped profile: its image script must parse under /bin/sh (the guest
-    # runs dash). A quoting slip in the heredoc costs an image build otherwise.
+    # Profiles, features, and what a project layer adds on the core — against
+    # a core described by hand, so the expectations are explicit.
+    core_fake() {
+        # $1 = a directory. A stand-in store for these checks: a core manifest
+        # written by hand and a 1 MiB file standing in for the core image.
+        local d=$1/store
+        rm -rf "$d"
+        mkdir -p "$d"
+        qemu-img create -q -f qcow2 "$d/golden-core.qcow2" 1M
+        printf 'profile=core\nlayer=core\nbuilt=2026-01-01T00:00:00Z\nfeatures=rust\nrust_toolchain=1.99.0\nrust_components=rustfmt clippy\nrust_targets=thumbv7em-none-eabihf\nrunner_version=2.338.2\nrunner_sha256=%s\ngolden_sha256=%s\n' \
+            "$(printf '%064d' 0)" "$(sha256sum "$d/golden-core.qcow2" | cut -d' ' -f1)" > "$d/golden-core.manifest"
+        STORE=$d
+        load_core
+    }
+    store_real=$STORE
     nprof=0
-    for prof in "$HERE"/ci-jobvm-profiles/*.sh; do
-        [ -r "$prof" ] || continue
-        load_profile "$prof"
-        guest_script_image 3128 > "$tmp/image"
-        sh -n "$tmp/image" || die "self-test: $prof: the image script does not parse under /bin/sh"
-        nprof=$((nprof + 1))
-    done
-    echo "ci-jobvm: self-test: $nprof profile(s): image scripts parse under $(readlink -f /bin/sh)"
+    if command -v qemu-img >/dev/null 2>&1; then
+        for prof in "$HERE"/ci-jobvm-profiles/*.sh; do
+            [ -r "$prof" ] || continue
+            load_profile "$prof"
+            core_fake "$tmp"
+            if [ "$PROFILE_LAYER" = core ]; then guest_core_script 3128 > "$tmp/image"; else guest_project_script 3128 > "$tmp/image"; fi
+            sh -n "$tmp/image" || die "self-test: $prof: its build script does not parse under /bin/sh"
+            nprof=$((nprof + 1))
+        done
+        echo "ci-jobvm: self-test: $nprof profile(s): build scripts parse under $(readlink -f /bin/sh)"
+        load_profile "$HERE/ci-jobvm-profiles/core.sh"
+        guest_core_script 3128 > "$tmp/image"
+        grep -q '^run_step rustup as_runner sh -c "curl.*[0-9] \$comps \$targets"$' "$tmp/image" \
+            || die "self-test: the rust installer does not pass its flags to the shell that knows them"
+        echo "ci-jobvm: self-test: the rust installer passes its flags where the guest expands them"
+        load_profile "$HERE/ci-jobvm-profiles/tollgate-s3-rs.sh"
+        core_fake "$tmp"
+        guest_project_script 3128 > "$tmp/p"
+        grep -q 'sh[.]rustup[.]rs\|rustup toolchain install\|rustup target add' "$tmp/p" && die "self-test: tollgate-s3-rs needs no rust beyond the core, but its layer installs rust"
+        grep -q 'apt_install libpcsclite-dev' "$tmp/p" && grep -q 'cargo install --locked cargo-deny' "$tmp/p" || die "self-test: the tollgate-s3-rs layer lacks its feature or its cargo tools"
+        printf '%s\n' 'PROFILE_NAME=t' 'PROFILE_LAYER=project' 'PROFILE_FEATURES="rust"' 'PROFILE_RUST_TOOLCHAIN=1.94.1' 'PROFILE_RUST_TARGETS="riscv32imac-unknown-none-elf"' > "$tmp/t.sh"
+        ( load_profile "$tmp/t.sh"; guest_project_script 3128 ) > "$tmp/p"
+        grep -q 'rustup toolchain install 1.94.1' "$tmp/p" && grep -q 'rustup default 1.94.1' "$tmp/p" || die "self-test: a project's own toolchain version was not installed and made the default"
+        grep -q 'riscv32imac-unknown-none-elf' "$tmp/p" || die "self-test: a target the core lacks was not given to the project's toolchain"
+        printf '%s\n' 'PROFILE_NAME=t' 'PROFILE_LAYER=project' 'PROFILE_FEATURES="rust"' 'PROFILE_RUST_TARGETS="riscv32imac-unknown-none-elf"' 'PROFILE_RUST_EXTRA_TOOLCHAINS="1.94.1"' > "$tmp/t.sh"
+        ( load_profile "$tmp/t.sh"; guest_project_script 3128 ) > "$tmp/p"
+        grep -q 'rustup target add riscv32imac-unknown-none-elf' "$tmp/p" || die "self-test: a target the core lacks was not added"
+        grep -q 'rustup toolchain install 1.94.1' "$tmp/p" && ! grep -q 'rustup default' "$tmp/p" || die "self-test: an extra toolchain was not installed beside the default"
+        grep -q 'sh[.]rustup[.]rs' "$tmp/p" && die "self-test: the layer installs rustup although the core has it"
+        echo "ci-jobvm: self-test: a project layer holds only its difference from the core"
+        printf '%s\n' 'PROFILE_NAME=t' 'PROFILE_LAYER=project' 'PROFILE_FEATURES="rust pcsc-lite"' > "$tmp/t.sh"
+        ( load_profile "$tmp/t.sh" ) >/dev/null 2>&1 && die "self-test: an unknown feature was accepted"
+        printf '%s\n' 'PROFILE_NAME=t' 'PROFILE_LAYER=project' 'PROFILE_FEATURES="rust"' 'PROFILE_RUST_TOOLCHAIN="latest"' > "$tmp/t.sh"
+        ( load_profile "$tmp/t.sh" ) >/dev/null 2>&1 && die "self-test: a moving toolchain was accepted"
+        echo "ci-jobvm: self-test: an unknown feature and a moving toolchain are refused"
+        core_fake "$tmp"
+        qemu-img create -q -f qcow2 -b "$STORE/golden-core.qcow2" -F qcow2 "$STORE/golden-t.qcow2" 1M
+        printf 'profile=t\nlayer=project\ncore_sha256=%s\n' "$(sha256sum "$STORE/golden-core.qcow2" | cut -d' ' -f1)" > "$STORE/golden-t.manifest"
+        ( check_image_chain "$STORE/golden-t.qcow2" ) || die "self-test: a layer on the right core was refused"
+        printf 'profile=t\nlayer=project\ncore_sha256=%s\n' "$(printf '%064d' 1)" > "$STORE/golden-t.manifest"
+        ( check_image_chain "$STORE/golden-t.qcow2" ) >/dev/null 2>&1 && die "self-test: a layer built on another core was accepted"
+        echo "ci-jobvm: self-test: a project layer runs only on the core it was built on"
+        printf 'profile=a\nlayer=project\nproject_repo=Amperstrand/x\n' > "$STORE/golden-a.manifest"
+        [ "$(image_for_repo Amperstrand/x)" = "$STORE/golden-a.qcow2" ] || die "self-test: the image for a repository was not found"
+        [ -z "$(image_for_repo Amperstrand/y)" ] || die "self-test: an image was found for a repository that has none"
+        echo "ci-jobvm: self-test: the image for a repository is found by its manifest"
+    else
+        echo "ci-jobvm: self-test: profile and layer checks skipped (qemu-img missing)"
+    fi
+    STORE=$store_real
     # A project allowlist may add to the default, never remove from it.
     [ -z "$(allowlist_missing_entries "$HERE/ci-jobvm-allow.list" "$HERE/ci-jobvm-allow.list")" ] \
         || die "self-test: the default allowlist is not contained in itself"
@@ -770,38 +842,357 @@ PY
     log "self-test finished"
 }
 
-# --- golden image -------------------------------------------------------------
+# --- golden images: a core, and one layer per project --------------------------
+#
+# A profile declares what a job VM for a project contains: feature flags, the
+# dependencies it adds, and — only where it differs from the core — versions.
+#   PROFILE_LAYER     core | project (default: project)
+#   PROFILE_FEATURES  feature flags, space-separated: rust cargo-tools pcsclite
+#                     crates-cache
+#   PROFILE_PACKAGES  apt packages beyond the features (a core: its base set)
+#   PROFILE_RUST_TOOLCHAIN, _COMPONENTS, _TARGETS   parameters of `rust`
+#   PROFILE_RUST_EXTRA_TOOLCHAINS  other exact versions to install as well
+#   PROFILE_CARGO_INSTALL          parameters of `cargo-tools`
+#   PROFILE_PROJECT_URL, _REF      parameters of `crates-cache`; the URL also
+#                     names the repository an image is for (`run --repo` finds
+#                     the image by it)
+#   PROFILE_RUNNER_VERSION, _SHA256  core only: the runner every image shares
+# The core image holds what projects share and is built once. A project image
+# is a delta on it — only what differs — and records which core it was built
+# on; it refuses to run on any other.
 
-load_profile() {
-    # $1 = profile file. Every PROFILE_* variable is required: an image with an
-    # unknown toolchain or an unpinned runner is not a reproducible image.
-    local v
-    # shellcheck source=/dev/null
-    . "$1"
-    # PROFILE_RUST_TARGETS may be empty (a host-only project); PROFILE_CARGO_INSTALL
-    # is optional (cargo tools each job would otherwise compile from source).
-    PROFILE_RUST_TARGETS=${PROFILE_RUST_TARGETS:-}
-    PROFILE_CARGO_INSTALL=${PROFILE_CARGO_INSTALL:-}
-    for v in NAME PACKAGES RUST_TOOLCHAIN RUST_COMPONENTS PROJECT_URL PROJECT_REF RUNNER_VERSION RUNNER_SHA256; do
-        eval "val=\${PROFILE_$v:-}"
-        [ -n "$val" ] || die "$1: PROFILE_$v is not set"
-    done
-    case "$PROFILE_RUNNER_SHA256" in
-        *[!0-9a-f]*|'') die "$1: PROFILE_RUNNER_SHA256 must be a lowercase hex sha256" ;;
+feature_list() { echo "rust cargo-tools pcsclite crates-cache"; }
+
+feature_apt() {
+    # The apt packages a feature needs. Dies on an unknown feature, so a typo
+    # in a profile cannot become an image that silently lacks something.
+    case "$1" in
+        rust|cargo-tools|crates-cache) ;;
+        pcsclite) echo libpcsclite-dev ;;
+        *) die "unknown feature '$1' (known: $(feature_list))" ;;
     esac
-    [ ${#PROFILE_RUNNER_SHA256} -eq 64 ] || die "$1: PROFILE_RUNNER_SHA256 must be 64 hex digits"
-    case "$PROFILE_RUST_TOOLCHAIN" in
-        *[!0-9.]*|'') die "$1: PROFILE_RUST_TOOLCHAIN must be an exact stable version (e.g. 1.99.0)" ;;
-    esac
-    PROFILE=$(basename "$1" .sh)
 }
 
-cmd_image_script() {
-    # Print the guest build script for a profile: for reading, and for `sh -n`
-    # (the self-test parses every shipped profile's script this way).
-    [ -n "$PROFILE_FILE" ] || { printf 'ci-jobvm: image script needs --profile FILE\n' >&2; exit 2; }
-    load_profile "$PROFILE_FILE"
-    guest_script_image 3128
+token_ok() { case "$1" in ''|*[!A-Za-z0-9._+-]*) return 1 ;; esac; }
+list_ok() { local t; for t in $1; do token_ok "$t" || return 1; done; }
+version_ok() { case "$1" in ''|[!0-9]*|*[!0-9.]*|*..*|*.) return 1 ;; esac; }
+has_word() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
+union_words() { local w; printf '%s' "$1"; for w in $2; do has_word "$1" "$w" || printf ' %s' "$w"; done; }
+missing_words() { local w; for w in $2; do has_word "$1" "$w" || printf '%s ' "$w"; done; }
+
+load_profile() {
+    # $1 = profile file. Sources it and checks every value: declared and well
+    # formed, or empty. A token that reaches a guest script is a plain token.
+    local p=$1 f
+    # Nothing of a profile loaded before may survive into this one.
+    unset PROFILE_NAME PROFILE_LAYER PROFILE_FEATURES PROFILE_PACKAGES PROFILE_RUST_TOOLCHAIN \
+        PROFILE_RUST_COMPONENTS PROFILE_RUST_TARGETS PROFILE_RUST_EXTRA_TOOLCHAINS PROFILE_CARGO_INSTALL \
+        PROFILE_PROJECT_URL PROFILE_PROJECT_REF PROFILE_RUNNER_VERSION PROFILE_RUNNER_SHA256
+    # shellcheck source=/dev/null
+    . "$p"
+    PROFILE_FILE=$p
+    PROFILE=$(basename "$p" .sh)
+    PROFILE_LAYER=${PROFILE_LAYER:-project}
+    case "$PROFILE_LAYER" in core|project) ;; *) die "$p: PROFILE_LAYER must be core or project" ;; esac
+    PROFILE_FEATURES=${PROFILE_FEATURES:-}
+    [ -n "$PROFILE_FEATURES" ] || die "$p: PROFILE_FEATURES is not set (known: $(feature_list))"
+    for f in $PROFILE_FEATURES; do feature_apt "$f" >/dev/null; done
+    PROFILE_PACKAGES=${PROFILE_PACKAGES:-}
+    list_ok "$PROFILE_PACKAGES" || die "$p: PROFILE_PACKAGES has a malformed package name"
+    PROFILE_RUST_TOOLCHAIN=${PROFILE_RUST_TOOLCHAIN:-}
+    PROFILE_RUST_COMPONENTS=${PROFILE_RUST_COMPONENTS:-}
+    PROFILE_RUST_TARGETS=${PROFILE_RUST_TARGETS:-}
+    PROFILE_RUST_EXTRA_TOOLCHAINS=${PROFILE_RUST_EXTRA_TOOLCHAINS:-}
+    PROFILE_CARGO_INSTALL=${PROFILE_CARGO_INSTALL:-}
+    PROFILE_PROJECT_URL=${PROFILE_PROJECT_URL:-}
+    PROFILE_PROJECT_REF=${PROFILE_PROJECT_REF:-}
+    [ -z "$PROFILE_RUST_TOOLCHAIN" ] || version_ok "$PROFILE_RUST_TOOLCHAIN" \
+        || die "$p: PROFILE_RUST_TOOLCHAIN must be an exact version (e.g. 1.99.0), or empty for the core's"
+    list_ok "$PROFILE_RUST_COMPONENTS" || die "$p: PROFILE_RUST_COMPONENTS is malformed"
+    list_ok "$PROFILE_RUST_TARGETS" || die "$p: PROFILE_RUST_TARGETS is malformed"
+    for f in $PROFILE_RUST_EXTRA_TOOLCHAINS; do version_ok "$f" || die "$p: PROFILE_RUST_EXTRA_TOOLCHAINS must list exact versions"; done
+    list_ok "$PROFILE_CARGO_INSTALL" || die "$p: PROFILE_CARGO_INSTALL is malformed"
+    case "$PROFILE_PROJECT_URL" in '') ;; https://github.com/*/*.git) ;; *) die "$p: PROFILE_PROJECT_URL must look like https://github.com/OWNER/NAME.git" ;; esac
+    list_ok "$PROFILE_PROJECT_REF" || die "$p: PROFILE_PROJECT_REF is malformed"
+    has_word "$PROFILE_FEATURES" rust || [ -z "$PROFILE_RUST_TOOLCHAIN$PROFILE_RUST_COMPONENTS$PROFILE_RUST_TARGETS$PROFILE_RUST_EXTRA_TOOLCHAINS" ] \
+        || die "$p: PROFILE_RUST_* is set, but the rust feature is not"
+    has_word "$PROFILE_FEATURES" cargo-tools || [ -z "$PROFILE_CARGO_INSTALL" ] \
+        || die "$p: PROFILE_CARGO_INSTALL is set, but the cargo-tools feature is not"
+    if has_word "$PROFILE_FEATURES" crates-cache; then
+        [ -n "$PROFILE_PROJECT_URL" ] && [ -n "$PROFILE_PROJECT_REF" ] || die "$p: the crates-cache feature needs PROFILE_PROJECT_URL and PROFILE_PROJECT_REF"
+    fi
+    [ -z "$PROFILE_PROJECT_REF" ] || [ -n "$PROFILE_PROJECT_URL" ] || die "$p: PROFILE_PROJECT_REF without PROFILE_PROJECT_URL"
+    if [ "$PROFILE_LAYER" = core ]; then
+        [ -n "$PROFILE_PACKAGES" ] || die "$p: a core needs PROFILE_PACKAGES"
+        has_word "$PROFILE_FEATURES" rust && { version_ok "$PROFILE_RUST_TOOLCHAIN" || die "$p: a core with the rust feature needs PROFILE_RUST_TOOLCHAIN, an exact version"; }
+        PROFILE_RUNNER_VERSION=${PROFILE_RUNNER_VERSION:-}
+        PROFILE_RUNNER_SHA256=${PROFILE_RUNNER_SHA256:-}
+        version_ok "$PROFILE_RUNNER_VERSION" || die "$p: PROFILE_RUNNER_VERSION must be an exact version"
+        case "$PROFILE_RUNNER_SHA256" in *[!0-9a-f]*|'') die "$p: PROFILE_RUNNER_SHA256 must be a lowercase hex sha256" ;; esac
+        [ ${#PROFILE_RUNNER_SHA256} -eq 64 ] || die "$p: PROFILE_RUNNER_SHA256 must be 64 hex digits"
+    else
+        [ -z "${PROFILE_RUNNER_VERSION:-}${PROFILE_RUNNER_SHA256:-}" ] || die "$p: the runner comes from the core image — a project profile does not pin it"
+        PROFILE_RUNNER_VERSION=
+        PROFILE_RUNNER_SHA256=
+    fi
+}
+
+man_get() { awk -v k="$2" -F= '$1 == k { print substr($0, index($0, "=") + 1); exit }' "$1"; }
+
+load_core() {
+    # What the core image contains, from its manifest: the reference a project
+    # layer is computed against. The image file itself is checked where it is
+    # used (verify_core, check_image_chain).
+    local k v
+    [ -r "$STORE/golden-core.manifest" ] \
+        || die "no core image in $STORE — build it first: tools/ci-jobvm.sh image build --profile tools/ci-jobvm-profiles/core.sh"
+    CORE_IMAGE=$STORE/golden-core.qcow2
+    CORE_FEATURES='' CORE_rust_toolchain='' CORE_rust_components='' CORE_rust_targets='' CORE_runner_version='' CORE_runner_sha256=''
+    while IFS='=' read -r k v; do
+        case "$k" in
+            features) CORE_FEATURES=$v ;;
+            rust_toolchain) CORE_rust_toolchain=$v ;;
+            rust_components) CORE_rust_components=$v ;;
+            rust_targets) CORE_rust_targets=$v ;;
+            runner_version) CORE_runner_version=$v ;;
+            runner_sha256) CORE_runner_sha256=$v ;;
+        esac
+    done < "$STORE/golden-core.manifest"
+    [ -n "$CORE_FEATURES" ] || die "the core manifest is incomplete: no features"
+}
+
+verify_core() {
+    # The core image file is what its manifest says it is.
+    local have
+    [ -r "$CORE_IMAGE" ] || die "the core image is missing: $CORE_IMAGE — build the core first"
+    have=$(sha256sum "$CORE_IMAGE" | cut -d' ' -f1)
+    [ "$have" = "$(man_get "$STORE/golden-core.manifest" golden_sha256)" ] \
+        || die "the core image does not match its manifest — rebuild the core"
+}
+
+check_image_chain() {
+    # $1 = image. A project image is a delta on the core and is valid only for
+    # exactly the core it was built on — checked by content, because a rebuilt
+    # core would otherwise sit, changed, under a stale layer.
+    local img m want have
+    img=$(readlink -f "$1")
+    m=${img%.qcow2}.manifest
+    [ -r "$m" ] || return 0                       # not built by this tool
+    [ "$(man_get "$m" layer)" = project ] || return 0
+    load_core
+    want=$(man_get "$m" core_sha256)
+    have=$(sha256sum "$CORE_IMAGE" | cut -d' ' -f1)
+    [ "$want" = "$have" ] \
+        || die "$(basename "$img") was built on a different core image (built on ${want:0:12}…, the core is now ${have:0:12}…) — rebuild it: tools/ci-jobvm.sh image build --profile tools/ci-jobvm-profiles/$(man_get "$m" profile).sh"
+    qemu-img info --backing-chain "$img" 2>/dev/null | grep -q "backing file: $CORE_IMAGE" \
+        || die "$(basename "$img") does not sit on $CORE_IMAGE — rebuild it"
+}
+
+image_for_repo() {
+    # $1 = OWNER/NAME. Prints the one project image built for that repository,
+    # by its manifest — or nothing. With several projects on a host, "the
+    # newest image" is the wrong default for a factory.
+    local m n=0 found=
+    [ -d "$STORE" ] || return 0
+    for m in "$STORE"/golden-*.manifest; do
+        [ -r "$m" ] || continue
+        [ "$(man_get "$m" layer)" = project ] && [ "$(man_get "$m" project_repo)" = "$1" ] || continue
+        found=${m%.manifest}.qcow2
+        n=$((n + 1))
+    done
+    [ "$n" -le 1 ] || { printf 'ci-jobvm: %s images are built for %s — give --image\n' "$n" "$1" >&2; return 1; }
+    [ -n "$found" ] && printf '%s\n' "$found"
+    return 0
+}
+
+# --- the build scripts (run by the build VM; POSIX sh, the guest's /bin/sh) -----
+
+guest_echo() {
+    # $@ = a milestone line, expanded here. Emits the guest's echo for it: a
+    # bare line here would be a command in the guest.
+    printf 'echo "CI_JOBVM_IMAGE: %s"\n' "$*"
+}
+
+guest_prelude() {
+    # What every build script has: honest failures, and the runner's PATH.
+    cat <<'PRELUDE'
+export DEBIAN_FRONTEND=noninteractive
+apt_conf=/etc/apt/apt.conf.d/95ci-jobvm-proxy
+run_step() {
+    # $1 = label, then a command. Its last line on success; on failure its last
+    # 15 lines, a FAIL line, and poweroff — never a silent skip.
+    step_label=$1; shift
+    if "$@" >/tmp/step.log 2>&1; then
+        tail -1 /tmp/step.log
+    else
+        echo "CI_JOBVM_IMAGE: FAIL $step_label"; tail -15 /tmp/step.log; systemctl poweroff; exit 1
+    fi
+}
+as_runner() { runuser -u runner -- env PATH="/home/runner/.cargo/bin:$PATH" "$@"; }
+apt_install() {
+    # $@ = packages. Fresh lists every time: an image is cleaned after its build.
+    run_step 'apt-get update' apt-get update -qq
+    run_step "apt-get install: $*" apt-get install -y -qq --no-install-recommends "$@"
+}
+PRELUDE
+}
+
+guest_apt_conf() {
+    # $1 = proxy port. apt goes through the proxy like everything else.
+    printf "printf 'Acquire::http::Proxy \"http://%s:%s\";\\nAcquire::https::Proxy \"http://%s:%s\";\\n' > \"\$apt_conf\"\n" \
+        "$PROXY_IN_VM" "$1" "$PROXY_IN_VM" "$1"
+}
+
+guest_listener_check() {
+    # The listener's version print is the non-interactive sanity check: it
+    # loads the runner's runtime. config.sh is NOT used: in runner 2.338.2
+    # "config.sh --check" is not a check but the start of the interactive setup
+    # (2026-12-05: it looped on "What is the URL of your repository?").
+    # Informational. In the five builds made with the old script this check
+    # aborted every time. With this script it answers, and the old form
+    # answers on every fresh boot since — so it was never the command, but
+    # something about those build VMs, never identified. The verification
+    # boot after every build is the gate; this only shows the exit status and
+    # the listener's own first lines.
+    cat <<'LISTENER'
+( cd /opt/actions-runner && timeout 60 runuser -u runner -- ./bin/Runner.Listener --version </dev/null >/tmp/listener.out 2>&1 ); lrc=$?
+echo "CI_JOBVM_IMAGE: runner listener (build VM): rc=$lrc, output: $(head -4 /tmp/listener.out | tr '\n' '|')"
+rm -f /tmp/listener.out
+LISTENER
+}
+
+guest_rust_flags() {
+    # $1 = components, $2 = targets: rustup takes one flag per value.
+    printf '%s\n' "set -- $1"' ; comps=""; for c in "$@"; do comps="$comps --component $c"; done' \
+        "set -- $2"' ; targets=""; for t in "$@"; do targets="$targets --target $t"; done'
+}
+
+guest_rust_init() {
+    # $1 = exact toolchain, $2 = components, $3 = targets: rustup itself, and
+    # the toolchain as the default.
+    guest_echo "rust $1 (+ $2; target $3)"
+    guest_rust_flags "$2" "$3"
+    # Double quotes on purpose: $comps and $targets belong to the script's own
+    # shell. In single quotes the inner sh would expand them — to nothing — and
+    # rustup would install a bare toolchain (2026-12-05: it did, and only the
+    # verification boot caught it).
+    printf '%s\n' "run_step rustup as_runner sh -c \"curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain $1 \$comps \$targets\""
+    echo "echo \"CI_JOBVM_IMAGE: rustc \$(as_runner rustc --version)\""
+}
+
+guest_cargo_tools() {
+    # $1 = cargo tools to compile into the image, once, instead of by every job.
+    local t
+    [ -n "$1" ] || return 0
+    guest_echo "cargo install $1 (into the image)"
+    for t in $1; do
+        printf '%s\n' "run_step 'cargo install $t' as_runner sh -c 'cargo install --locked $t'"
+    done
+    echo "echo \"CI_JOBVM_IMAGE: cargo tools: \$(as_runner sh -c 'for t in $1; do ~/.cargo/bin/\$t --version 2>&1 | head -1; done' | tr '\n' ';')\""
+}
+
+guest_crates_cache() {
+    guest_echo "crates cache for $PROFILE_PROJECT_URL@$PROFILE_PROJECT_REF"
+    printf '%s\n' "out=\$(as_runner sh -c 'git clone -q --depth 1 --branch $PROFILE_PROJECT_REF $PROFILE_PROJECT_URL /home/runner/project-cache && cd /home/runner/project-cache && cargo fetch --locked && cd /home/runner && rm -rf /home/runner/project-cache' 2>&1) && printf '%s\\n' \"\$out\" | tail -1 || echo \"CI_JOBVM_IMAGE: note: the crates cache could not be filled (jobs will fetch crates themselves)\""
+}
+
+guest_epilogue() {
+    cat <<'EPILOGUE'
+rm -f /etc/apt/apt.conf.d/95ci-jobvm-proxy
+apt-get clean
+rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /home/runner/.cache
+rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_pub
+cloud-init clean --logs --machine-id
+fstrim -av 2>/dev/null | tail -1 || true
+echo "CI_JOBVM_IMAGE: DONE"
+systemctl poweroff
+EPILOGUE
+}
+
+guest_core_script() {
+    # $1 = proxy port. The core: the base system's packages, the runner, then
+    # the features — in full. Requires load_profile (a core).
+    local pkgs f
+    pkgs="$PROFILE_PACKAGES"
+    for f in $PROFILE_FEATURES; do pkgs="$pkgs $(feature_apt "$f")"; done
+    pkgs=$(echo $pkgs)
+    guest_common "$1"
+    guest_prelude
+    guest_apt_conf "$1"
+    guest_echo "apt: $(echo $pkgs | wc -w) packages"
+    echo "apt_install $pkgs"
+    echo 'id runner >/dev/null 2>&1 || useradd -m -s /bin/bash runner'
+    printf '%s\n' "echo \"CI_JOBVM_IMAGE: runner $PROFILE_RUNNER_VERSION (digest-pinned)\"" \
+        "run_step 'runner download' curl -fsSL --retry 3 -o /tmp/runner.tgz https://github.com/actions/runner/releases/download/v$PROFILE_RUNNER_VERSION/actions-runner-linux-x64-$PROFILE_RUNNER_VERSION.tar.gz" \
+        "echo '$PROFILE_RUNNER_SHA256  /tmp/runner.tgz' | sha256sum -c - >/dev/null || { echo 'CI_JOBVM_IMAGE: FAIL runner digest'; systemctl poweroff; exit 1; }" \
+        "run_step 'runner unpack' sh -c 'mkdir -p /opt/actions-runner && tar -xzf /tmp/runner.tgz -C /opt/actions-runner && rm -f /tmp/runner.tgz'" \
+        "run_step 'runner owner' chown -R runner:runner /opt/actions-runner"
+    cat <<'DEPENDENCIES'
+( cd /opt/actions-runner && ./bin/installdependencies.sh >/tmp/installdependencies.log 2>&1 ) || echo "CI_JOBVM_IMAGE: note: installdependencies.sh did not succeed on $(. /etc/os-release && echo $PRETTY_NAME)"
+DEPENDENCIES
+    guest_listener_check
+    for f in $PROFILE_FEATURES; do
+        case $f in
+            rust) guest_rust_init "$PROFILE_RUST_TOOLCHAIN" "$PROFILE_RUST_COMPONENTS" "$PROFILE_RUST_TARGETS" ;;
+            cargo-tools) guest_cargo_tools "$PROFILE_CARGO_INSTALL" ;;
+            crates-cache) guest_crates_cache ;;
+            pcsclite) ;;
+        esac
+    done
+    guest_epilogue
+}
+
+guest_feature_project() {
+    # $1 = feature, for a project layer: only what the core does not have.
+    # Requires load_core. Leaves EFF_RUST_* as what the image ends up with.
+    local f=$1 t mc mt
+    case $f in
+        rust)
+            EFF_RUST_TOOLCHAIN=${PROFILE_RUST_TOOLCHAIN:-$CORE_rust_toolchain}
+            EFF_RUST_COMPONENTS=$(union_words "$CORE_rust_components" "$PROFILE_RUST_COMPONENTS")
+            EFF_RUST_TARGETS=$(union_words "$CORE_rust_targets" "$PROFILE_RUST_TARGETS")
+            [ -n "$EFF_RUST_TOOLCHAIN" ] || die "$PROFILE_FILE: the core has no rust, and the profile names no PROFILE_RUST_TOOLCHAIN"
+            if ! has_word "$CORE_FEATURES" rust; then
+                guest_rust_init "$EFF_RUST_TOOLCHAIN" "$EFF_RUST_COMPONENTS" "$EFF_RUST_TARGETS"
+            elif [ "$EFF_RUST_TOOLCHAIN" != "$CORE_rust_toolchain" ]; then
+                # This project's own version: installed beside the core's and
+                # made the default, so rustup needs no network in a job.
+                guest_echo "rust $EFF_RUST_TOOLCHAIN (this project's own version; the core has $CORE_rust_toolchain)"
+                guest_rust_flags "$EFF_RUST_COMPONENTS" "$EFF_RUST_TARGETS"
+                printf '%s\n' "run_step 'rustup toolchain $EFF_RUST_TOOLCHAIN' as_runner rustup toolchain install $EFF_RUST_TOOLCHAIN --profile minimal \$comps \$targets" \
+                    "run_step 'rustup default' as_runner rustup default $EFF_RUST_TOOLCHAIN"
+            else
+                mc=$(missing_words "$CORE_rust_components" "$PROFILE_RUST_COMPONENTS")
+                mt=$(missing_words "$CORE_rust_targets" "$PROFILE_RUST_TARGETS")
+                [ -z "$mc" ] || printf '%s\n' "run_step 'rustup component add' as_runner rustup component add $mc"
+                [ -z "$mt" ] || printf '%s\n' "run_step 'rustup target add' as_runner rustup target add $mt"
+                guest_echo "rust: the core's $EFF_RUST_TOOLCHAIN; components added: '$mc'; targets added: '$mt'"
+            fi
+            for t in $PROFILE_RUST_EXTRA_TOOLCHAINS; do
+                printf '%s\n' "run_step 'rustup toolchain $t' as_runner rustup toolchain install $t --profile minimal"
+            done
+            echo "echo \"CI_JOBVM_IMAGE: rustc \$(as_runner rustc --version); toolchains \$(as_runner rustup toolchain list | tr '\n' ' ')\""
+            ;;
+        cargo-tools) guest_cargo_tools "$PROFILE_CARGO_INSTALL" ;;
+        crates-cache) guest_crates_cache ;;
+        pcsclite) has_word "$CORE_FEATURES" pcsclite || echo "apt_install $(feature_apt pcsclite)" ;;
+    esac
+}
+
+guest_project_script() {
+    # $1 = proxy port. Only what differs from the core. Requires load_profile
+    # (a project) and load_core.
+    local f pkgs
+    pkgs=$(echo $PROFILE_PACKAGES)               # a feature installs its own packages
+    guest_common "$1"
+    guest_prelude
+    guest_apt_conf "$1"
+    if [ -n "$pkgs" ]; then
+        guest_echo "apt: $(echo $pkgs | wc -w) packages beyond the core"
+        echo "apt_install $pkgs"
+    fi
+    for f in $PROFILE_FEATURES; do guest_feature_project "$f"; done
+    guest_epilogue
 }
 
 ensure_base() {
@@ -819,88 +1210,37 @@ ensure_base() {
     log "base image verified against the pinned SHA-512: ${BASE_SHA512:0:16}…"
 }
 
-guest_script_image() {
-    # $1 = proxy port. Requires load_profile. POSIX sh for the guest.
-    guest_common "$1"
-    cat <<BUILD
-export DEBIAN_FRONTEND=noninteractive
-apt_conf=/etc/apt/apt.conf.d/95ci-jobvm-proxy
-printf 'Acquire::http::Proxy "http://$PROXY_IN_VM:$1";\nAcquire::https::Proxy "http://$PROXY_IN_VM:$1";\n' > "\$apt_conf"
-echo "CI_JOBVM_IMAGE: apt: $(echo $PROFILE_PACKAGES | wc -w) packages"
-apt-get update -qq && apt-get install -y -qq --no-install-recommends $PROFILE_PACKAGES >/dev/null \\
-    || { echo "CI_JOBVM_IMAGE: FAIL apt"; systemctl poweroff; }
-id runner >/dev/null 2>&1 || useradd -m -s /bin/bash runner
-echo "CI_JOBVM_IMAGE: runner $PROFILE_RUNNER_VERSION (digest-pinned)"
-curl -fsSL --retry 3 -o /tmp/runner.tgz \\
-    https://github.com/actions/runner/releases/download/v$PROFILE_RUNNER_VERSION/actions-runner-linux-x64-$PROFILE_RUNNER_VERSION.tar.gz \\
-    || { echo "CI_JOBVM_IMAGE: FAIL runner download"; systemctl poweroff; }
-echo "$PROFILE_RUNNER_SHA256  /tmp/runner.tgz" | sha256sum -c - >/dev/null \\
-    || { echo "CI_JOBVM_IMAGE: FAIL runner digest"; systemctl poweroff; }
-mkdir -p /opt/actions-runner && tar -xzf /tmp/runner.tgz -C /opt/actions-runner && rm -f /tmp/runner.tgz
-chown -R runner:runner /opt/actions-runner
-( cd /opt/actions-runner && ./bin/installdependencies.sh >/dev/null 2>&1 ) \\
-    || echo "CI_JOBVM_IMAGE: note: installdependencies.sh did not succeed on \$(. /etc/os-release && echo \$PRETTY_NAME)"
-echo "CI_JOBVM_IMAGE: rust $PROFILE_RUST_TOOLCHAIN (+ $PROFILE_RUST_COMPONENTS; target $PROFILE_RUST_TARGETS)"
-# rustup-init takes one --component per flag (a space-separated list is
-# "unexpected argument") and one --target per flag.
-# (This heredoc is unquoted: the profile variables expand on the host, the
-# loop variables must be escaped so they expand in the guest.)
-set -- $PROFILE_RUST_COMPONENTS
-comps=""
-for c in "\$@"; do comps="\$comps --component \$c"; done
-set -- $PROFILE_RUST_TARGETS
-targets=""
-for t in "\$@"; do targets="\$targets --target \$t"; done
-runuser -u runner -- sh -c "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain $PROFILE_RUST_TOOLCHAIN \$comps \$targets > /tmp/rustup.log 2>&1" \
-    || { tail -5 /tmp/rustup.log; echo "CI_JOBVM_IMAGE: FAIL rustup"; systemctl poweroff; }
-# shellcheck disable=SC2088  # the tilde expands in the guest's shell, as runner
-echo "CI_JOBVM_IMAGE: rustc \$(runuser -u runner -- sh -c '~/.cargo/bin/rustc --version')"
-echo "CI_JOBVM_IMAGE: crates cache for $PROFILE_PROJECT_URL@$PROFILE_PROJECT_REF"
-runuser -u runner -- sh -c 'git clone -q --depth 1 --branch $PROFILE_PROJECT_REF $PROFILE_PROJECT_URL /home/runner/project-cache && cd /home/runner/project-cache && ~/.cargo/bin/cargo fetch --locked 2>&1 | tail -1; cd /home/runner && rm -rf /home/runner/project-cache' \\
-    || echo "CI_JOBVM_IMAGE: note: the crates cache could not be filled (jobs will fetch crates themselves)"
-# Optional: the project's cargo tools, compiled once here instead of by every
-# job. (Same heredoc rules: profile variables expand on the host, the loop
-# variable is escaped for the guest, no backticks.)
-if [ -n "$PROFILE_CARGO_INSTALL" ]; then
-    echo "CI_JOBVM_IMAGE: cargo install $PROFILE_CARGO_INSTALL (into the image)"
-    runuser -u runner -- sh -c 'set -e; for t in $PROFILE_CARGO_INSTALL; do ~/.cargo/bin/cargo install --locked "\$t" >/tmp/cargo-install.log 2>&1 || { tail -3 /tmp/cargo-install.log; exit 1; }; done' \\
-        || { echo "CI_JOBVM_IMAGE: FAIL cargo install"; systemctl poweroff; }
-    echo "CI_JOBVM_IMAGE: cargo tools: \$(runuser -u runner -- sh -c 'for t in $PROFILE_CARGO_INSTALL; do ~/.cargo/bin/"\$t" --version 2>&1 | head -1; done' | tr '\n' ';')"
-fi
-# (No backticks in this heredoc: it is unquoted, so backticks would run on the
-# host.) The listener's version print is the non-interactive sanity check: it
-# loads the runner's runtime. config.sh is NOT used: in runner 2.338.2
-# "config.sh --check" is not a check but the start of the interactive setup
-# (2026-12-05: it looped on "What is the URL of your repository?").
-# KNOWN, UNEXPLAINED (2026-12-05): in the build VM this check has aborted in
-# every build so far, while the identical command in a fresh boot of the
-# captured image answers with the version (image verify — the gate; every
-# build ends with it). Refuted: the proxy variables, 4 vCPU / 4 GB, an
-# account created in the same boot. So it prints the exit status and the
-# listener's own first lines here — "last line only" hid them — and it
-# decides nothing; the verification boot does.
-( cd /opt/actions-runner && timeout 60 runuser -u runner -- ./bin/Runner.Listener --version </dev/null >/tmp/listener.out 2>&1 ); lrc=\$?
-echo "CI_JOBVM_IMAGE: runner listener (build VM): rc=\$lrc, output: \$(head -4 /tmp/listener.out | tr '\n' '|')"
-rm -f /tmp/listener.out
-echo "CI_JOBVM_IMAGE: sizes: \$(du -sh /home/runner/.rustup /home/runner/.cargo /opt/actions-runner 2>/dev/null | tr '\n' ' ')"
-rm -f "\$apt_conf"
-apt-get clean
-rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /home/runner/.cache
-rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*.pub
-cloud-init clean --logs --machine-id
-fstrim -av 2>/dev/null | tail -1 || true
-echo "CI_JOBVM_IMAGE: DONE"
-systemctl poweroff
-BUILD
+# --- the commands ---------------------------------------------------------------
+
+cmd_image_script() {
+    # Print the build VM's script for a profile — what `image build` runs in
+    # the guest. For reading, and for `sh -n`.
+    [ -n "$PROFILE_FILE" ] || { printf 'ci-jobvm: image script needs --profile FILE\n' >&2; exit 2; }
+    load_profile "$PROFILE_FILE"
+    if [ "$PROFILE_LAYER" = core ]; then
+        guest_core_script 3128
+        return
+    fi
+    load_core
+    EFF_RUST_TOOLCHAIN='' EFF_RUST_COMPONENTS='' EFF_RUST_TARGETS=''
+    guest_project_script 3128
 }
 
 cmd_image_build() {
+    # Builds the core from the base, or a project layer on the core; then
+    # verifies what it captured, booted the way a job boots it.
     [ -n "$PROFILE_FILE" ] || usage
     load_profile "$PROFILE_FILE"
     need_root
     need_cmds qemu-system-x86_64 qemu-img genisoimage nc socat python3
-    ensure_base
-    local port bdir bid out tmp manifest
+    EFF_RUST_TOOLCHAIN='' EFF_RUST_COMPONENTS='' EFF_RUST_TARGETS=''
+    if [ "$PROFILE_LAYER" = core ]; then
+        ensure_base
+    else
+        load_core
+        verify_core
+    fi
+    local port bdir bid out tmp manifest repo
     mkdir -p "$STORE/build" "$STORE/logs" "$RAM"
     port=$(free_port)
     : > "$STORE/logs/image-build-egress.log"
@@ -911,12 +1251,16 @@ cmd_image_build() {
     bid=build-$PROFILE-$(date +%s)
     bdir=$STORE/build/$bid
     install -d -m 700 -o "$VM_USER" -g "$VM_USER" "$bdir"
-    IMAGE=$BASE_IMAGE
-    VM_WATCHDOG=5400
-    IDLE_TIMEOUT=$VM_WATCHDOG      # a build VM has no job to wait for
-    guest_script_image "$port" > "$bdir/user-data"
+    if [ "$PROFILE_LAYER" = core ]; then
+        IMAGE=$BASE_IMAGE
+        guest_core_script "$port" > "$bdir/user-data"
+        log "image build: $bid — the core, from $(basename "$BASE_IMAGE"); ${SMP} vCPU, ${MEM} MB; layer on disk in $STORE/build"
+    else
+        IMAGE=$CORE_IMAGE
+        guest_project_script "$port" > "$bdir/user-data"
+        log "image build: $bid — the $PROFILE layer, on the core built $(man_get "$STORE/golden-core.manifest" built); ${SMP} vCPU, ${MEM} MB"
+    fi
     make_seed "$bdir"
-    log "image build: $bid from $(basename "$BASE_IMAGE") — ${SMP} vCPU, ${MEM} MB; layer on disk in $STORE/build"
     start_vm "$bdir" "$port"
     wait_vm "$bdir"
     [ "${VM_RC:-1}" = 0 ] && grep -q 'CI_JOBVM_IMAGE: DONE' "$bdir/serial.log" \
@@ -926,58 +1270,103 @@ cmd_image_build() {
         || log "note: the runner's listener did not answer in the build VM — $(grep -a 'runner listener (build VM)' "$bdir/serial.log" | tail -1 | sed 's/^.*rc=/rc=/' | cut -c1-200); the verification boot decides"
     out=$STORE/golden-$PROFILE.qcow2
     tmp=$out.tmp.$$
-    log "capturing the golden image (compressed qcow2)"
-    qemu-img convert -c -O qcow2 "$bdir/disk.qcow2" "$tmp" && chmod 444 "$tmp" && mv -f "$tmp" "$out"
+    if [ "$PROFILE_LAYER" = core ]; then
+        log "capturing the core image (compressed qcow2)"
+        qemu-img convert -c -O qcow2 "$bdir/disk.qcow2" "$tmp" && chmod 444 "$tmp" && mv -f "$tmp" "$out" \
+            || { rm -f "$tmp"; die "could not capture the core image"; }
+    else
+        # The project image is the build VM's layer: only what differs from the
+        # core, with the core as its backing file. Converted with that backing
+        # file, compressed — which keeps it a layer (tested 2026-12-05 on
+        # throwaway images: identical content, only its own clusters written).
+        # Without -B the same command would flatten the core into every project.
+        log "capturing the project layer (compressed, on the core)"
+        qemu-img convert -q -c -O qcow2 -B "$CORE_IMAGE" -F qcow2 "$bdir/disk.qcow2" "$tmp" \
+            && chmod 444 "$tmp" && mv -f "$tmp" "$out" \
+            || { rm -f "$tmp"; die "could not capture the project layer"; }
+        ln -sfn "$(basename "$out")" "$STORE/golden.qcow2"
+    fi
     rm -rf "$bdir"
-    ln -sfn "$(basename "$out")" "$STORE/golden.qcow2"
     manifest=$STORE/golden-$PROFILE.manifest
+    repo=${PROFILE_PROJECT_URL#https://github.com/}
+    repo=${repo%.git}
     {
         printf 'profile=%s\n' "$PROFILE"
+        printf 'layer=%s\n' "$PROFILE_LAYER"
         printf 'built=%s\n' "$(date -u +%FT%TZ)"
-        printf 'base=%s\n' "$BASE_NAME"
-        printf 'base_sha512=%s\n' "$BASE_SHA512"
-        printf 'runner_version=%s\n' "$PROFILE_RUNNER_VERSION"
-        printf 'runner_sha256=%s\n' "$PROFILE_RUNNER_SHA256"
-        printf 'rust_toolchain=%s\n' "$PROFILE_RUST_TOOLCHAIN"
-        printf 'rust_components=%s\n' "$PROFILE_RUST_COMPONENTS"
-        printf 'rust_targets=%s\n' "$PROFILE_RUST_TARGETS"
-        printf 'project_cache=%s@%s\n' "$PROFILE_PROJECT_URL" "$PROFILE_PROJECT_REF"
+        printf 'features=%s\n' "$PROFILE_FEATURES"
+        if [ "$PROFILE_LAYER" = core ]; then
+            printf 'base=%s\n' "$BASE_NAME"
+            printf 'base_sha512=%s\n' "$BASE_SHA512"
+            printf 'rust_toolchain=%s\n' "$PROFILE_RUST_TOOLCHAIN"
+            printf 'rust_components=%s\n' "$PROFILE_RUST_COMPONENTS"
+            printf 'rust_targets=%s\n' "$PROFILE_RUST_TARGETS"
+            printf 'cargo_tools=%s\n' "$PROFILE_CARGO_INSTALL"
+            printf 'runner_version=%s\n' "$PROFILE_RUNNER_VERSION"
+            printf 'runner_sha256=%s\n' "$PROFILE_RUNNER_SHA256"
+        else
+            printf 'core_sha256=%s\n' "$(sha256sum "$CORE_IMAGE" | cut -d' ' -f1)"
+            printf 'rust_toolchain=%s\n' "$EFF_RUST_TOOLCHAIN"
+            printf 'rust_components=%s\n' "$EFF_RUST_COMPONENTS"
+            printf 'rust_targets=%s\n' "$EFF_RUST_TARGETS"
+            printf 'cargo_tools=%s\n' "$PROFILE_CARGO_INSTALL"
+            printf 'runner_version=%s\n' "$CORE_runner_version"
+            printf 'runner_sha256=%s\n' "$CORE_runner_sha256"
+        fi
+        printf 'rust_extra_toolchains=%s\n' "$PROFILE_RUST_EXTRA_TOOLCHAINS"
         printf 'packages=%s\n' "$PROFILE_PACKAGES"
+        printf 'project_repo=%s\n' "$repo"
+        printf 'project_cache=%s@%s\n' "$PROFILE_PROJECT_URL" "$PROFILE_PROJECT_REF"
         printf 'golden_sha256=%s\n' "$(sha256sum "$out" | cut -d' ' -f1)"
         printf 'golden_bytes=%s\n' "$(stat -c %s "$out")"
         printf 'build_log=%s\n' "$STORE/logs/$bid-serial.log"
         printf 'egress_log=%s\n' "$STORE/logs/image-build-egress.log"
     } > "$manifest"
-    kill "$PROXY_PID" 2>/dev/null; PROXY_PID=
+    kill "$PROXY_PID" 2>/dev/null
+    PROXY_PID=
     trap - EXIT INT TERM
-    log "golden image: $out ($(du -h "$out" | cut -f1)), manifest: $manifest; golden.qcow2 -> $(basename "$out")"
+    if [ "$PROFILE_LAYER" = core ]; then
+        log "core image: $out ($(du -h "$out" | cut -f1)), manifest: $manifest"
+    else
+        log "project image: $out ($(du -h "$out" | cut -f1)) — a layer on $(basename "$CORE_IMAGE"); manifest: $manifest; golden.qcow2 -> $(basename "$out")"
+    fi
     log "verifying the captured image, booted the way a job boots it"
     IMAGE=$out cmd_image_verify
 }
 
 guest_script_verify() {
-    # POSIX sh; no network needed.
-    cat <<VERIFY
+    # POSIX sh; no network needed. Probes what a manifest can require.
+    cat <<'VERIFY'
 #!/bin/sh
 exec >/dev/console 2>&1
-echo "CI_JOBVM_CHECK: listener \$(cd /opt/actions-runner && timeout 60 runuser -u runner -- ./bin/Runner.Listener --version </dev/null 2>&1 | tail -1)"
-echo "CI_JOBVM_CHECK: rustc \$(runuser -u runner -- /home/runner/.cargo/bin/rustc --version 2>&1)"
-echo "CI_JOBVM_CHECK: targets \$(runuser -u runner -- /home/runner/.cargo/bin/rustup target list --installed 2>/dev/null | tr '\n' ' ')"
-echo "CI_JOBVM_CHECK: runner groups \$(id -nG runner 2>&1)"
-echo "CI_JOBVM_CHECK: sudo group \$(id -nG runner 2>/dev/null | grep -cw sudo)"
-echo "CI_JOBVM_CHECK: root fs \$(df -h / | awk 'NR==2{print \$2}')"
+( cd /opt/actions-runner && timeout 60 runuser -u runner -- ./bin/Runner.Listener --version </dev/null >/tmp/listener.out 2>&1 ); lrc=$?
+echo "CI_JOBVM_CHECK: listener $(head -1 /tmp/listener.out) (rc=$lrc)"
+p() { runuser -u runner -- env PATH="/home/runner/.cargo/bin:$PATH" "$@" 2>&1 | tr '\n' ' '; }
+echo "CI_JOBVM_CHECK: rustc $(p rustc --version)"
+echo "CI_JOBVM_CHECK: toolchains $(p rustup toolchain list)"
+echo "CI_JOBVM_CHECK: targets $(p rustup target list --installed)"
+echo "CI_JOBVM_CHECK: components $(p rustup component list --installed)"
+echo "CI_JOBVM_CHECK: tools $(cd /home/runner/.cargo/bin 2>/dev/null && for t in *; do case $t in cargo|cargo-clippy|cargo-fmt|cargo-miri|clippy-driver|rls|rust-analyzer|rustc|rustdoc|rustfmt|rustup) ;; *) printf '%s=%s; ' "$t" "$(timeout 20 runuser -u runner -- env PATH="/home/runner/.cargo/bin:$PATH" "./$t" --version 2>&1 | head -1)" ;; esac; done)"
+echo "CI_JOBVM_CHECK: runner groups $(id -nG runner 2>&1)"
+echo "CI_JOBVM_CHECK: sudo group $(id -nG runner 2>/dev/null | grep -cw sudo)"
 echo "CI_JOBVM_CHECK: DONE"
 systemctl poweroff
 VERIFY
 }
 
 cmd_image_verify() {
-    # Boots the golden image as a job VM would (layer in tmpfs, no network at
-    # all) and checks what every job depends on. Verdict from the VM's own output.
+    # Boots an image the way a job VM does (layer in tmpfs, no network at all)
+    # and checks it against its own manifest: the runner's listener starts,
+    # the manifest's toolchain, components, targets and tools are there, and
+    # the runner user has no sudo. Verdict from the VM's own output.
     need_root
     need_cmds qemu-system-x86_64 qemu-img genisoimage
-    local img=${IMAGE:-$GOLDEN} port dir name line
+    local img=${IMAGE:-$GOLDEN} port dir name line m
+    img=$(readlink -f "$img")
     [ -r "$img" ] || { printf 'ci-jobvm: no image at %s\n' "$img" >&2; exit 3; }
+    m=${img%.qcow2}.manifest
+    [ -r "$m" ] || { printf 'ci-jobvm: no manifest next to %s — not an image this tool built\n' "$img" >&2; exit 3; }
+    check_image_chain "$img"
     need_tmpfs_ram
     VM_WATCHDOG=240
     name=verify-$(date +%s)
@@ -988,44 +1377,77 @@ cmd_image_verify() {
     IMAGE=$img
     guest_script_verify > "$dir/user-data"
     make_seed "$dir"
-    log "verify: booting $name from $(basename "$(readlink -f "$img")")"
+    log "verify: booting $name from $(basename "$img")"
     start_vm "$dir" ""
     wait_vm "$dir"
     teardown_vm "$dir"
     CUR_ID=
     line=$STORE/logs/$name-serial.log
     log "VM gone; wall ${VM_WALL:-?} s (qemu rc ${VM_RC:-?})"
-    python3 - "$line" <<'PY'
+    python3 - "$m" "$line" <<'PY'
 import re, sys
-text = open(sys.argv[1], errors="replace").read()
-get = lambda key: (re.search(r"CI_JOBVM_CHECK: " + key + r" (.*)", text) or [None, ""])[1].strip()
+man = {}
+for line in open(sys.argv[1], errors="replace"):
+    if "=" in line:
+        k, v = line.rstrip("\n").split("=", 1)
+        man[k] = v
+text = open(sys.argv[2], errors="replace").read()
+
+def get(key):
+    m = re.search(r"CI_JOBVM_CHECK: " + key + r" ?(.*)", text)
+    return m.group(1).strip() if m else ""
+
 bad = []
 lis = get("listener")
-if not re.fullmatch(r"\d+\.\d+\.\d+", lis): bad.append(f"runner listener: {lis!r}, want a version number")
-if not get("rustc").startswith("rustc "): bad.append(f"rustc: {get('rustc')!r}")
-if "thumbv7em" not in get("targets") and "x86_64" not in get("targets"): bad.append(f"targets: {get('targets')!r}")
-if "sudo" in get("runner groups").split(): bad.append("the runner user is in the sudo group (jobs must not have root)")
-if get("sudo group") != "0": bad.append("the runner user can sudo")
-if "CI_JOBVM_CHECK: DONE" not in text: bad.append("the verification VM did not finish")
+if not re.search(r"\d+\.\d+\.\d+", lis) or not lis.endswith("(rc=0)"):
+    bad.append(f"runner listener: {lis[:160]!r}, want a version number and rc=0")
+if man.get("rust_toolchain", ""):
+    if man["rust_toolchain"] not in get("rustc"):
+        bad.append(f"rustc: {get('rustc')[:80]!r}, want {man['rust_toolchain']}")
+    installed = get("targets").split()
+    for t in man.get("rust_targets", "").split():
+        if t not in installed:
+            bad.append(f"target {t} is not installed")
+    components = get("components").split()
+    for c in man.get("rust_components", "").split():
+        if not any(x == c or x.startswith(c + "-") for x in components):
+            bad.append(f"component {c} is not installed")
+    toolchains = get("toolchains").split()
+    for v in man.get("rust_extra_toolchains", "").split():
+        if not any(x == v or x.startswith(v + "-") for x in toolchains):
+            bad.append(f"toolchain {v} is not installed")
+tools = get("tools")
+for t in man.get("cargo_tools", "").split():
+    if not re.search(re.escape(t) + r"=.*\d+\.\d+", tools):
+        bad.append(f"cargo tool {t} did not report a version")
+if "sudo" in get("runner groups").split():
+    bad.append("the runner user is in the sudo group (jobs must not have root)")
+if get("sudo group") != "0":
+    bad.append("the runner user can sudo")
+if "CI_JOBVM_CHECK: DONE" not in text:
+    bad.append("the verification VM did not finish")
 for l in text.splitlines():
     if "CI_JOBVM_CHECK:" in l:
-        print("  " + re.sub(r"^.*(CI_JOBVM_CHECK:)", r"\1", l)[:160])
+        print("  " + re.sub(r"^.*(CI_JOBVM_CHECK:)", r"\1", l)[:200])
 print("VERDICT: " + ("PASS" if not bad else "FAIL — " + "; ".join(bad)))
 sys.exit(0 if not bad else 1)
 PY
 }
 
 cmd_image_info() {
+    # What an image is: qemu's view of it, its chain to the core, its manifest.
     local img m
     need_cmds qemu-img
-    img=$(readlink -f "${IMAGE:-$GOLDEN}")      # golden.qcow2 is a symlink to the newest build
+    img=$(readlink -f "${IMAGE:-$GOLDEN}")
     [ -e "$img" ] || { printf 'ci-jobvm: no image at %s\n' "$img" >&2; exit 3; }
     qemu-img info "$img" | grep -E 'virtual size|disk size|backing file' | sed 's/^/  /'
-    if [ -L "$img" ] || [ -f "${img%.qcow2}.manifest" ]; then
-        m=${img%.qcow2}.manifest
-        [ -f "$m" ] || { log "no manifest next to $img: its provenance is unknown"; return 0; }
+    m=${img%.qcow2}.manifest
+    if [ -f "$m" ]; then
         sed 's/^/  /' "$m"
         printf '  sha256 now: %s\n' "$(sha256sum "$img" | cut -d' ' -f1)"
+        if [ "$(man_get "$m" layer)" = project ]; then
+            check_image_chain "$img" && log "it sits on the core it was built on"
+        fi
     else
         log "no manifest for $img: its provenance is unknown"
     fi

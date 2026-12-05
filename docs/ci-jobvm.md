@@ -44,32 +44,58 @@ factory's registration token is whatever `gh` is logged in as.
 | `tools/ci-jobvm.sh` | the factory: `image base`, `image build`, `image verify`, `image info`, `image script`, `dry-run`, `run`, `status`, `clean`, `net-*`, `--self-test` |
 | `tools/ci-jobvm-egress.py` | the egress proxy (Python 3, standard library only) |
 | `tools/ci-jobvm-allow.list` | the default allowlist: GitHub's documented hosts, Debian, Rust |
-| `tools/ci-jobvm-profiles/<project>.sh` | what a project's golden image contains (packages, toolchain, crates cache, pinned runner) |
+| `tools/ci-jobvm-profiles/<project>.sh` | what a project's job VM needs: feature flags and the dependencies it adds. `core.sh` is the shared core; every other is a layer on it |
 
-### The golden image
+### The images: a core, and one layer per project
 
-Built from the Debian 13 cloud image, **SHA-512 pinned in the script** (the
-directory publishes a `SHA512SUMS` but no detached signature; the pin was
-taken over TLS on 2026-12-05). The build VM runs on the same restricted
-network as a job VM — `apt`, `rustup` and `cargo` all go through the proxy —
-and installs what the profile lists. `actions/runner` is verified against the
-digest GitHub publishes for the release asset. A profile is a shell file of
-`PROFILE_*` variables; `PROFILE_RUST_TARGETS` may be empty (a host-only
-project) and `PROFILE_CARGO_INSTALL` lists cargo tools to compile once into
-the image, instead of by every job. `tools/ci-jobvm.sh image script
---profile FILE` prints the script the build VM runs — for reading, and for
-`sh -n`; `--self-test` parses every shipped profile's script under dash. A manifest next to the image
-records every input and the image's own SHA-256.
+A **profile** is what a project declares about its job VM — nothing more:
 
-Every build ends with `image verify`: the captured image is booted the way a
-job boots it (layer in tmpfs, no network at all) and checked — the runner's
-listener starts, `rustc` and targets, the runner user has no sudo.
+```sh
+PROFILE_NAME=tollgate-s3-rs
+PROFILE_LAYER=project
+PROFILE_FEATURES="rust pcsclite cargo-tools"      # feature flags
+PROFILE_CARGO_INSTALL="cargo-deny cargo-audit"    # a dependency the project adds
+```
 
-That verification boot is the gate. The same listener check *inside the
-build VM* has aborted in every build so far (2026-12-05; unexplained — not
-the proxy variables, not 4 vCPU / 4 GB, not an account created in the same
-boot), so it prints its exit status and the listener's own output, and it
-decides nothing.
+Features are defined once, in the tool (`rust`, `cargo-tools`, `pcsclite`,
+`crates-cache`); an unknown name is refused. Versions are declared only
+where a project differs from the fleet: an empty `PROFILE_RUST_TOOLCHAIN`
+means the core's; an exact version means this project's own, installed in
+its layer beside the core's and made the default — so a job needs no
+network for it. `PROFILE_RUST_EXTRA_TOOLCHAINS` adds more;
+`PROFILE_RUST_COMPONENTS` and `_TARGETS` add to the core's.
+
+The **core image** (`tools/ci-jobvm-profiles/core.sh`) is built once from
+the Debian 13 cloud image, **SHA-512 pinned in the script**: the system,
+`actions/runner` (verified against the digest GitHub publishes for the
+release asset), and the fleet's toolchain. A **project image** is a layer
+on it holding only what differs — a version of its own, extra packages,
+cargo tools, a crates cache — so a project costs a few hundred megabytes
+and a few minutes instead of a full image. The layer records which core
+it was built on (by content) and refuses to run on any other: a rebuilt
+core cannot sit, changed, under a stale layer.
+
+Builds run in a build VM with the same restricted network as a job VM.
+`tools/ci-jobvm.sh image script --profile FILE` prints the script the
+guest runs — for reading and for `sh -n`. `--self-test` parses every
+shipped profile's script under dash, and checks that a project layer
+holds only its difference from the core and runs only on the core it was
+built on. A manifest next to each image records every input and the
+image's own SHA-256.
+
+Every build ends with `image verify`: the captured image is booted the way
+a job boots it (layer in tmpfs, no network at all) and checked against
+its own manifest — the runner's listener starts; the toolchain,
+components, targets and tools are there; the runner user has no sudo.
+That check is the gate, and it has earned it: the first core built this
+way was refused for lacking the components and target it claimed (a
+quoting slip that installed a bare toolchain).
+
+The listener check *inside the build VM* is informational. It aborted in
+the five builds made with the old script; with the current one it
+answers — and the old form also answers on every fresh boot since. So the
+cause was never the command, but something about those build VMs; it has
+not been identified.
 
 ### The one-time registration
 
@@ -99,7 +125,9 @@ tools/ci-jobvm.sh net-up                                   # per boot, BY HAND: 
 tools/ci-jobvm.sh net-status                               # handshake + the address the internet sees
 tools/ci-jobvm.sh --self-test                              # no root, no VM
 tools/ci-jobvm.sh image base                               # once: download + verify the base
-tools/ci-jobvm.sh image build --profile tools/ci-jobvm-profiles/micronuts.sh
+tools/ci-jobvm.sh image build --profile tools/ci-jobvm-profiles/core.sh        # once: the core
+tools/ci-jobvm.sh image build --profile tools/ci-jobvm-profiles/micronuts.sh    # per project: a layer on it
+tools/ci-jobvm.sh image script --profile tools/ci-jobvm-profiles/micronuts.sh   # what its build VM runs
 tools/ci-jobvm.sh image verify                              # boot the captured image and check it
 tools/ci-jobvm.sh dry-run                                   # probe a job VM's isolation, no GitHub
 tools/ci-jobvm.sh run --repo Amperstrand/micronuts --jobs 1  # BY HAND: one VM, one job, gone
@@ -176,7 +204,10 @@ exports to the job.
 | layer cost per job | tens of MB in tmpfs |
 | runner online → job assigned | < 30 s when a job is already queued |
 | job with all traffic through the hub (same firmware-build job) | 78 s; GitHub stored its log (535 lines); the hub's CI-tunnel counters moved ~6.7 MB |
-| second project, `tollgate-s3-rs` (host-only image, 1.1 GiB, build 10 min incl. `cargo-deny` + `cargo-audit`) | 5 jobs (fmt, clippy, test, deny, audit), one VM each, 11–69 s job time, 30–88 s VM lifetime; all five in ~5 min, one at a time, cold caches; afterwards 0 layers / 0 VMs / 0 runners |
+| core image (system, runner, Rust 1.99.0 + rustfmt + clippy, the Cortex-M target) | 0.94 GiB, build 5 min, once |
+| project layers on the core: `tollgate-s3-rs` / `micronuts` | 0.13 GiB (6 min: two cargo tools compiled) / 0.36 GiB (3 min, with a crates cache) — as standalone images they were 1.1 and 1.26 GiB |
+| jobs on the three-level chain (job layer → project → core), image found by repository | as fast as on a standalone image: fmt 11 s, test 70 s, clippy 55 s, audit 33 s, deny 24 s |
+| second project, `tollgate-s3-rs` (its first image, standalone: 1.1 GiB, build 10 min incl. `cargo-deny` + `cargo-audit`) | 5 jobs (fmt, clippy, test, deny, audit), one VM each, 11–69 s job time, 30–88 s VM lifetime; all five in ~5 min, one at a time, cold caches; afterwards 0 layers / 0 VMs / 0 runners |
 
 ## 6. The egress allowlist
 
@@ -245,9 +276,13 @@ registration, deny-by-default egress with a log.
   is logged in as — on the prototype that is the operator's own login, which
   is far more than a factory needs. The token is the right credential; it is
   not minted yet.
-- The listener check inside the build VM aborts in every build (section 2);
-  the verification boot is what gates an image.
-- One image per project on the host's disk (~1.1–1.3 GiB each).
+- The listener check inside the build VM aborted in the five builds made
+  with the old script and answers with the current one; the cause was never
+  identified (section 2). The verification boot gates an image.
+- A project needing a different Rust version declares it in its profile; it
+  cannot yet say "the repository's own `rust-toolchain.toml`", so the pin
+  exists in two places for such a project.
+- One core image (0.94 GiB) plus 0.13–0.36 GiB per project on the host's disk.
 - Fork pull requests are not wired up: the lane workflow only runs for
   same-repository pull requests and dispatch.
 - The tunnel is brought up by hand per boot (`net-up`), by decision; nothing
