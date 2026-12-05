@@ -738,8 +738,9 @@ PY
 }
 
 cmd_image_info() {
-    local img=${IMAGE:-$GOLDEN} m
+    local img m
     need_cmds qemu-img
+    img=$(readlink -f "${IMAGE:-$GOLDEN}")      # golden.qcow2 is a symlink to the newest build
     [ -e "$img" ] || { printf 'ci-jobvm: no image at %s\n' "$img" >&2; exit 3; }
     qemu-img info "$img" | grep -E 'virtual size|disk size|backing file' | sed 's/^/  /'
     if [ -L "$img" ] || [ -f "${img%.qcow2}.manifest" ]; then
