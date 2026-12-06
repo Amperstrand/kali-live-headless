@@ -674,6 +674,7 @@ login_started=\$(date +%s)
 setsid "\$agetty" --autologin runner --noclear --keep-baud 115200,38400,9600 ttyS0 $term </dev/null >/dev/null 2>&1
 rc=\$?
 echo "CI_JOBVM: the login on ttyS0 ended (status \$rc) — the VM powers off"
+echo "CI_JOBVM_LOGIN: exit \$rc" >/dev/ttyS1 2>/dev/null || true
 if [ "\$rc" != 0 ] && [ \$(( \$(date +%s) - login_started )) -lt 5 ]; then
     # it ended by itself, not by a hand leaving the shell: say what the system logged
     journalctl --no-pager -n 12 2>/dev/null | sed 's/^/CI_JOBVM: journal: /'
@@ -711,7 +712,9 @@ start_vm() {
     local nic="user,model=virtio-net-pci,restrict=on,ipv6=off" tail tty=
     [ -n "${2:-}" ] && nic="$nic,guestfwd=tcp:$PROXY_IN_VM:$2-cmd:nc 127.0.0.1 $2"
     if [ "${4:-}" = tty ]; then
-        tail="-serial mon:stdio"
+        # and a second serial line, to a file: the shell's end is told on it
+        # (ttyS1) — the console itself is the user's terminal, not ours to read
+        tail="-serial mon:stdio -serial file:$1/shell-status.log"
         tty=1
     else
         tail="-serial file:serial.log -monitor unix:monitor.sock,server,nowait"
@@ -1371,18 +1374,21 @@ checkout_tar() {
 }
 
 shell_exit_code() {
-    # $1 = the console log. Prints the status the guest reported for the
-    # command — CI_JOBVM_SHELL: exit N, the last such line — or nothing and
-    # status 1: the VM ended without saying how the command ended, or said
-    # something that is not a status a process can exit with.
-    local line
-    line=$(sed 's/\r$//' "$1" 2>/dev/null | grep -a '^CI_JOBVM_SHELL: exit ' | tail -1 || true)
+    # $1 = the console log, $2 = the tag (CI_JOBVM_SHELL: a command's status,
+    # said on the console; CI_JOBVM_LOGIN: a shell's, said on a second serial
+    # line). Prints the status the guest reported — TAG: exit N, the last such
+    # line — or nothing and status 1: the VM ended without saying how it
+    # ended, or said something that is not a status a process can exit with.
+    local line tag=${2:-CI_JOBVM_SHELL} prefix
+    prefix="$tag: exit "
+    line=$(sed 's/\r$//' "$1" 2>/dev/null | grep -a "^$prefix" | tail -1 || true)
     case "$line" in
-        'CI_JOBVM_SHELL: exit '[0-9]*) line=${line#CI_JOBVM_SHELL: exit } ;;
+        "$prefix"[0-9]*) line=${line#"$prefix"} ;;
         *) line= ;;
     esac
-    [ -n "$line" ] && [ "$line" -le 255 ] 2>/dev/null || line=
-    [ -n "$line" ] || { printf 'ci-jobvm: the VM ended without reporting how the command ended (no "CI_JOBVM_SHELL: exit <code>" line on its console)\n' >&2; return 1; }
+    case "$line" in ''|*[!0-9]*) line= ;; esac
+    [ -n "$line" ] && [ "$((10#$line))" -le 255 ] || line=
+    [ -n "$line" ] || { printf 'ci-jobvm: the VM ended without reporting how it ended (no "%s: exit <code>" line from it)\n' "$tag" >&2; return 1; }
     printf '%s\n' "$((10#$line))"
 }
 
@@ -1504,8 +1510,13 @@ cmd_shell() {
             tail -n 30 "$dir/serial.log" 2>/dev/null | sed 's/\r$//' >&2 || true
         fi
     else
-        code=0
-        [ -z "$SHELL_ENDED" ] || code=125
+        # the shell's status: said on the second serial line, to a file — the
+        # console is the user's own terminal, not ours to read
+        code=125
+        if code=$(shell_exit_code "$dir/shell-status.log" CI_JOBVM_LOGIN 2>/dev/null); then :; else code=125; fi
+        if [ "$code" = 125 ] && [ -z "$SHELL_ENDED" ]; then
+            note "the VM ended without its shell being left — QEMU's Ctrl-A x, a terminal that closed, a shell that did not come up, or an 'exit 125'"
+        fi
     fi
     [ -z "$SHELL_ENDED" ] || note "the VM was ended: $SHELL_ENDED"
     teardown_vm "$dir" no-log
@@ -2431,13 +2442,13 @@ VLOG
     ! grep -qE 'virtio-serial|virtserialport|diag' "$tmp/chain/qemu.args.plain" || die "self-test: a VM that is not a job VM is given the port for runner logs"
     [ "$(tail -4 "$tmp/chain/qemu.args" | tr '\n' ' ')" = '-serial file:serial.log -monitor unix:monitor.sock,server,nowait ' ] \
         || die "self-test: a VM that is not a shell's does not write its console to serial.log and take its monitor on a socket (got: $(tail -4 "$tmp/chain/qemu.args" | tr '\n' ' '))"
-    [ "$(tail -2 "$tmp/chain/qemu.args.term" | tr '\n' ' ')" = '-serial mon:stdio ' ] \
-        || die "self-test: a shell's VM does not put the console on the terminal, with the monitor multiplexed on it (got: $(tail -2 "$tmp/chain/qemu.args.term" | tr '\n' ' '))"
+    [ "$(tail -4 "$tmp/chain/qemu.args.term" | tr '\n' ' ')" = "-serial mon:stdio -serial file:$tmp/chain/term/shell-status.log " ] \
+        || die "self-test: a shell's VM does not put the console on the terminal with the monitor multiplexed on it, nor its shell's end on a second serial line (got: $(tail -4 "$tmp/chain/qemu.args.term" | tr '\n' ' '))"
     ! grep -qE 'monitor|serial[.]log|virtio-serial|diag' "$tmp/chain/qemu.args.term" || die "self-test: a shell's VM is given a monitor socket, a console file or a runner-log port"
-    grep -qx "tail=-serial mon:stdio" "$tmp/chain/qemu.env.term" || die "self-test: a shell's VM is not handed its console spec explicitly"
+    grep -qx "tail=-serial mon:stdio -serial file:$tmp/chain/term/shell-status.log" "$tmp/chain/qemu.env.term" || die "self-test: a shell's VM is not handed its console spec explicitly"
     grep -qx "tail=-serial file:serial.log -monitor unix:monitor.sock,server,nowait" "$tmp/chain/qemu.env.plain" \
         || die "self-test: a VM that is not a shell's is not handed its console spec and monitor socket explicitly"
-    echo "ci-jobvm: self-test: a shell's VM has its console on the terminal (-serial mon:stdio) and nothing else; every other VM keeps serial.log and a monitor socket"
+    echo "ci-jobvm: self-test: a shell's VM has its console on the terminal (-serial mon:stdio) and a second serial line for its shell's end, nothing else; every other VM keeps serial.log and a monitor socket"
     echo "ci-jobvm: self-test: a job VM's QEMU has a second serial port writing to the file on disk, by name ($DIAG_PORT); a VM that is not a job VM has none"
     echo "ci-jobvm: self-test: the launch chains pass an explicit environment and no credential — the proxy [$(names "$tmp/chain/python3.env")], QEMU [$(names "$tmp/chain/qemu.env")]"
     # The command itself. A namespace that does not exist: should the refusal
@@ -2618,7 +2629,8 @@ VLOG
         rm -rf "$2"; mkdir -p "$2/seed" "$2/work"
         cp "$sl/checkout.tar" "$2/seed/$SHELL_TARBALL"
         sed -e "s#exec >/dev/console 2>&1#exec >$2/out 2>\&1#" -e "s#/home/runner/work#$2/work#g" -e "s#/run/ci-jobvm-seed#$2/seed#g" \
-            -e "s#/etc/profile[.]d#$2/etc/profile.d#g" -e "s#/run/ci-jobvm-shell[.]rc#$2/rc#g" -e "s#^agetty=/usr/sbin/agetty#agetty=$stubl/agetty#" "$1" > "$2/run"
+            -e "s#/etc/profile[.]d#$2/etc/profile.d#g" -e "s#/run/ci-jobvm-shell[.]rc#$2/rc#g" -e "s#/dev/ttyS1#$2/ttyS1#g" \
+            -e "s#^agetty=/usr/sbin/agetty#agetty=$stubl/agetty#" "$1" > "$2/run"
         PATH="$stubl:$PATH" sh "$2/run" </dev/null 3>"$2/agetty.args" || true
     }
     guest_script_shell 3128 command sh -c 'cat modified.txt; pwd; echo "proxy $https_proxy"; test ! -e ignored.txt && test ! -e target/out.o && echo no-ignored; exit 3' 'arg with space' > "$sl/cmd.run"
@@ -2640,6 +2652,10 @@ VLOG
     { [ -n "$l1" ] && [ -n "$l2" ] && [ -n "$l3" ] && [ -n "$l4" ] && [ "$l1" -lt "$l2" ] && [ "$l2" -lt "$l3" ] && [ "$l3" -lt "$l4" ]; } \
         || die "self-test: the shell's rehearsal does not stop the system's getty, say the login is offered, wait for it to end, then power off — in that order (lines $l1 $l2 $l3 $l4)"
     grep -qxF 'CI_JOBVM: the login on ttyS0 ended (status 0) — the VM powers off' "$sl/boxs/out" || die "self-test: the shell's rehearsal does not say how the login ended"
+    { [ "$(cat "$sl/boxs/ttyS1" 2>/dev/null)" = 'CI_JOBVM_LOGIN: exit 0' ]; } || die "self-test: the shell's rehearsal does not tell the shell's status on the second serial line (said: $(cat "$sl/boxs/ttyS1" 2>/dev/null))"
+    l5=$(l_of sh '^echo "CI_JOBVM_LOGIN: exit')
+    { [ -n "$l5" ] && [ "$l_g" -lt "$l5" ] && [ "$l5" -lt "$l_po" ]; } || die "self-test: the shell's guest script does not tell the shell's status after the login and before it powers off (lines: getty $l_g, status $l5, poweroff $l_po)"
+    grep -qxF 'echo "CI_JOBVM_LOGIN: exit $rc" >/dev/ttyS1 2>/dev/null || true' "$sl/sh" || die "self-test: the shell's status is not told on the second serial line"
     ! grep -qiE 'Bad substitution|not found|No such file|nonexistent' "$sl/boxs/out" || die "self-test: the shell's guest script stumbles where it runs: $(grep -iE 'Bad substitution|not found|No such file|nonexistent' "$sl/boxs/out" | sed -n '1p' | cut -c1-160)"
     grep -qxF "cd $sl/boxs/work" "$sl/boxs/etc/profile.d/ci-jobvm-shell.sh" || die "self-test: the login the rehearsal writes does not start in the work directory"
     echo "ci-jobvm: self-test: both local-mode guest scripts run to poweroff under $(readlink -f /bin/sh) with stand-ins — the command reads the unpacked files in the work directory with the proxy, and the host reads its status (3) off the console"
@@ -2658,6 +2674,12 @@ VLOG
     : > "$sl/c3"
     rc=0; out=$(shell_exit_code "$sl/c3" 2>"$sl/c3.err") || rc=$?
     { [ "$rc" = 1 ] && [ -z "$out" ]; } || die "self-test: an empty console gives a status (rc=$rc: $out)"
+    # a shell's: the same, under its own tag, on its own line
+    printf 'CI_JOBVM_LOGIN: exit 3\r\n' > "$sl/c4"
+    [ "$(shell_exit_code "$sl/c4" CI_JOBVM_LOGIN)" = 3 ] || die "self-test: the host does not read a shell's status off its second serial line"
+    printf 'CI_JOBVM_SHELL: exit 3\r\n' > "$sl/c4"
+    rc=0; out=$(shell_exit_code "$sl/c4" CI_JOBVM_LOGIN 2>/dev/null) || rc=$?
+    { [ "$rc" = 1 ] && [ -z "$out" ]; } || die "self-test: a command's status line is taken for a shell's (rc=$rc: $out)"
     echo "ci-jobvm: self-test: the host exits with the status the console reports — and refuses an absent, malformed or impossible one"
     # The console on the host's stdout: whole lines, without the CR, each
     # once, from the guest's first line on — and, for a command, nothing
@@ -2701,6 +2723,7 @@ VLOG
         || die "self-test: local mode speaks to GitHub: $(body_of cmd_shell | grep -nE 'mint_jit|reg_gh|deregister|jit_request_body|REG_TOKEN|GH_TOKEN|image_for_repo' | sed -n '1{=;p;}' | tr '\n' ' ' | cut -c1-140)"
     sed -n '/^    dry-run|run|image-build|shell)$/,/^    esac$/p' "$0" | grep -q 'need_tunnel' || die "self-test: shell no longer runs inside the CI namespace, or is no longer gated on the tunnel"
     body_of cmd_shell | grep -F 'start_proxy "$port"' >/dev/null || die "self-test: a local-mode VM is not put behind the egress proxy"
+    body_of cmd_shell | grep -F 'shell_exit_code "$dir/shell-status.log" CI_JOBVM_LOGIN' >/dev/null || die "self-test: a shell's status is not read from the VM's second serial line — a VM ended another way would pass for a shell left"
     body_of cmd_shell | grep -F 'check_image_chain "$IMAGE"' >/dev/null || die "self-test: local mode does not check that the image sits on the core it was built on"
     [ "$SHELL_LIFETIME" = 3600 ] || die "self-test: a local-mode VM's default maximum lifetime is not one hour ($SHELL_LIFETIME s)"
     echo "ci-jobvm: self-test: a local-mode VM's layer is on disk under the store and removed with the VM; its console is not kept; nothing in local mode talks to GitHub; the namespace, the tunnel and the proxy gate it like a job (read from the source — the command itself is not run here)"
