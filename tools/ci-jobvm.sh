@@ -2545,15 +2545,21 @@ VLOG
         printf 'ignored\n' > ignored.txt                # ignored: does not
         mkdir target; printf 'obj\n' > target/out.o     # ignored build output: does not
         rm removed.txt                                  # tracked, but gone from the work tree: nothing to copy
+        # a repository inside the repository: git names the directory, and
+        # what is inside is not this repository's
+        mkdir nested
+        ( cd nested && git -c init.defaultBranch=t init -q . && printf 'inner\n' > inner.txt && git add inner.txt \
+            && git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q -m inner ) || exit 1
     )
     n=$(checkout_tar "$sl/repo" "$sl/checkout.tar" "$sl/list") || die "self-test: the checkout tarball could not be made"
     tar -tf "$sl/checkout.tar" | LC_ALL=C sort > "$sl/members"
-    printf '%s\n' .gitignore modified.txt tracked.txt untracked.txt | LC_ALL=C sort > "$sl/want"
+    printf '%s\n' .gitignore modified.txt nested/ tracked.txt untracked.txt | LC_ALL=C sort > "$sl/want"
     cmp -s "$sl/members" "$sl/want" \
         || die "self-test: the checkout tarball is not exactly the tracked, the modified and the untracked file — no ignored file, no ignored build output, nothing for a tracked file that is gone: got $(tr '\n' ' ' < "$sl/members")"
-    { [ "$n" = 4 ] && [ ! -e "$sl/list" ]; } || die "self-test: checkout_tar does not say how many entries it made ($n), or leaves its list behind"
+    { [ "$n" = 5 ] && [ ! -e "$sl/list" ]; } || die "self-test: checkout_tar does not say how many entries it made ($n), or leaves its list behind"
     mkdir "$sl/x"; tar -xf "$sl/checkout.tar" -C "$sl/x"
     [ "$(cat "$sl/x/modified.txt")" = after ] || die "self-test: a modified file does not travel as it is on disk"
+    { [ -d "$sl/x/nested" ] && [ -z "$(ls -A "$sl/x/nested")" ]; } || die "self-test: a repository inside the repository travels with files in it — they are not this repository's"
     mkdir "$sl/plain"
     rc=0; out=$(checkout_tar "$sl/plain" "$sl/plain.tar" "$sl/plain.list" 2>&1) || rc=$?
     { [ "$rc" != 0 ] && case "$out" in *'not a git repository'*) true;; *) false;; esac && [ ! -e "$sl/plain.tar" ]; } \
