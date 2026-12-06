@@ -613,11 +613,12 @@ SHELL
         printf 'set --%s\n' "$(for arg; do sh_word "$arg"; done)"
         cat <<'SHELL'
 cd "$work"
-# the console is the command's while it runs: no login prompt, no terminal probing
+# the console is the command's while it runs: the kernel's own messages
+# would land between the command's lines, and the serial getty would offer
+# its login and probe the terminal
+dmesg -n 1 2>/dev/null || true
 systemctl mask serial-getty@ttyS0.service 2>/dev/null || true
 systemctl stop serial-getty@ttyS0.service 2>/dev/null || true
-# and the kernel's own messages would land between the command's lines
-dmesg -n 1 2>/dev/null || true
 echo "CI_JOBVM: command starts — as runner, in $work, through the egress proxy"
 # stdout and stderr through a pipe: the command sees what a job's step sees,
 # not the console terminal (no colour, no progress lines rolled back on it)
