@@ -33,9 +33,9 @@
 #   tools/ci-jobvm.sh image verify [--image IMAGE]
 #   tools/ci-jobvm.sh image info [--image IMAGE]
 #   tools/ci-jobvm.sh dry-run [--image IMAGE] [--smp N] [--mem MB]
-#   tools/ci-jobvm.sh run --repo OWNER/NAME [--jobs N] [--label L]...
-#                      [--image IMAGE] [--smp N] [--mem MB] [--disk-gb N]
-#                      [--idle-timeout S] [--job-timeout S]
+#   tools/ci-jobvm.sh run --repo OWNER/NAME [--session-label L] [--jobs N]
+#                      [--label L]... [--image IMAGE] [--smp N] [--mem MB]
+#                      [--disk-gb N] [--idle-timeout S] [--job-timeout S]
 #   tools/ci-jobvm.sh status --repo OWNER/NAME
 #   tools/ci-jobvm.sh clean [--repo OWNER/NAME]
 #   tools/ci-jobvm.sh --self-test
@@ -76,7 +76,11 @@
 #   run       the factory: start a job VM, wait until its job has run and the
 #             VM is gone, delete the layer. --jobs N (default 1) jobs total.
 #             One VM at a time. A VM that waits --idle-timeout (default 1800
-#             s) without a job is removed and replaced.
+#             s) without a job is removed and replaced. Every VM of the run
+#             carries a one-time session label (ci- and 8 hex digits: given
+#             with --session-label, else made here) and the factory prints it
+#             before the first VM boots: dispatch the lane workflow with it
+#             as the input 'lane'. No run without one.
 #   status    job-VM runners GitHub still knows for the repository.
 #   clean     delete leftover layers (none may be running) and deregister
 #             job-VM runners GitHub still lists.
@@ -87,8 +91,11 @@
 #   --image   golden image; default $CI_JOBVM_STORE/golden.qcow2 (the newest
 #               build). dry-run also accepts the bare Debian cloud base.
 #   --profile for image build: tools/ci-jobvm-profiles/<project>.sh
-#   --label   extra runner label (repeatable). Jobs target the default:
-#               runs-on: [self-hosted, Linux, X64, ci-jobvm]
+#   --label   extra runner label (repeatable). Jobs target ONE run: its
+#               session label is part of the address:
+#               runs-on: [self-hosted, Linux, X64, ci-jobvm, <session label>]
+#   --session-label L   the run's session label: ci- and 8 lower-case hex
+#               digits, anything else is refused. (run only.)
 #   --smp/--mem/--disk-gb   VM size; defaults 4 vCPU / 4096 MB / 24 GB.
 #
 # Environment (defaults):
@@ -155,6 +162,7 @@ IDLE_TIMEOUT=1800
 JOB_TIMEOUT=10800
 REPO_SLUG=
 EXTRA_LABELS=()
+SESSION_LABEL=                # empty until `run` resolves it (given, or made)
 IMAGE=
 QEMU_PID=
 PROXY_PID=
@@ -507,14 +515,57 @@ teardown_vm() {
 
 # --- GitHub side ---------------------------------------------------------------
 
+session_label_ok() {
+    # $1 = a label. A session label is "ci-" and eight lower-case hex digits,
+    # nothing else — the whole string, so it is safe in a log line and as a
+    # workflow input. Character lists, not ranges: no locale can widen them.
+    case "$1" in
+        ci-[0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef]) return 0 ;;
+    esac
+    return 1
+}
+
+new_session_label() { printf 'ci-%s\n' "$(python3 -c 'import secrets; print(secrets.token_hex(4))')"; }
+
+resolve_session_label() {
+    # Sets SESSION_LABEL: the one given with --session-label, or a new one.
+    # The only place a run gets its label, and it has no way to return
+    # without a well-formed one: there is no run without a session label.
+    [ -n "$SESSION_LABEL" ] || SESSION_LABEL=$(new_session_label)
+    session_label_ok "$SESSION_LABEL" \
+        || die "not a session label: $(printf '%q' "$SESSION_LABEL") — ci- plus 8 lower-case hex digits, e.g. ci-0badf00d"
+}
+
+announce_session_label() {
+    # $1 = the session label. The line the operator acts on (and a log reader
+    # looks for); its exact shape is checked by the self-test.
+    log "session label: $1 — dispatch the lane workflow with input lane=$1"
+}
+
+jit_request_body() {
+    # $1 = runner name, $2 = the session label, then extra labels. Prints the
+    # JSON body of the request for a one-time configuration: the VM registers
+    # with [self-hosted, Linux, X64, ci-jobvm, <session label>, extras]. The
+    # one place the label set is written, and a function of its own so the
+    # self-test can read exactly what leaves for GitHub.
+    session_label_ok "$2" || die "no session label, so no runner: a one-time configuration is requested with [self-hosted, Linux, X64, ci-jobvm, <session label>]"
+    python3 - "$LABEL" "$@" <<'PY'
+import json, sys
+lane, name, session, *extra = sys.argv[1:]
+print(json.dumps({"name": name, "runner_group_id": 1, "work_folder": "_work",
+                  "labels": ["self-hosted", "Linux", "X64", lane, session] + extra}))
+PY
+}
+
 mint_jit() {
-    # $1 = repo, $2 = runner name. Prints the one-time configuration. Nothing
-    # here is logged: the value is good for one registration within an hour.
-    local l
-    local args=(-X POST "repos/$1/actions/runners/generate-jitconfig" -H 'Accept: application/vnd.github+json'
-        -f "name=$2" -F runner_group_id=1 -f work_folder=_work)
-    for l in self-hosted Linux X64 "$LABEL" "${EXTRA_LABELS[@]}"; do args+=(-f "labels[]=$l"); done
-    gh api "${args[@]}" --jq .encoded_jit_config
+    # $1 = repo, $2 = runner name, $3 = the session label. Prints the one-time
+    # configuration. Nothing here is logged: the value is good for one
+    # registration within an hour. The body is jit_request_body's output,
+    # sent as it is (with --input, gh names no content type of its own).
+    jit_request_body "$2" "$3" "${EXTRA_LABELS[@]}" \
+        | gh api -X POST "repos/$1/actions/runners/generate-jitconfig" \
+            -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json' \
+            --input - --jq .encoded_jit_config
 }
 deregister() {
     # $1 = repo, $2 = runner name; $1 only (no $2): every job-VM runner.
@@ -641,6 +692,13 @@ cmd_run() {
     fi
     [ -n "${GH_TOKEN:-}" ] && export GH_TOKEN
     gh auth status >/dev/null 2>&1 || { printf 'ci-jobvm: no registration credential (gh is not logged in, CI_JOBVM_GH_TOKEN is not set)\n' >&2; exit 3; }
+    # Everything that can refuse has. The session label is the first thing
+    # about the run itself, and it is said before anything starts: it is what
+    # the dispatch of the lane workflow must name to reach these VMs. It goes
+    # to this terminal, the factory log, and GitHub (with the registration) —
+    # nowhere else.
+    resolve_session_label
+    announce_session_label "$SESSION_LABEL"
     need_tmpfs_ram
     local port done=0 id dir jit labels started pick
     port=$(free_port)
@@ -652,15 +710,15 @@ cmd_run() {
     start_proxy "$port" "$RAM/egress.log"
     sleep 0.5
     kill -0 "$PROXY_PID" 2>/dev/null || die "the egress proxy did not start"
-    local labels="$LABEL"
-    [ ${#EXTRA_LABELS[@]} -gt 0 ] && labels="$LABEL, ${EXTRA_LABELS[*]}"
+    local labels="$LABEL, $SESSION_LABEL"
+    [ ${#EXTRA_LABELS[@]} -gt 0 ] && labels="$LABEL, $SESSION_LABEL, ${EXTRA_LABELS[*]}"
     log "factory: up to $JOBS job(s) for $REPO_SLUG on [self-hosted, Linux, X64, $labels]; egress allowlist $ALLOWLIST"
     while [ "$done" -lt "$JOBS" ]; do
         id="$LABEL-$(date -u +%Y%m%dT%H%M%SZ)-$$"
         dir=$RAM/$id
         CUR_ID=$id
         install -d -m 700 -o "$VM_USER" -g "$VM_USER" "$dir"
-        if ! jit=$(mint_jit "$REPO_SLUG" "$id"); then
+        if ! jit=$(mint_jit "$REPO_SLUG" "$id" "$SESSION_LABEL"); then
             teardown_vm "$dir"; CUR_ID=
             die "could not mint a one-time runner configuration for $REPO_SLUG (needs a repository admin token)"
         fi
@@ -725,7 +783,7 @@ guest_script_rehearsal() {
 cmd_self_test() {
     # tmp is global on purpose: the EXIT trap removes it after this function
     # has returned (a local would be unbound by then).
-    local stub c
+    local stub c sl rc out
     need_cmds python3 sh
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
@@ -838,6 +896,58 @@ PY
     [ -n "$(allowlist_missing_entries "$tmp/narrow.list" "$HERE/ci-jobvm-allow.list")" ] \
         || die "self-test: an allowlist that drops a default entry was accepted"
     echo "ci-jobvm: self-test: an allowlist override may add to the default, not remove from it"
+    # The session label: what every VM of a run registers with, and what the
+    # dispatch of the lane workflow must name to reach them.
+    session_label_ok ci-0badf00d || die "self-test: a well-formed session label was refused"
+    for sl in '' ci-ABC ci-123 x-12345678 'ci-12345678/../../etc' ci-1234567 ci-123456789 \
+              ci-ABCDEF01 CI-12345678 ci-0badf00dg ci--badf00d 'ci-0badf00d ' ' ci-0badf00d'; do
+        session_label_ok "$sl" && die "self-test: '$sl' was accepted as a session label"
+    done
+    ( export LC_ALL=C.UTF-8; session_label_ok 'ci-ä234567' ) && die "self-test: a non-ASCII character passed as a hex digit"
+    echo "ci-jobvm: self-test: a session label is ci- and 8 lower-case hex digits, nothing else"
+    for sl in 1 2 3 4 5 6 7 8; do
+        ( SESSION_LABEL=; resolve_session_label; session_label_ok "$SESSION_LABEL" ) || die "self-test: a generated session label is not ci- and 8 lower-case hex digits"
+    done
+    [ "$(new_session_label)" != "$(new_session_label)" ] || die "self-test: the session label generator returns the same label every time"
+    ( SESSION_LABEL=ci-ABC; resolve_session_label ) 2>/dev/null && die "self-test: a malformed session label was accepted"
+    echo "ci-jobvm: self-test: a run gets a well-formed session label — given and checked, or generated"
+    [ "$(announce_session_label ci-0badf00d)" = 'ci-jobvm: session label: ci-0badf00d — dispatch the lane workflow with input lane=ci-0badf00d' ] \
+        || die "self-test: the session label line does not have the shape the runbook shows"
+    jit_request_body ci-jobvm-t ci-0badf00d hw-x > "$tmp/jit.json"
+    python3 -c 'import json,sys; b = json.load(open(sys.argv[1])); assert b == {"name": "ci-jobvm-t", "runner_group_id": 1, "work_folder": "_work", "labels": ["self-hosted", "Linux", "X64", "ci-jobvm", "ci-0badf00d", "hw-x"]}, b' "$tmp/jit.json" \
+        || die "self-test: the request for a one-time configuration is not [self-hosted, Linux, X64, ci-jobvm, <session label>] plus the extras"
+    ( jit_request_body ci-jobvm-t '' ) >/dev/null 2>&1 && die "self-test: a one-time configuration was requested with no session label"
+    ( jit_request_body ci-jobvm-t ci-ABC ) >/dev/null 2>&1 && die "self-test: a one-time configuration was requested with a malformed session label"
+    echo "ci-jobvm: self-test: a one-time configuration carries [self-hosted, Linux, X64, ci-jobvm, <session label>] — and is never requested without one"
+    # mint_jit against a stand-in for gh: what it hands over, and on stdin.
+    # (PATH names the stand-in first; the token is a dummy, so were the
+    # stand-in not found the real gh could do nothing with it.)
+    printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s"\ncat > "%s"\necho STUB\n' "$tmp/gh.args" "$tmp/gh.body" > "$stub/gh"
+    chmod +x "$stub/gh"
+    rc=0; ( EXTRA_LABELS=(hw-x); PATH="$stub:$PATH" GH_TOKEN=self-test-no-token mint_jit Amperstrand/x ci-jobvm-t ci-0badf00d ) > "$tmp/mint.out" 2>"$tmp/mint.err" || rc=$?
+    { [ "$rc" = 0 ] && [ "$(cat "$tmp/mint.out")" = STUB ]; } || die "self-test: mint_jit does not print the configuration it gets back (rc=$rc $(cat "$tmp/mint.err"))"
+    grep -qx 'repos/Amperstrand/x/actions/runners/generate-jitconfig' "$tmp/gh.args" && grep -qx -- '--input' "$tmp/gh.args" \
+        && grep -qx 'Content-Type: application/json' "$tmp/gh.args" \
+        || die "self-test: mint_jit no longer posts a JSON body to generate-jitconfig"
+    python3 -c 'import json,sys; b = json.load(open(sys.argv[1])); assert b["name"] == "ci-jobvm-t" and b["labels"] == ["self-hosted", "Linux", "X64", "ci-jobvm", "ci-0badf00d", "hw-x"], b' "$tmp/gh.body" \
+        || die "self-test: the body mint_jit sends does not carry every label"
+    : > "$tmp/gh.body"
+    ( EXTRA_LABELS=(); PATH="$stub:$PATH" GH_TOKEN=self-test-no-token mint_jit Amperstrand/x ci-jobvm-t ci-0badf00d ) >/dev/null
+    python3 -c 'import json,sys; b = json.load(open(sys.argv[1])); assert b["labels"] == ["self-hosted", "Linux", "X64", "ci-jobvm", "ci-0badf00d"], b' "$tmp/gh.body" \
+        || die "self-test: without extra labels the body is not exactly the five labels"
+    echo "ci-jobvm: self-test: mint_jit sends that body to generate-jitconfig as JSON — five labels, extras after them"
+    # ... and a refused request is a failure, never a value a VM could boot with.
+    printf '#!/bin/sh\necho "gh: refused" >&2\nexit 1\n' > "$stub/gh"
+    rc=0; out=$( EXTRA_LABELS=(); PATH="$stub:$PATH" mint_jit Amperstrand/x ci-jobvm-t ci-0badf00d 2>/dev/null ) || rc=$?
+    { [ "$rc" != 0 ] && [ -z "$out" ]; } || die "self-test: a refused request for a one-time configuration looks like a success (rc=$rc)"
+    echo "ci-jobvm: self-test: a refused request for a one-time configuration fails and prints nothing"
+    # The command itself. A namespace that does not exist: should the refusal
+    # ever be gone, nothing can start (no tunnel, no VM) — the check fails.
+    rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" run --repo Amperstrand/x --session-label 'ci-ABC' 2>&1 >/dev/null) || rc=$?
+    [ "$rc" = 2 ] && [ -n "$out" ] || die "self-test: run did not refuse a malformed --session-label before anything else (rc=$rc)"
+    rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" status --repo Amperstrand/x --session-label ci-0badf00d 2>&1 >/dev/null) || rc=$?
+    [ "$rc" = 2 ] || die "self-test: --session-label was accepted by a command that has no sessions (rc=$rc)"
+    echo "ci-jobvm: self-test: a malformed session label is refused before anything else happens"
     if command -v genisoimage >/dev/null 2>&1 && command -v xorriso >/dev/null 2>&1; then
         cp "$tmp/dry" "$tmp/user-data"; printf 'instance-id: t\n' > "$tmp/meta-data"
         make_seed "$tmp"
@@ -1510,6 +1620,7 @@ esac
 while [ $# -gt 0 ]; do
     case "$1" in
         --repo) REPO_SLUG=${2:?}; shift 2 ;;
+        --session-label) SESSION_LABEL=${2:?}; shift 2 ;;
         --jobs) JOBS=${2:?}; shift 2 ;;
         --label) EXTRA_LABELS+=("${2:?}"); shift 2 ;;
         --image) IMAGE=${2:?}; shift 2 ;;
@@ -1522,6 +1633,13 @@ while [ $# -gt 0 ]; do
         *) printf 'ci-jobvm: unknown option for %s: %s\n\n' "$cmd" "$1" >&2; usage ;;
     esac
 done
+# A session label is refused here, whole, before the command does anything at
+# all (refusing needs neither root nor the tunnel) — a malformed one must
+# never reach a log line or a registration. Only `run` has sessions.
+if [ -n "$SESSION_LABEL" ]; then
+    [ "$cmd" = run ] || { printf 'ci-jobvm: --session-label is an option of run, not of %s\n\n' "$cmd" >&2; usage; }
+    session_label_ok "$SESSION_LABEL" || { printf 'ci-jobvm: not a session label: %q — ci- plus 8 lower-case hex digits, e.g. ci-0badf00d\n\n' "$SESSION_LABEL" >&2; usage; }
+fi
 # Everything that can carry job traffic runs inside the CI namespace, or not
 # at all. This re-executes the same command there; inside, need_tunnel proves
 # the egress address before any VM starts.
