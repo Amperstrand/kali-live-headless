@@ -39,6 +39,8 @@
 #                      [--max-lifetime S]
 #   tools/ci-jobvm.sh status --repo OWNER/NAME
 #   tools/ci-jobvm.sh clean [--repo OWNER/NAME]
+#   tools/ci-jobvm.sh shell --profile FILE [--dir CHECKOUT] [--smp N] [--mem MB]
+#                       [--max-lifetime S] [-- COMMAND…]
 #   tools/ci-jobvm.sh fuzz [SECONDS] [--seed N] [--min-cases N]
 #   tools/ci-jobvm.sh --self-test
 #
@@ -96,6 +98,24 @@
 #             which runner-log archives are kept in the store's logs/.
 #   clean     delete leftover layers (none may be running) and deregister
 #             job-VM runners GitHub still lists.
+#   shell     local mode: the project's own image on this machine, with a
+#             COPY of a checkout — no GitHub, no runner. The VM boots
+#             golden-<profile>.qcow2 (refused, pointing at `image build`,
+#             when there is none) inside the CI namespace, behind the same
+#             egress proxy and allowlist as a job, and unpacks the files git
+#             knows in --dir (default .): tracked and untracked-but-not-
+#             ignored, as they are now. One way: nothing of the directory is
+#             shared and nothing comes back — what changes inside the VM is
+#             lost with it. Its layer is on disk, under
+#             $CI_JOBVM_STORE/run/, and removed afterwards.
+#             With -- COMMAND…: the command runs as runner in
+#             /home/runner/work with the job's proxy environment; the
+#             console is streamed to stdout and the tool exits with the
+#             command's status (125: the VM ended without reporting one).
+#             Without: a shell on this terminal — runner logged in on the
+#             serial console, in the work directory; leave it and the VM
+#             ends. For code you trust: your own tree (docs/ci-jobvm.md,
+#             "Local mode").
 #   fuzz      the egress proxy's randomised test, on this tree's proxy: no
 #             root, no network, no VM. Random requests, in random fragments,
 #             through the real proxy with a stub origin and a stub resolver;
@@ -111,7 +131,9 @@
 #
 #   --image   golden image; default $CI_JOBVM_STORE/golden.qcow2 (the newest
 #               build). dry-run also accepts the bare Debian cloud base.
-#   --profile for image build: tools/ci-jobvm-profiles/<project>.sh
+#   --profile for image build and for shell: tools/ci-jobvm-profiles/<project>.sh
+#   --dir     for shell: the checkout that is copied in (default: .)
+#   --        for shell: what follows is the command the VM runs
 #   --label   extra runner label (repeatable). Jobs target ONE run: its
 #               session label is part of the address:
 #               runs-on: [self-hosted, Linux, X64, ci-jobvm, <session label>]
@@ -123,6 +145,8 @@
 #               minted: an idle VM is removed at once, a VM that is running
 #               a job may finish it; then the factory tears down, deregisters,
 #               says why and exits 0 — the same teardown a SIGTERM starts. (run only.)
+#               For shell the same limit is how long the VM may live — default
+#               3600 = 1 hour — and the VM is ended when it has elapsed.
 #   --smp/--mem/--disk-gb   VM size; defaults 4 vCPU / 4096 MB / 24 GB.
 #   --seed N, --min-cases N   the fuzz's seed (default 1) and fewest cases
 #               (default 200000). (fuzz only.)
@@ -150,7 +174,8 @@
 # socat, setpriv, python3, wireguard-tools, curl, gh (logged in as a
 # repository admin — the JIT registration needs it).
 #
-# Exit codes: 0 ok; 1 a step or check failed; 2 usage; 3 prerequisite missing.
+# Exit codes: 0 ok; 1 a step or check failed; 2 usage; 3 prerequisite missing;
+# shell: the command's own status, or 125 when the VM ended without one.
 set -euo pipefail
 
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -213,6 +238,15 @@ CUR_ID=
 DIAG_PORT=ci-jobvm-diag                # the serial port a job VM's runner logs leave by (its name, host and guest)
 DIAG_LIMIT=$((64 * 1024 * 1024))       # a kept runner-log archive is at most this big, on disk (bytes)
 DIAG_INFLATE=$((128 * 1024 * 1024))    # ... and inflates to at most this (bytes): a small file that inflates without end is refused
+SHELL_DIR=                # `shell`: the checkout that is copied in (default: the current directory)
+SHELL_CMD=()              # `shell`: the command after `--` — none: a shell on this terminal
+SHELL_LIFETIME=3600       # `shell`: how long the VM may live unless --max-lifetime says (seconds)
+LIFETIME_GIVEN=           # set when --max-lifetime was given (run and shell have different defaults)
+SHELL_RUNS=$STORE/run     # `shell`: where a local-mode VM's layer lives — on the disk, not in tmpfs
+SHELL_TARBALL=checkout.tar # `shell`: the checkout, as one file on the seed disc
+BOOT_TIMEOUT=120          # `shell`: a VM that has not reached its start-up script by then is ended
+CONSOLE_SEEN=0            # `shell`: console lines already streamed
+CONSOLE_ON=               # `shell`: set once the guest's first CI_JOBVM: line was seen
 
 VM_PATH=${CI_JOBVM_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
 
@@ -538,24 +572,120 @@ rm -f /tmp/ci-jobvm-diag.err
 DIAG
 }
 
+sh_word() {
+    # $1 = a word. The word quoted for any POSIX sh: exactly this word, whatever
+    # it holds (' becomes '"'"'). One place, so a command reaches the guest as
+    # the words that were given.
+    local q=\'\"\'\"\' sq="'"
+    printf " '%s'" "${1//"$sq"/$q}"
+}
+
+guest_script_shell() {
+    # $1 = proxy port, $2 = command | shell. A command's words follow, each one
+    # quoted (sh_word): the guest runs exactly those. Local mode: no runner, no
+    # one-time configuration — the script takes the checkout off the seed disc,
+    # then hands the VM to the command or to a shell. POSIX sh only.
+    guest_common "$1"
+    cat <<'SHELL'
+work=/home/runner/work
+seed=/run/ci-jobvm-seed
+# the seed disc: the one with cloud-init's label
+seed_dev=$(lsblk -rno NAME,LABEL 2>/dev/null | awk '$2 == "cidata" { print "/dev/" $1; exit }')
+checkout=no
+if [ -n "$seed_dev" ] && mkdir -p "$seed" && mount -o ro "$seed_dev" "$seed" 2>/dev/null; then
+    install -d -m 755 -o runner -g runner "$work"
+    tar --no-same-owner -xf "$seed/checkout.tar" -C "$work" && checkout=yes
+    umount "$seed"
+    chown -R runner:runner "$work"
+fi
+if [ "$checkout" != yes ]; then
+    echo "CI_JOBVM: FAIL the checkout did not reach the VM (seed disc: ${seed_dev:-none found})"
+    systemctl poweroff
+    exit 1
+fi
+echo "CI_JOBVM: checkout: $(find "$work" -mindepth 1 | wc -l) entries unpacked in $work, runner's"
+SHELL
+    if [ "$2" = command ]; then
+        shift 2
+        printf 'set --%s\n' "$(for arg; do sh_word "$arg"; done)"
+        cat <<'SHELL'
+cd "$work"
+# the kernel's own messages would land between the command's lines
+dmesg -n 1 2>/dev/null || true
+echo "CI_JOBVM: command starts — as runner, in $work, through the egress proxy"
+runuser -u runner -- env HOME=/home/runner USER=runner LOGNAME=runner PWD="$work" \
+    PATH="/home/runner/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    https_proxy="$https_proxy" http_proxy="$http_proxy" HTTPS_PROXY="$HTTPS_PROXY" HTTP_PROXY="$HTTP_PROXY" no_proxy="$no_proxy" NO_PROXY="$NO_PROXY" \
+    "$@"
+rc=$?
+echo
+echo "CI_JOBVM_SHELL: exit $rc"
+systemctl poweroff
+SHELL
+    else
+        # The login shell is started by the getty, not by this script: the
+        # proxy is written into it as values, here and now.
+        local term=${3:-linux} proxy=http://$PROXY_IN_VM:$1
+        case "$term" in *[!A-Za-z0-9._-]*|'') term=linux ;; esac    # a plain terminfo name, or the console's own
+        cat <<SHELL
+# the shell: runner logged in on the serial console, in the work directory;
+# when it is left, the VM powers off
+agetty=/usr/sbin/agetty
+[ -x "\$agetty" ] || agetty=/sbin/agetty
+mkdir -p /etc/systemd/system/serial-getty@ttyS0.service.d
+cat > /etc/systemd/system/serial-getty@ttyS0.service.d/ci-jobvm-shell.conf <<EOF
+[Service]
+ExecStart=
+ExecStart=-\$agetty --autologin runner --noclear --keep-baud 115200,38400,9600 ttyS0 $term
+Restart=no
+ExecStopPost=-/bin/systemctl poweroff
+EOF
+mkdir -p /etc/profile.d
+cat > /etc/profile.d/ci-jobvm-shell.sh <<EOF
+# ci-jobvm local mode: this VM exists for one shell session.
+export PATH="/home/runner/.cargo/bin:\$PATH"
+export https_proxy="$proxy" http_proxy="$proxy" HTTPS_PROXY="$proxy" HTTP_PROXY="$proxy" no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost
+cd /home/runner/work
+EOF
+systemctl daemon-reload
+echo "CI_JOBVM: shell — runner is logged in on ttyS0, in \$work; leave the shell and the VM ends"
+systemctl restart serial-getty@ttyS0.service
+SHELL
+    fi
+}
+
 # --- VM lifecycle --------------------------------------------------------------
 
 make_seed() {
     # $1 = job dir, holding user-data and meta-data. NoCloud (cidata).
+    # A directory that also holds the checkout tarball (local mode) puts it
+    # on the same disc: NoCloud reads its two files, the guest script reads
+    # the third itself.
+    local seed_extra=()
+    [ ! -e "$1/$SHELL_TARBALL" ] || seed_extra=("$SHELL_TARBALL")
     printf 'instance-id: %s\nlocal-hostname: ci-jobvm\n' "$(basename "$1")" > "$1/meta-data"
-    (cd "$1" && genisoimage -quiet -output seed.iso -volid cidata -joliet -rock user-data meta-data >/dev/null 2>&1) \
+    (cd "$1" && genisoimage -quiet -output seed.iso -volid cidata -joliet -rock user-data meta-data ${seed_extra[@]+"${seed_extra[@]}"} >/dev/null 2>&1) \
         || die "could not write the seed ISO"
     [ -s "$1/seed.iso" ] || die "the seed ISO is empty"
-    rm -f "$1/user-data"      # the one-time configuration now lives only in the ISO (tmpfs, dir 700)
+    rm -f "$1/user-data" "$1/$SHELL_TARBALL"      # the one-time configuration now lives only in the ISO (tmpfs, dir 700)
 }
 
 start_vm() {
     # $1 = job dir, $2 = proxy port, $3 = on disk: the file the VM's runner
     # logs go to — a job VM only; build, verification and dry-run VMs give none.
+    # $4 = "tty": the serial console on this terminal, with the monitor
+    # multiplexed on it (local mode's shell) — every other VM writes its
+    # console to serial.log in its directory.
     # restrict=on: no host, no site LAN, no internet — only guestfwd (the proxy),
     # and nothing at all when no proxy port is given (verification boots).
-    local nic="user,model=virtio-net-pci,restrict=on,ipv6=off"
+    local nic="user,model=virtio-net-pci,restrict=on,ipv6=off" tail tty=
     [ -n "${2:-}" ] && nic="$nic,guestfwd=tcp:$PROXY_IN_VM:$2-cmd:nc 127.0.0.1 $2"
+    if [ "${4:-}" = tty ]; then
+        tail="-serial mon:stdio"
+        tty=1
+    else
+        tail="-serial file:serial.log -monitor unix:monitor.sock,server,nowait"
+    fi
     local diag=
     if [ -n "${3:-}" ]; then
         # A second serial port, for data the VM hands out as it ends: its
@@ -573,10 +703,13 @@ start_vm() {
     # fault in that account, not in root's.
     # One exec chain (env -> setpriv -> env -> sh -> qemu): the PID taken here
     # is QEMU's. A new process sees nothing of this shell: every value is
-    # passed explicitly.
+    # passed explicitly. A tty VM gets this terminal's input on its standard
+    # input; every other VM gets none (a background command's would be
+    # /dev/null or this terminal — said here, not left to the shell).
+    if [ -n "$tty" ]; then exec 3<&0; else exec 3</dev/null; fi
     as_vm_user
     "${VM_LAUNCH[@]}" env -C "$1" IMAGE="$IMAGE" DISK_GB="$DISK_GB" SMP="$SMP" MEM="$MEM" nic="$nic" diag="$diag" \
-        diag_name="$DIAG_PORT" \
+        diag_name="$DIAG_PORT" tail="$tail" \
         sh -c '
         set -e
         umask 022
@@ -595,13 +728,16 @@ start_vm() {
         # -nodefaults and -vga none — with either the cloud image does not
         # come up (bisected 2026-12-05 on diagnostic boots; cause not
         # investigated), so the default display device stays.
+        # $tail is unquoted on purpose: it holds two arguments of this
+        # tool'"'"'s own making, neither with a space in it (a serial spec,
+        # and a monitor socket or nothing).
         exec qemu-system-x86_64 -machine q35,accel=kvm,mem-merge=off,dump-guest-core=off -cpu host -smp "$SMP" -m "$MEM" \
             -drive file=disk.qcow2,if=virtio,format=qcow2,discard=unmap \
             -drive file=seed.iso,if=virtio,media=cdrom,format=raw,readonly=on \
             -nic "$nic" "$@" \
             -sandbox on \
-            -display none -no-reboot -serial file:serial.log \
-            -monitor unix:monitor.sock,server,nowait' &
+            -display none -no-reboot $tail' <&3 3<&- &
+    exec 3<&-
     QEMU_PID=$!
     echo "$QEMU_PID" > "$1/qemu.pid"
 }
@@ -686,7 +822,9 @@ wait_vm() {
 
 teardown_vm() {
     # $1 = job dir (may be gone already). Keeps the serial log on disk: it
-    # holds milestones only, never the one-time configuration.
+    # holds milestones only, never the one-time configuration. $2 = no-log:
+    # keeps nothing (a local-mode VM's console is its user's output, already
+    # on the user's own terminal).
     local dir=$1 pid
     if [ -n "${QEMU_PID:-}" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
         kill "$QEMU_PID" 2>/dev/null || true
@@ -695,8 +833,10 @@ teardown_vm() {
         wait "$QEMU_PID" 2>/dev/null || true
     fi
     if [ -d "$dir" ]; then
-        mkdir -p "$STORE/logs"
-        cp -f "$dir/serial.log" "$STORE/logs/$(basename "$dir")-serial.log" 2>/dev/null || true
+        if [ "${2:-}" != no-log ]; then
+            mkdir -p "$STORE/logs"
+            cp -f "$dir/serial.log" "$STORE/logs/$(basename "$dir")-serial.log" 2>/dev/null || true
+        fi
         rm -rf "$dir"
     fi
         QEMU_PID=
@@ -979,7 +1119,8 @@ deregister() {
 cleanup() {
     local rc=$? had=${CUR_ID:-}
     trap - EXIT INT TERM
-    [ -n "$had" ] && teardown_vm "$RAM/$had"
+    # CUR_DIR: a VM whose directory is not under $RAM (local mode: on disk)
+    [ -n "$had" ] && teardown_vm "${CUR_DIR:-$RAM/$had}" "${CUR_DIR:+no-log}"
     # a VM ended by a signal or a failure: its runner logs are judged the same way
     [ -n "$had" ] && [ -e "$STORE/logs/$had-diag.tgz" ] && log "$(diag_keep "$STORE/logs/$had-diag.tgz" "${jit:-}")"
     [ -n "$PROXY_PID" ] && kill "$PROXY_PID" 2>/dev/null
@@ -1160,6 +1301,176 @@ cmd_run() {
     cp -f "$RAM/egress.log" "$STORE/logs/egress-$started.log"
     [ -z "$FACTORY_STOP" ] || [ "$done" -ge "$JOBS" ] || log "factory stopped before its jobs were done: $FACTORY_STOP ($done of $JOBS job(s) done)"
     log "factory finished: $done job(s). Egress decisions: $(grep -cE ' (ALLOW|DENY|FAIL) ' "$RAM/egress.log") — $STORE/logs/egress-$started.log"
+}
+
+# --- local mode ----------------------------------------------------------------
+
+note() { printf 'ci-jobvm: %s\n' "$*" >&2; }     # local mode: stdout is the VM's console alone
+
+checkout_tar() {
+    # $1 = a checkout, $2 = the tarball to write (replaced), $3 = a scratch
+    # file. What git knows of the directory — tracked and
+    # untracked-but-not-ignored files — as they are on disk now, so a
+    # modified file travels modified and ignored build output does not.
+    # Exactly the named entries, no recursion: a directory git lists by name
+    # alone (a submodule, a nested repository) holds nothing of this
+    # repository's and travels empty. A tracked file removed from the work
+    # tree but not from the index does not exist, and is skipped. Prints how
+    # many entries the tarball holds.
+    local dir=$1 out=$2 list=$3 n=
+    [ -d "$dir" ] || die "--dir is not a directory: $dir"
+    git -C "$dir" rev-parse --git-dir >/dev/null 2>&1 \
+        || die "--dir is not a git repository: $dir (the copy is the files git knows — a directory without a repository has none)"
+    rm -f "$out" "$list"
+    ( cd "$dir" && git ls-files -co --exclude-standard -z | while IFS= read -r -d '' f; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        printf '%s\0' "$f"
+      done ) > "$list" || { rm -f "$list"; die "could not list the files of $dir (git ls-files failed)"; }
+    tar --null --no-recursion -C "$dir" -T "$list" -cf "$out" || { rm -f "$list" "$out"; die "could not tar the files of $dir"; }
+    n=$(tr -cd '\0' < "$list" | wc -c)
+    rm -f "$list"
+    printf '%s\n' "$n"
+}
+
+shell_exit_code() {
+    # $1 = the console log. Prints the status the guest reported for the
+    # command — CI_JOBVM_SHELL: exit N, the last such line — or nothing and
+    # status 1: the VM ended without saying how the command ended, or said
+    # something that is not a status a process can exit with.
+    local line
+    line=$(sed 's/\r$//' "$1" 2>/dev/null | grep -a '^CI_JOBVM_SHELL: exit ' | tail -1 || true)
+    case "$line" in
+        'CI_JOBVM_SHELL: exit '[0-9]*) line=${line#CI_JOBVM_SHELL: exit } ;;
+        *) line= ;;
+    esac
+    [ -n "$line" ] && [ "$line" -le 255 ] 2>/dev/null || line=
+    [ -n "$line" ] || { printf 'ci-jobvm: the VM ended without reporting how the command ended (no "CI_JOBVM_SHELL: exit <code>" line on its console)\n' >&2; return 1; }
+    printf '%s\n' "$((10#$line))"
+}
+
+shell_console() {
+    # $1 = run dir. Prints what the console gained since the last call: whole
+    # lines, without the serial line's CR — and from the guest's first
+    # CI_JOBVM: line on, so the kernel's own boot log is not repeated before
+    # every command's output (a VM that never got there: cmd_shell prints the
+    # last lines of its console).
+    local total from was_on=${CONSOLE_ON:-0}
+    [ -f "$1/serial.log" ] || return 0
+    total=$(wc -l < "$1/serial.log")
+    [ "$total" -gt "$CONSOLE_SEEN" ] || return 0
+    from=$((CONSOLE_SEEN + 1))
+    CONSOLE_SEEN=$total
+    if [ -z "$CONSOLE_ON" ]; then
+        { sed -n "1,${total}p" "$1/serial.log" | grep -a 'CI_JOBVM' >/dev/null; } && CONSOLE_ON=1
+        [ -n "$CONSOLE_ON" ] || return 0
+    fi
+    sed -n "${from},${total}p" "$1/serial.log" | sed 's/\r$//' | awk -v on="$was_on" '!on && /CI_JOBVM/ { on = 1 } on' || true
+}
+
+wait_shell_vm() {
+    # $1 = run dir, $2 = "tty": the console is the terminal itself (nothing
+    # to stream, and the guest's first line is not watched for). Returns
+    # when QEMU has exited. A VM still booting after BOOT_TIMEOUT s, or one
+    # that has lived its maximum lifetime, is terminated — and killed if it
+    # has not exited 30 s later (SHELL_ENDED says why).
+    local dir=$1 pid=$QEMU_PID start now stop_at=0 reason=
+    start=$(date +%s)
+    CONSOLE_SEEN=0 CONSOLE_ON=
+    while kill -0 "$pid" 2>/dev/null; do
+        [ -n "${2:-}" ] || shell_console "$dir"
+        now=$(date +%s)
+        if [ "$stop_at" = 0 ]; then
+            if [ -z "${2:-}" ] && [ -z "$CONSOLE_ON" ] && [ $((now - start)) -ge "$BOOT_TIMEOUT" ]; then
+                reason="it had not reached its start-up script ${BOOT_TIMEOUT} s after boot"
+            elif [ $((now - start)) -ge "$MAX_LIFETIME" ]; then
+                reason="its maximum lifetime (${MAX_LIFETIME} s) had elapsed"
+            fi
+            if [ -n "$reason" ]; then
+                note "ending the VM: $reason"
+                kill "$pid" 2>/dev/null || true
+                stop_at=$((now + 30))
+            fi
+        elif [ "$now" -ge "$stop_at" ]; then
+            note "the VM did not end within 30 s of being terminated — killing it"
+            kill -9 "$pid" 2>/dev/null || true
+            stop_at=$((now + 30))
+        fi
+        sleep 0.25
+    done
+    set +e
+    wait "$pid"
+    VM_RC=$?
+    set -e
+    VM_WALL=$(( $(date +%s) - start ))
+    SHELL_ENDED=$reason
+}
+
+cmd_shell() {
+    need_root
+    need_cmds qemu-system-x86_64 qemu-img genisoimage nc socat python3 git tar
+    # Everything that can refuse does so before anything is made.
+    [ -n "$LIFETIME_GIVEN" ] || MAX_LIFETIME=$SHELL_LIFETIME
+    load_profile "$PROFILE_FILE"
+    local img=$STORE/golden-$PROFILE.qcow2 dir_abs id dir port mode=shell tty='' n code stale pid
+    [ -r "$img" ] || die "no image for profile '$PROFILE': $img — build it first: tools/ci-jobvm.sh image build --profile $PROFILE_FILE"
+    IMAGE=$img
+    check_image_chain "$IMAGE"
+    [ ${#SHELL_CMD[@]} -eq 0 ] || mode="command"
+    if [ "$mode" = shell ]; then
+        [ -t 0 ] && [ -t 1 ] || die "an interactive shell needs this terminal: run it from one, with neither its input nor its output redirected (or give a command after --)"
+        tty="tty"
+    fi
+    dir_abs=$(cd -- "${SHELL_DIR:-.}" 2>/dev/null && pwd -P) || die "--dir is not a directory: ${SHELL_DIR:-.}"
+    # one local-mode VM at a time
+    for stale in "$SHELL_RUNS"/*/qemu.pid; do
+        [ -e "$stale" ] || continue
+        pid=$(cat "$stale" 2>/dev/null || true)
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            die "a local-mode VM is still running (pid $pid, $(dirname "$stale")) — end it first: one at a time"
+        fi
+    done
+    install -d -m 755 "$SHELL_RUNS"
+    id="shell-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    dir=$SHELL_RUNS/$id
+    CUR_ID=$id CUR_DIR=$dir
+    trap cleanup EXIT INT TERM
+    install -d -m 700 -o "$VM_USER" -g "$VM_USER" "$dir"
+    n=$(checkout_tar "$dir_abs" "$dir/$SHELL_TARBALL" "$dir/list")
+    port=$(free_port)
+    if [ "$mode" = command ]; then
+        guest_script_shell "$port" command "${SHELL_CMD[@]}" > "$dir/user-data"
+    else
+        guest_script_shell "$port" shell "${TERM:-linux}" > "$dir/user-data"
+    fi
+    make_seed "$dir"
+    prepare_allowlist
+    start_proxy "$port" "$dir/egress.log"
+    sleep 0.5
+    kill -0 "$PROXY_PID" 2>/dev/null || die "the egress proxy did not start"
+    note "local mode, the $PROFILE image (built $(man_get "${img%.qcow2}.manifest" built | sed 's/^$/unknown/')), ${SMP} vCPU / ${MEM} MB; $n entries of $dir_abs copied in — nothing comes back; layer on disk: $dir"
+    note "egress: the job's boundary ($ALLOWLIST); the VM ends after ${MAX_LIFETIME} s at most$( [ "$mode" = shell ] && printf ' — or earlier: Ctrl-C ends it, and leaving the shell makes it power off')"
+    start_vm "$dir" "$port" "" "$tty"
+    wait_shell_vm "$dir" "$tty"
+    code=125
+    if [ "$mode" = command ]; then
+        if code=$(shell_exit_code "$dir/serial.log"); then :; else code=125; fi
+        if [ -z "$CONSOLE_ON" ]; then
+            note "the VM never reached its start-up script; the last lines of its console:"
+            tail -n 30 "$dir/serial.log" 2>/dev/null | sed 's/\r$//' >&2 || true
+        fi
+    else
+        code=0
+        [ -z "$SHELL_ENDED" ] || code=125
+    fi
+    [ -z "$SHELL_ENDED" ] || note "the VM was ended: $SHELL_ENDED"
+    teardown_vm "$dir" no-log
+    kill "$PROXY_PID" 2>/dev/null || true
+    PROXY_PID=
+    CUR_ID='' CUR_DIR=''
+    rmdir "$SHELL_RUNS" 2>/dev/null || true
+    trap - EXIT INT TERM
+    note "VM gone; layer deleted (wall ${VM_WALL:-?} s)"
+    exit "$code"
 }
 
 cmd_status() {
@@ -2020,13 +2331,20 @@ VLOG
         kill "$q" 2>/dev/null
         wait "$q" 2>/dev/null || true
         mv "$1/qemu.args" "$1/qemu.args.plain"
+        mv "$1/qemu.env" "$1/qemu.env.plain"
         start_proxy 3128 "$1/egress.log"; p=$PROXY_PID
         start_vm "$1/job" 3128 "$1/job-diag.tgz"; q=$QEMU_PID
         sleep 0.3
-        kill "$q" "$p" 2>/dev/null
-        wait "$q" "$p" 2>/dev/null || true      # they were killed: 143 is the status of a stub well stopped
+        mv "$1/qemu.args" "$1/qemu.args.job"
+        mv "$1/qemu.env" "$1/qemu.env.job"
+        start_vm "$1/term" 3128 "" tty; t=$QEMU_PID
+        sleep 0.3
+        kill "$q" "$p" "$t" 2>/dev/null
+        wait "$q" "$p" "$t" 2>/dev/null || true      # they were killed: 143 is the status of a stub well stopped
+        mv "$1/qemu.args" "$1/qemu.args.term"
+        mv "$1/qemu.env" "$1/qemu.env.term"
     }
-    mkdir -p "$tmp/chain/job" "$tmp/chain/build"
+    mkdir -p "$tmp/chain/job" "$tmp/chain/build" "$tmp/chain/term"
     for c in setpriv python3 qemu-img qemu-system-x86_64; do
         case "$c" in
             setpriv) body='while [ $# -gt 0 ]; do case "$1" in -*) shift;; *) break;; esac; done; exec "$@"';;
@@ -2038,7 +2356,10 @@ VLOG
         chmod +x "$stub/$c"
     done
     # (PATH: chown is a stub for the chains — start_vm gives the runner-log file to the VM user, root's to do)
+    # (the job VM's arguments are kept apart: the shell's VM starts after it)
     PATH="$stub:$PATH" LIB=$HERE VM_PATH="$stub:$VM_PATH" GH_TOKEN=wide-login-placeholder CI_JOBVM_GH_TOKEN=dedicated-placeholder chain_check "$tmp/chain"
+    mv -f "$tmp/chain/qemu.args.job" "$tmp/chain/qemu.args"
+    mv -f "$tmp/chain/qemu.env.job" "$tmp/chain/qemu.env"
     names() { cut -d= -f1 "$1" | sort | tr '\n' ' '; }
     for stage in python3 qemu-img qemu; do
         [ -s "$tmp/chain/$stage.env" ] || die "self-test: the launch chain did not reach $stage with its stubs"
@@ -2049,12 +2370,12 @@ VLOG
     case " $(names "$tmp/chain/python3.env") " in *" PATH "*) true;; *) die "self-test: the proxy is started without a PATH";; esac
     extra=$(names "$tmp/chain/python3.env" | tr ' ' '\n' | awk '$0 != "" && $0 != "PATH" && $0 != "PWD"' | tr '\n' ' ')
     [ -z "$extra" ] || die "self-test: the proxy inherits more than a PATH: $extra"
-    for v in IMAGE DISK_GB SMP MEM nic diag diag_name PATH; do
+    for v in IMAGE DISK_GB SMP MEM nic diag diag_name tail PATH; do
         grep -q "^$v=" "$tmp/chain/qemu.env" || die "self-test: QEMU is not handed $v explicitly"
     done
     grep -qx "diag=$tmp/chain/job-diag.tgz" "$tmp/chain/qemu.env" || die "self-test: a job VM's QEMU is not told which file on disk its runner logs go to"
     grep -qx "diag_name=$DIAG_PORT" "$tmp/chain/qemu.env" || die "self-test: a job VM's QEMU is not told the name of its runner-log port"
-    extra=$(names "$tmp/chain/qemu.env" | tr ' ' '\n' | awk '$0 != "" && $0 !~ /^(PATH|PWD|IMAGE|DISK_GB|SMP|MEM|nic|diag|diag_name)$/' | tr '\n' ' ')
+    extra=$(names "$tmp/chain/qemu.env" | tr ' ' '\n' | awk '$0 != "" && $0 !~ /^(PATH|PWD|IMAGE|DISK_GB|SMP|MEM|nic|diag|diag_name|tail)$/' | tr '\n' ' ')
     [ -z "$extra" ] || die "self-test: QEMU inherits more than what is passed to it: $extra"
     # A job VM's QEMU: a second serial port, whose chardev is the file on disk,
     # by the name the guest addresses it by. A VM that is not a job VM: none.
@@ -2063,6 +2384,15 @@ VLOG
     [ "$got" = "$want" ] || die "self-test: a job VM is not given the serial device, the chardev to the file on disk and the port named $DIAG_PORT (got: $(printf '%s' "$got" | tr '\n' ' ' | cut -c1-300))"
     [ "$(stat -c %a "$tmp/chain/job-diag.tgz")" = 600 ] || die "self-test: the file a job VM writes its runner logs to is not mode 600 while the VM runs"
     ! grep -qE 'virtio-serial|virtserialport|diag' "$tmp/chain/qemu.args.plain" || die "self-test: a VM that is not a job VM is given the port for runner logs"
+    [ "$(tail -4 "$tmp/chain/qemu.args" | tr '\n' ' ')" = '-serial file:serial.log -monitor unix:monitor.sock,server,nowait ' ] \
+        || die "self-test: a VM that is not a shell's does not write its console to serial.log and take its monitor on a socket (got: $(tail -4 "$tmp/chain/qemu.args" | tr '\n' ' '))"
+    [ "$(tail -2 "$tmp/chain/qemu.args.term" | tr '\n' ' ')" = '-serial mon:stdio ' ] \
+        || die "self-test: a shell's VM does not put the console on the terminal, with the monitor multiplexed on it (got: $(tail -2 "$tmp/chain/qemu.args.term" | tr '\n' ' '))"
+    ! grep -qE 'monitor|serial[.]log|virtio-serial|diag' "$tmp/chain/qemu.args.term" || die "self-test: a shell's VM is given a monitor socket, a console file or a runner-log port"
+    grep -qx "tail=-serial mon:stdio" "$tmp/chain/qemu.env.term" || die "self-test: a shell's VM is not handed its console spec explicitly"
+    grep -qx "tail=-serial file:serial.log -monitor unix:monitor.sock,server,nowait" "$tmp/chain/qemu.env.plain" \
+        || die "self-test: a VM that is not a shell's is not handed its console spec and monitor socket explicitly"
+    echo "ci-jobvm: self-test: a shell's VM has its console on the terminal (-serial mon:stdio) and nothing else; every other VM keeps serial.log and a monitor socket"
     echo "ci-jobvm: self-test: a job VM's QEMU has a second serial port writing to the file on disk, by name ($DIAG_PORT); a VM that is not a job VM has none"
     echo "ci-jobvm: self-test: the launch chains pass an explicit environment and no credential — the proxy [$(names "$tmp/chain/python3.env")], QEMU [$(names "$tmp/chain/qemu.env")]"
     # The command itself. A namespace that does not exist: should the refusal
@@ -2139,12 +2469,162 @@ VLOG
     body_of cmd_run | grep -F '[ -z "$FACTORY_STOP" ] || break' >/dev/null || die "self-test: a factory that reached its maximum lifetime goes on to start another VM"
     echo "ci-jobvm: self-test: the factory asks whether its lifetime has elapsed before every VM, and starts none after it (read from the source — the factory itself is not run here)"
     echo "ci-jobvm: self-test: at the end of the factory's maximum lifetime an idle VM goes and a VM running a job is left to finish it — and the factory says why it stops"
+    # Local mode (`shell`): what travels, the guest script, the exit line, the layer.
+    need_cmds git tar
+    sl=$tmp/local
+    rm -rf "$sl"; mkdir -p "$sl/repo"
+    (
+        cd "$sl/repo" || exit 1
+        export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+        git -c init.defaultBranch=t init -q .
+        printf 'target/\nignored.txt\n' > .gitignore
+        printf 'tracked\n' > tracked.txt
+        printf 'before\n' > modified.txt
+        printf 'gone\n' > removed.txt
+        git add .gitignore tracked.txt modified.txt removed.txt
+        git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q -m one || exit 1
+        printf 'after\n' > modified.txt                 # modified: travels as it is
+        printf 'untracked\n' > untracked.txt            # untracked, not ignored: travels
+        printf 'ignored\n' > ignored.txt                # ignored: does not
+        mkdir target; printf 'obj\n' > target/out.o     # ignored build output: does not
+        rm removed.txt                                  # tracked, but gone from the work tree: nothing to copy
+    )
+    n=$(checkout_tar "$sl/repo" "$sl/checkout.tar" "$sl/list") || die "self-test: the checkout tarball could not be made"
+    tar -tf "$sl/checkout.tar" | LC_ALL=C sort > "$sl/members"
+    printf '%s\n' .gitignore modified.txt tracked.txt untracked.txt | LC_ALL=C sort > "$sl/want"
+    cmp -s "$sl/members" "$sl/want" \
+        || die "self-test: the checkout tarball is not exactly the tracked, the modified and the untracked file — no ignored file, no ignored build output, nothing for a tracked file that is gone: got $(tr '\n' ' ' < "$sl/members")"
+    { [ "$n" = 4 ] && [ ! -e "$sl/list" ]; } || die "self-test: checkout_tar does not say how many entries it made ($n), or leaves its list behind"
+    mkdir "$sl/x"; tar -xf "$sl/checkout.tar" -C "$sl/x"
+    [ "$(cat "$sl/x/modified.txt")" = after ] || die "self-test: a modified file does not travel as it is on disk"
+    mkdir "$sl/plain"
+    rc=0; out=$(checkout_tar "$sl/plain" "$sl/plain.tar" "$sl/plain.list" 2>&1) || rc=$?
+    { [ "$rc" != 0 ] && case "$out" in *'not a git repository'*) true;; *) false;; esac && [ ! -e "$sl/plain.tar" ]; } \
+        || die "self-test: a directory that is not a git repository was tarred for the VM, or refused without saying so (rc=$rc: $(printf '%s' "$out" | tail -1 | cut -c1-160))"
+    echo "ci-jobvm: self-test: the copy is the files git knows — tracked, modified and untracked travel as they are; an ignored file, ignored build output and a tracked file that is gone do not; a directory without a repository is refused, saying so"
+    # A command's words reach the guest's sh as the words they were.
+    printf 'set --%s%s%s%s%s\n' "$(sh_word "it's")" "$(sh_word 'a b')" "$(sh_word '$(x)')" "$(sh_word '')" "$(sh_word end)" > "$sl/words.sh"
+    printf 'for a; do printf "%%s\\n" "$a"; done\n' >> "$sl/words.sh"
+    w=$(sh "$sl/words.sh")
+    [ "$w" = "$(printf "it's\na b\n\$(x)\n\nend\n")" ] || die "self-test: a command's word is not quoted to survive the guest's sh (got: $(printf '%s' "$w" | tr '\n' '|'))"
+    echo "ci-jobvm: self-test: a command's words — a quote, a space, a substitution, an empty one — reach the guest's sh unchanged"
+    # The guest script, both ways: it parses under /bin/sh, and has no runner
+    # and no one-time configuration in it.
+    guest_script_shell 3128 command cargo test > "$sl/cmd"
+    guest_script_shell 3128 shell xterm-256color > "$sl/sh"
+    for f in cmd sh; do
+        sh -n "$sl/$f" || die "self-test: the local-mode guest script ($f) does not parse under $(readlink -f /bin/sh)"
+        ! grep -qiE 'jit|run[.]sh|actions-runner|Runner[.]Listener|registration' "$sl/$f" \
+            || die "self-test: the local-mode guest script ($f) speaks of the runner or of a one-time configuration: $(grep -iE 'jit|run[.]sh|actions-runner|Runner[.]Listener|registration' "$sl/$f" | sed -n '1{=;p;}' | tr '\n' ' ' | cut -c1-140)"
+    done
+    l_of() { grep -n -- "$2" "$sl/$1" | sed -n '1{s/:.*//;p;}' || true; }      # --self-test only: the line a pattern is on
+    l_tar=$(l_of cmd 'tar --no-same-owner -xf'); l_set=$(l_of cmd '^set --'); l_run=$(l_of cmd '^runuser -u runner --')
+    l_rc=$(l_of cmd '^echo "CI_JOBVM_SHELL: exit'); l_off=$(l_of cmd '^systemctl poweroff')
+    { [ -n "$l_tar" ] && [ -n "$l_set" ] && [ -n "$l_run" ] && [ -n "$l_rc" ] && [ -n "$l_off" ] \
+        && [ "$l_set" -lt "$l_run" ] && [ "$l_tar" -lt "$l_run" ] && [ "$l_run" -lt "$l_rc" ] && [ "$l_rc" -lt "$l_off" ]; } \
+        || die "self-test: the command's guest script does not unpack the checkout before the command, run it as runner, say its status, and power off — in that order (lines: tar $l_tar, set $l_set, run $l_run, exit $l_rc, poweroff $l_off)"
+    grep -qxF "set -- 'cargo' 'test'" "$sl/cmd" || die "self-test: the command's words are not in the guest script as they were given"
+    grep -qF 'runuser -u runner -- env HOME=/home/runner USER=runner LOGNAME=runner PWD="$work"' "$sl/cmd" || die "self-test: the command does not run as runner, in the work directory"
+    for v in https_proxy http_proxy HTTPS_PROXY HTTP_PROXY no_proxy NO_PROXY; do
+        grep -qF "$v=\"\$$v\"" "$sl/cmd" || die "self-test: the command's guest script does not hand $v to the command"
+    done
+    grep -qF 'ExecStart=-$agetty --autologin runner --noclear --keep-baud 115200,38400,9600 ttyS0 xterm-256color' "$sl/sh" || die "self-test: the shell's guest script does not log runner in on the serial console"
+    grep -qxF 'Restart=no' "$sl/sh" && grep -qxF 'ExecStopPost=-/bin/systemctl poweroff' "$sl/sh" \
+        || die "self-test: the shell's guest script does not power the VM off once the shell is left"
+    grep -qF 'cd /home/runner/work' "$sl/sh" || die "self-test: the shell does not start in the work directory"
+    grep -qF 'export https_proxy="http://10.0.2.100:3128"' "$sl/sh" || die "self-test: the shell's login does not get the job's proxy"
+    { [ "$(l_of sh 'tar --no-same-owner -xf')" -lt "$(l_of sh '^agetty=/usr/sbin/agetty')" ]; } || die "self-test: the shell's guest script offers the shell before the checkout is unpacked"
+    echo "ci-jobvm: self-test: the local-mode guest scripts parse under $(readlink -f /bin/sh), with no runner and no one-time configuration; the checkout is unpacked before the command runs, before its status is said, before the VM powers off"
+    # ... and they run to poweroff here, under /bin/sh, with stand-ins for what
+    # needs a VM: the command finds the unpacked files and the proxy, and its
+    # status is the line the host reads.
+    stubl=$tmp/stubs-local
+    mkdir -p "$stubl"
+    for c in systemctl dmesg chown install mount umount; do
+        printf '#!/bin/sh\necho "STUB %s $*"\nexit 0\n' "$c" > "$stubl/$c"; chmod +x "$stubl/$c"
+    done
+    printf '#!/bin/sh\necho "vdb cidata"\n' > "$stubl/lsblk"; chmod +x "$stubl/lsblk"
+    printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -- ] && { shift; exec "$@"; }; shift; done\nexit 99\n' > "$stubl/runuser"; chmod +x "$stubl/runuser"
+    local_rehearsal() {
+        # --self-test only. $1 = a rendered guest script, $2 = a box: the
+        # script's system paths go into it, its console output to $2/out.
+        rm -rf "$2"; mkdir -p "$2/seed" "$2/work"
+        cp "$sl/checkout.tar" "$2/seed/$SHELL_TARBALL"
+        sed -e "s#exec >/dev/console 2>&1#exec >$2/out 2>\&1#" -e "s#/home/runner/work#$2/work#g" -e "s#/run/ci-jobvm-seed#$2/seed#g" \
+            -e "s#/etc/systemd#$2/etc/systemd#g" -e "s#/etc/profile.d#$2/etc/profile.d#g" "$1" > "$2/run"
+        PATH="$stubl:$PATH" sh "$2/run" </dev/null || true
+    }
+    guest_script_shell 3128 command sh -c 'cat modified.txt; pwd; echo "proxy $https_proxy"; test ! -e ignored.txt && test ! -e target/out.o && echo no-ignored; exit 3' 'arg with space' > "$sl/cmd.run"
+    local_rehearsal "$sl/cmd.run" "$sl/boxc"
+    grep -q 'STUB systemctl poweroff' "$sl/boxc/out" || { echo "ci-jobvm: self-test: the command's guest script never reached poweroff; its output:"; sed 's/^/    /' "$sl/boxc/out"; die "self-test: (output above)"; }
+    ! grep -qiE 'Bad substitution|not found|No such file|nonexistent' "$sl/boxc/out" || die "self-test: the command's guest script stumbles where it runs: $(grep -iE 'Bad substitution|not found|No such file|nonexistent' "$sl/boxc/out" | sed -n '1p' | cut -c1-160)"
+    for line in after "proxy http://10.0.2.100:3128" no-ignored "CI_JOBVM_SHELL: exit 3"; do
+        grep -qxF -- "$line" "$sl/boxc/out" || die "self-test: the command's rehearsal does not print '$line'"
+    done
+    grep -qxF "$sl/boxc/work" "$sl/boxc/out" || die "self-test: the command does not run in the work directory"
+    [ "$(shell_exit_code "$sl/boxc/out")" = 3 ] || die "self-test: the host does not read the command's status off the console the rehearsal produced"
+    local_rehearsal "$sl/sh" "$sl/boxs"
+    grep -q 'STUB systemctl restart serial-getty@ttyS0.service' "$sl/boxs/out" || { echo "ci-jobvm: self-test: the shell's guest script never restarted the getty; its output:"; sed 's/^/    /' "$sl/boxs/out"; die "self-test: (output above)"; }
+    ! grep -qiE 'Bad substitution|not found|No such file|nonexistent' "$sl/boxs/out" || die "self-test: the shell's guest script stumbles where it runs: $(grep -iE 'Bad substitution|not found|No such file|nonexistent' "$sl/boxs/out" | sed -n '1p' | cut -c1-160)"
+    grep -qF -- '--autologin runner' "$sl/boxs/etc/systemd/system/serial-getty@ttyS0.service.d/ci-jobvm-shell.conf" || die "self-test: the shell's rehearsal does not write the getty that logs runner in"
+    grep -qxF 'ExecStopPost=-/bin/systemctl poweroff' "$sl/boxs/etc/systemd/system/serial-getty@ttyS0.service.d/ci-jobvm-shell.conf" || die "self-test: the getty the rehearsal writes does not power the VM off when it ends"
+    grep -qxF "cd $sl/boxs/work" "$sl/boxs/etc/profile.d/ci-jobvm-shell.sh" || die "self-test: the login the rehearsal writes does not start in the work directory"
+    echo "ci-jobvm: self-test: both local-mode guest scripts run to poweroff under $(readlink -f /bin/sh) with stand-ins — the command reads the unpacked files in the work directory with the proxy, and the host reads its status (3) off the console"
+    # The exit line: there → its code, the last one; absent, malformed, or not a
+    # status a process can have → a failure, never a code.
+    printf 'CI_JOBVM: checkout: 4 entries\r\nhello\r\nCI_JOBVM_SHELL: exit 3\r\n' > "$sl/c1"
+    [ "$(shell_exit_code "$sl/c1")" = 3 ] || die "self-test: the host does not read a status the console reports"
+    printf 'CI_JOBVM_SHELL: exit 0\nCI_JOBVM_SHELL: exit 254\r\n' > "$sl/c2"
+    [ "$(shell_exit_code "$sl/c2")" = 254 ] || die "self-test: the host does not take the last status the console reports"
+    for bad in 'hello\r\n' 'CI_JOBVM_SHELL: exit\r\n' 'CI_JOBVM_SHELL: exit abc\r\n' 'CI_JOBVM_SHELL: exit 256\r\n' 'x CI_JOBVM_SHELL: exit 0\r\n'; do
+        printf "$bad" > "$sl/c3"
+        rc=0; out=$(shell_exit_code "$sl/c3" 2>"$sl/c3.err") || rc=$?
+        { [ "$rc" = 1 ] && [ -z "$out" ] && grep -q 'without reporting' "$sl/c3.err"; } \
+            || die "self-test: the host took '$bad' for a status, or refused it without saying so (rc=$rc: $out)"
+    done
+    : > "$sl/c3"
+    rc=0; out=$(shell_exit_code "$sl/c3" 2>"$sl/c3.err") || rc=$?
+    { [ "$rc" = 1 ] && [ -z "$out" ]; } || die "self-test: an empty console gives a status (rc=$rc: $out)"
+    echo "ci-jobvm: self-test: the host exits with the status the console reports — and refuses an absent, malformed or impossible one"
+    # The layer is on the disk, under the store, and goes with the VM; nothing
+    # in local mode talks to GitHub; the namespace and the tunnel gate it like
+    # every other command that boots a VM. (Read from the source: running it
+    # needs a namespace, a tunnel and a VM.)
+    case "$SHELL_RUNS" in "$STORE"/*) ;; *) die "self-test: a local-mode VM's layer is not under the store ($SHELL_RUNS)";; esac
+    case "$SHELL_RUNS" in "$RAM"|"$RAM"/*) die "self-test: a local-mode VM's layer is in tmpfs ($SHELL_RUNS)";; esac
+    body_of cmd_shell | grep -F 'dir=$SHELL_RUNS/$id' >/dev/null || die "self-test: a local-mode VM's directory is not under $SHELL_RUNS"
+    ! body_of cmd_shell | grep -qE '\$RAM|need_tmpfs_ram' || die "self-test: local mode uses the tmpfs"
+    body_of cmd_shell | grep -F 'teardown_vm "$dir" no-log' >/dev/null || die "self-test: a local-mode VM's layer is not removed when it ends, or its console is kept in the store"
+    body_of cmd_shell | grep -F 'rmdir "$SHELL_RUNS"' >/dev/null || die "self-test: the directory holding local-mode layers is not taken away when it is empty"
+    ! body_of cmd_shell | grep -qE 'mint_jit|reg_gh|deregister|jit_request_body|REG_TOKEN|GH_TOKEN|image_for_repo' \
+        || die "self-test: local mode speaks to GitHub: $(body_of cmd_shell | grep -nE 'mint_jit|reg_gh|deregister|jit_request_body|REG_TOKEN|GH_TOKEN|image_for_repo' | sed -n '1{=;p;}' | tr '\n' ' ' | cut -c1-140)"
+    sed -n '/^    dry-run|run|image-build|shell)$/,/^    esac$/p' "$0" | grep -q 'need_tunnel' || die "self-test: shell no longer runs inside the CI namespace, or is no longer gated on the tunnel"
+    body_of cmd_shell | grep -F 'start_proxy "$port"' >/dev/null || die "self-test: a local-mode VM is not put behind the egress proxy"
+    body_of cmd_shell | grep -F 'check_image_chain "$IMAGE"' >/dev/null || die "self-test: local mode does not check that the image sits on the core it was built on"
+    [ "$SHELL_LIFETIME" = 3600 ] || die "self-test: a local-mode VM's default maximum lifetime is not one hour ($SHELL_LIFETIME s)"
+    echo "ci-jobvm: self-test: a local-mode VM's layer is on disk under the store and removed with the VM; its console is not kept; nothing in local mode talks to GitHub; the namespace, the tunnel and the proxy gate it like a job (read from the source — the command itself is not run here)"
+    # The command line: what is refused, and where.
+    for args in "shell" "shell --dir x" "shell --profile p --" "dry-run --dir x" "dry-run -- true" "run --repo o/r -- true"; do
+        # shellcheck disable=SC2086
+        rc=0; "$0" $args >/dev/null 2>&1 || rc=$?
+        [ "$rc" = 2 ] || die "self-test: '$args' was not refused as a usage error (rc=$rc)"
+    done
+    rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" shell --profile "$HERE/ci-jobvm-profiles/tollgate-s3-rs.sh" -- true 2>&1 >/dev/null) || rc=$?
+    { [ "$rc" != 2 ] && case "$out" in *'no CI network'*) true;; *) false;; esac; } \
+        || die "self-test: 'shell -- … -- true' did not pass validation and stop at the namespace (rc=$rc: $(printf '%s' "$out" | sed -n '1p' | cut -c1-160))"
+    rc=0; out=$("$0" --help 2>&1) || rc=$?
+    { [ "$rc" = 2 ] && case "$out" in *'shell --profile FILE [--dir CHECKOUT]'*'-- COMMAND…'*'lost with it'*'125'*) true;; *) false;; esac; } \
+        || die "self-test: the usage does not say how shell is used, what becomes of changes made in the VM, or its exit code (rc=$rc)"
+    echo "ci-jobvm: self-test: shell without a profile, an empty command, and --dir or -- on another command are usage errors; a well-formed one stops at the namespace when there is none"
     if command -v genisoimage >/dev/null 2>&1 && command -v xorriso >/dev/null 2>&1; then
         cp "$tmp/dry" "$tmp/user-data"; printf 'instance-id: t\n' > "$tmp/meta-data"
+        printf 'not a tarball, but a file of that name\n' > "$tmp/$SHELL_TARBALL"
         make_seed "$tmp"
         xorriso -indev "$tmp/seed.iso" -ls 2>/dev/null | grep -qiE 'user.?data' \
             && echo "ci-jobvm: self-test: seed ISO built and lists user-data"
-        [ ! -e "$tmp/user-data" ] && echo "ci-jobvm: self-test: the plain user-data file is removed after seeding"
+        xorriso -indev "$tmp/seed.iso" -ls 2>/dev/null | grep -qi 'checkout[.]tar' \
+            && echo "ci-jobvm: self-test: a checkout tarball in a job directory rides on the seed disc"
+        [ ! -e "$tmp/user-data" ] && [ ! -e "$tmp/$SHELL_TARBALL" ] && echo "ci-jobvm: self-test: the plain user-data file and the tarball are removed after seeding"
     else
         echo "ci-jobvm: self-test: seed ISO check skipped (genisoimage/xorriso missing)"
     fi
@@ -3173,7 +3653,7 @@ shift
 case "$cmd" in
     -h|--help) usage ;;
     --self-test) cmd_self_test; exit $? ;;
-    dry-run|run|status|clean|install|net-up|net-down|net-status|net-pin|fuzz) ;;
+    dry-run|run|status|clean|shell|install|net-up|net-down|net-status|net-pin|fuzz) ;;
     image)
         IMAGE_CMD=${1:-}
         [ -n "$IMAGE_CMD" ] || usage
@@ -3202,8 +3682,12 @@ while [ $# -gt 0 ]; do
             # Refused here, whole, before the command does anything at all.
             [ $# -ge 2 ] || usage
             MAX_LIFETIME=$(max_lifetime_ok "$2") || { printf '%s\n\n' "$MAX_LIFETIME" >&2; usage; }
+            LIFETIME_GIVEN=1
             shift 2 ;;
         --profile) PROFILE_FILE=${2:?}; shift 2 ;;
+        --dir) SHELL_DIR=${2:?}; shift 2 ;;
+        --) [ "$cmd" = shell ] || { printf 'ci-jobvm: unknown option for %s: --\n\n' "$cmd" >&2; usage; }
+            shift; SHELL_CMD=("$@"); break ;;
         --seed) FUZZ_SEED=${2:?}; shift 2 ;;
         --min-cases) FUZZ_MIN=${2:?}; shift 2 ;;
         [0-9]*)
@@ -3219,11 +3703,19 @@ if [ -n "$SESSION_LABEL" ]; then
     [ "$cmd" = run ] || { printf 'ci-jobvm: --session-label is an option of run, not of %s\n\n' "$cmd" >&2; usage; }
     session_label_ok "$SESSION_LABEL" || { printf 'ci-jobvm: not a session label: %q — ci- plus 8 lower-case hex digits, e.g. ci-0badf00d\n\n' "$SESSION_LABEL" >&2; usage; }
 fi
+# `shell`: the profile names the image, a command (if any) follows `--`, and
+# --dir is nobody else's — all refused here, whole, before anything is made.
+if [ "$cmd" = shell ]; then
+    [ -n "$PROFILE_FILE" ] || { printf 'ci-jobvm: shell needs --profile FILE — the project whose image the VM boots\n\n' >&2; usage; }
+    [ ${#SHELL_CMD[@]} -gt 0 ] || { printf 'ci-jobvm: nothing follows -- : give the command the VM runs, or no -- at all for a shell\n\n' >&2; usage; }
+elif [ -n "$SHELL_DIR" ]; then
+    printf 'ci-jobvm: --dir is an option of shell, not of %s\n\n' "$cmd" >&2; usage
+fi
 # Everything that can carry job traffic runs inside the CI namespace, or not
 # at all. This re-executes the same command there; inside, need_tunnel proves
 # the egress address before any VM starts.
 case "$cmd" in
-    dry-run|run|image-build)
+    dry-run|run|image-build|shell)
         if [ -z "${CI_JOBVM_IN_NS:-}" ]; then
             ns_running || die "no CI network: bring the tunnel up first (tools/ci-jobvm.sh net-up). Nothing runs without it."
             # The registration credential crosses on a file descriptor, never
@@ -3244,6 +3736,7 @@ case "$cmd" in
     net-pin) cmd_net_pin "${1:-}"; exit $? ;;
     dry-run) cmd_dry_run ;;
     run) cmd_run ;;
+    shell) cmd_shell ;;
     status) cmd_status ;;
     clean) cmd_clean ;;
     fuzz) cmd_fuzz ;;
