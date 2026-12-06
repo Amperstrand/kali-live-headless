@@ -243,7 +243,8 @@ SHELL_CMD=()              # `shell`: the command after `--` — none: a shell on
 SHELL_LIFETIME=3600       # `shell`: how long the VM may live unless --max-lifetime says (seconds)
 LIFETIME_GIVEN=           # set when --max-lifetime was given (run and shell have different defaults)
 SHELL_RUNS=$STORE/run     # `shell`: where a local-mode VM's layer lives — on the disk, not in tmpfs
-SHELL_TARBALL=checkout.tar # `shell`: the checkout, as one file on the seed disc
+SHELL_TARBALL=checkout.tar
+SHELL_TARBALL_MAX=2147483647     # bytes: a file over 2 GiB does not go onto the ISO 9660 seed disc whole (genisoimage's own account) # `shell`: the checkout, as one file on the seed disc
 BOOT_TIMEOUT=120          # `shell`: a VM that has not reached its start-up script by then is ended
 CONSOLE_SEEN=0            # `shell`: console lines already streamed
 CONSOLE_ON=''             # `shell`: set once the guest's first CI_JOBVM: line was seen
@@ -638,18 +639,17 @@ SHELL
         local term=${3:-linux} proxy=http://$PROXY_IN_VM:$1
         case "$term" in *[!A-Za-z0-9._-]*|'') term=linux ;; esac    # a plain terminfo name, or the console's own
         cat <<SHELL
-# the shell: runner logged in on the serial console, in the work directory;
-# when it is left, the VM powers off
+# the shell: runner logged in on the serial console, in the work directory.
+# The system's own getty is out of the way (masked, stopped); the login is a
+# process this script starts and waits for, in a session of its own on the
+# console — and once it is left, the VM powers off. (Not a drop-in on the
+# getty's unit with ExecStopPost: the restart that installs it stops the
+# unit's old instance under the new definition, and that ended the VM before
+# the shell came up. Not a wrapper as the unit's ExecStart either: systemd
+# makes that process the session leader on the tty, and agetty its child
+# cannot get the controlling tty. Both seen in real runs.)
 agetty=/usr/sbin/agetty
 [ -x "\$agetty" ] || agetty=/sbin/agetty
-mkdir -p /etc/systemd/system/serial-getty@ttyS0.service.d
-cat > /etc/systemd/system/serial-getty@ttyS0.service.d/ci-jobvm-shell.conf <<EOF
-[Service]
-ExecStart=
-ExecStart=-\$agetty --autologin runner --noclear --keep-baud 115200,38400,9600 ttyS0 $term
-Restart=no
-ExecStopPost=-/bin/systemctl poweroff
-EOF
 mkdir -p /etc/profile.d
 cat > /etc/profile.d/ci-jobvm-shell.sh <<EOF
 # ci-jobvm local mode: this VM exists for one shell session.
@@ -657,9 +657,19 @@ export PATH="/home/runner/.cargo/bin:\$PATH"
 export https_proxy="$proxy" http_proxy="$proxy" HTTPS_PROXY="$proxy" HTTP_PROXY="$proxy" no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost
 cd /home/runner/work
 EOF
-systemctl daemon-reload
+systemctl mask serial-getty@ttyS0.service 2>/dev/null || true
+systemctl stop serial-getty@ttyS0.service 2>/dev/null || true
 echo "CI_JOBVM: shell — runner is logged in on ttyS0, in \$work; leave the shell and the VM ends"
-systemctl restart serial-getty@ttyS0.service
+login_started=\$(date +%s)
+setsid "\$agetty" --autologin runner --noclear --keep-baud 115200,38400,9600 ttyS0 $term </dev/null >/dev/null 2>&1
+rc=\$?
+echo "CI_JOBVM: the login on ttyS0 ended (status \$rc) — the VM powers off"
+if [ "\$rc" != 0 ] && [ \$(( \$(date +%s) - login_started )) -lt 5 ]; then
+    # it ended by itself, not by a hand leaving the shell: say what the system logged
+    journalctl --no-pager -n 12 2>/dev/null | sed 's/^/CI_JOBVM: journal: /'
+fi
+sleep 1
+systemctl poweroff
 SHELL
     fi
 }
@@ -1325,9 +1335,10 @@ checkout_tar() {
     # Exactly the named entries, no recursion: a directory git lists by name
     # alone (a submodule, a nested repository) holds nothing of this
     # repository's and travels empty. A tracked file removed from the work
-    # tree but not from the index does not exist, and is skipped. Prints how
-    # many entries the tarball holds.
-    local dir=$1 out=$2 list=$3 n=
+    # tree but not from the index does not exist, and is skipped. Refused
+    # over SHELL_TARBALL_MAX bytes: an ISO 9660 image does not carry a larger
+    # file whole. Prints how many entries the tarball holds.
+    local dir=$1 out=$2 list=$3 n='' size=
     [ -d "$dir" ] || die "--dir is not a directory: $dir"
     git -C "$dir" rev-parse --git-dir >/dev/null 2>&1 \
         || die "--dir is not a git repository: $dir (the copy is the files git knows — a directory without a repository has none)"
@@ -1337,6 +1348,11 @@ checkout_tar() {
         printf '%s\0' "$f"
       done ) > "$list" || { rm -f "$list"; die "could not list the files of $dir (git ls-files failed)"; }
     tar --null --no-recursion -C "$dir" -T "$list" -cf "$out" || { rm -f "$list" "$out"; die "could not tar the files of $dir"; }
+    size=$(stat -c %s "$out" 2>/dev/null) || size=0
+    if [ "$size" -gt "$SHELL_TARBALL_MAX" ]; then
+        rm -f "$list" "$out"
+        die "the copy of $dir does not go onto the seed disc: its tarball is $size bytes, over the $SHELL_TARBALL_MAX an ISO 9660 image carries a file whole"
+    fi
     n=$(tr -cd '\0' < "$list" | wc -c)
     rm -f "$list"
     printf '%s\n' "$n"
@@ -2518,7 +2534,13 @@ VLOG
     rc=0; out=$(checkout_tar "$sl/plain" "$sl/plain.tar" "$sl/plain.list" 2>&1) || rc=$?
     { [ "$rc" != 0 ] && case "$out" in *'not a git repository'*) true;; *) false;; esac && [ ! -e "$sl/plain.tar" ]; } \
         || die "self-test: a directory that is not a git repository was tarred for the VM, or refused without saying so (rc=$rc: $(printf '%s' "$out" | tail -1 | cut -c1-160))"
-    echo "ci-jobvm: self-test: the copy is the files git knows — tracked, modified and untracked travel as they are; an ignored file, ignored build output and a tracked file that is gone do not; a directory without a repository is refused, saying so"
+    # ... and one too large for the seed disc is refused before any VM exists.
+    keep=$SHELL_TARBALL_MAX; SHELL_TARBALL_MAX=100
+    rc=0; out=$(checkout_tar "$sl/repo" "$sl/big.tar" "$sl/big.list" 2>&1) || rc=$?
+    SHELL_TARBALL_MAX=$keep
+    { [ "$rc" != 0 ] && case "$out" in *'does not go onto the seed disc'*'over the 100'*) true;; *) false;; esac && [ ! -e "$sl/big.tar" ] && [ ! -e "$sl/big.list" ]; } \
+        || die "self-test: a copy too large for the seed disc was not refused, saying so, without leaving its tarball (rc=$rc: $(printf '%s' "$out" | sed -n '1p' | cut -c1-160))"
+    echo "ci-jobvm: self-test: the copy is the files git knows — tracked, modified and untracked travel as they are; an ignored file, ignored build output and a tracked file that is gone do not; a directory without a repository, or a copy too large for the seed disc, is refused, saying so"
     # A command's words reach the guest's sh as the words they were.
     printf 'set --%s%s%s%s%s\n' "$(sh_word "it's")" "$(sh_word 'a b')" "$(sh_word '$(x)')" "$(sh_word '')" "$(sh_word end)" > "$sl/words.sh"
     printf 'for a; do printf "%%s\\n" "$a"; done\n' >> "$sl/words.sh"
@@ -2549,9 +2571,11 @@ VLOG
     for v in https_proxy http_proxy HTTPS_PROXY HTTP_PROXY no_proxy NO_PROXY; do
         grep -qF "$v=\"\$$v\"" "$sl/cmd" || die "self-test: the command's guest script does not hand $v to the command"
     done
-    grep -qF 'ExecStart=-$agetty --autologin runner --noclear --keep-baud 115200,38400,9600 ttyS0 xterm-256color' "$sl/sh" || die "self-test: the shell's guest script does not log runner in on the serial console"
-    grep -qxF 'Restart=no' "$sl/sh" && grep -qxF 'ExecStopPost=-/bin/systemctl poweroff' "$sl/sh" \
-        || die "self-test: the shell's guest script does not power the VM off once the shell is left"
+    grep -qF 'setsid "$agetty" --autologin runner --noclear --keep-baud 115200,38400,9600 ttyS0 xterm-256color </dev/null >/dev/null 2>&1' "$sl/sh" || die "self-test: the shell's guest script does not log runner in on the serial console"
+    l_g=$(l_of sh '^setsid "\$agetty" --autologin runner'); l_po=$(l_of sh '^systemctl poweroff'); l_mask=$(l_of sh '^systemctl mask serial-getty@ttyS0[.]service')
+    { [ -n "$l_g" ] && [ -n "$l_po" ] && [ -n "$l_mask" ] && [ "$l_mask" -lt "$l_g" ] && [ "$l_g" -lt "$l_po" ]; } \
+        || die "self-test: the shell's guest script does not put the system's getty out of the way, offer the login, and power the VM off once it is left (lines: mask $l_mask, getty $l_g, poweroff $l_po)"
+    ! grep -qE '^(ExecStart|ExecStopPost|Restart)=' "$sl/sh" || die "self-test: the shell's login is wired into the getty's unit — a drop-in there ended the VM before the shell came up, or kept agetty from its console (seen in real runs, 2026-12-06)"
     grep -qF 'cd /home/runner/work' "$sl/sh" || die "self-test: the shell does not start in the work directory"
     grep -qF 'export https_proxy="http://10.0.2.100:3128"' "$sl/sh" || die "self-test: the shell's login does not get the job's proxy"
     { [ "$(l_of sh 'tar --no-same-owner -xf')" -lt "$(l_of sh '^agetty=/usr/sbin/agetty')" ]; } || die "self-test: the shell's guest script offers the shell before the checkout is unpacked"
@@ -2564,6 +2588,9 @@ VLOG
     for c in systemctl dmesg chown install mount umount; do
         printf '#!/bin/sh\necho "STUB %s $*"\nexit 0\n' "$c" > "$stubl/$c"; chmod +x "$stubl/$c"
     done
+    # agetty's own output goes to the console it opens, not to what it was given: the stand-in reports on fd 3
+    printf '#!/bin/sh\nprintf "STUB agetty %%s\\n" "$*" >&3\nexit 0\n' > "$stubl/agetty"; chmod +x "$stubl/agetty"
+    printf '#!/bin/sh\nexec "$@"\n' > "$stubl/setsid"; chmod +x "$stubl/setsid"     # no controlling tty to give here
     printf '#!/bin/sh\necho "vdb cidata"\n' > "$stubl/lsblk"; chmod +x "$stubl/lsblk"
     printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -- ] && { shift; exec "$@"; }; shift; done\nexit 99\n' > "$stubl/runuser"; chmod +x "$stubl/runuser"
     local_rehearsal() {
@@ -2572,8 +2599,8 @@ VLOG
         rm -rf "$2"; mkdir -p "$2/seed" "$2/work"
         cp "$sl/checkout.tar" "$2/seed/$SHELL_TARBALL"
         sed -e "s#exec >/dev/console 2>&1#exec >$2/out 2>\&1#" -e "s#/home/runner/work#$2/work#g" -e "s#/run/ci-jobvm-seed#$2/seed#g" \
-            -e "s#/etc/systemd#$2/etc/systemd#g" -e "s#/etc/profile.d#$2/etc/profile.d#g" -e "s#/run/ci-jobvm-shell[.]rc#$2/rc#g" "$1" > "$2/run"
-        PATH="$stubl:$PATH" sh "$2/run" </dev/null || true
+            -e "s#/etc/profile[.]d#$2/etc/profile.d#g" -e "s#/run/ci-jobvm-shell[.]rc#$2/rc#g" -e "s#^agetty=/usr/sbin/agetty#agetty=$stubl/agetty#" "$1" > "$2/run"
+        PATH="$stubl:$PATH" sh "$2/run" </dev/null 3>"$2/agetty.args" || true
     }
     guest_script_shell 3128 command sh -c 'cat modified.txt; pwd; echo "proxy $https_proxy"; test ! -e ignored.txt && test ! -e target/out.o && echo no-ignored; exit 3' 'arg with space' > "$sl/cmd.run"
     local_rehearsal "$sl/cmd.run" "$sl/boxc"
@@ -2585,10 +2612,16 @@ VLOG
     grep -qxF "$sl/boxc/work" "$sl/boxc/out" || die "self-test: the command does not run in the work directory"
     [ "$(shell_exit_code "$sl/boxc/out")" = 3 ] || die "self-test: the host does not read the command's status off the console the rehearsal produced"
     local_rehearsal "$sl/sh" "$sl/boxs"
-    grep -q 'STUB systemctl restart serial-getty@ttyS0.service' "$sl/boxs/out" || { echo "ci-jobvm: self-test: the shell's guest script never restarted the getty; its output:"; sed 's/^/    /' "$sl/boxs/out"; die "self-test: (output above)"; }
+    { [ "$(cat "$sl/boxs/agetty.args" 2>/dev/null)" = 'STUB agetty --autologin runner --noclear --keep-baud 115200,38400,9600 ttyS0 xterm-256color' ]; } \
+        || { echo "ci-jobvm: self-test: the shell's guest script never offered the login as runner, on the console, with the host's terminal type; its output:"; sed 's/^/    /' "$sl/boxs/out"; die "self-test: (output above; agetty was given: $(cat "$sl/boxs/agetty.args" 2>/dev/null))"; }
+    l1=$(grep -n 'STUB systemctl stop serial-getty@ttyS0.service' "$sl/boxs/out" | sed -n '1{s/:.*//;p;}')
+    l2=$(grep -n 'CI_JOBVM: shell — runner is logged in' "$sl/boxs/out" | sed -n '1{s/:.*//;p;}')
+    l3=$(grep -n 'CI_JOBVM: the login on ttyS0 ended' "$sl/boxs/out" | sed -n '1{s/:.*//;p;}')
+    l4=$(grep -n 'STUB systemctl poweroff' "$sl/boxs/out" | sed -n '1{s/:.*//;p;}')
+    { [ -n "$l1" ] && [ -n "$l2" ] && [ -n "$l3" ] && [ -n "$l4" ] && [ "$l1" -lt "$l2" ] && [ "$l2" -lt "$l3" ] && [ "$l3" -lt "$l4" ]; } \
+        || die "self-test: the shell's rehearsal does not stop the system's getty, say the login is offered, wait for it to end, then power off — in that order (lines $l1 $l2 $l3 $l4)"
+    grep -qxF 'CI_JOBVM: the login on ttyS0 ended (status 0) — the VM powers off' "$sl/boxs/out" || die "self-test: the shell's rehearsal does not say how the login ended"
     ! grep -qiE 'Bad substitution|not found|No such file|nonexistent' "$sl/boxs/out" || die "self-test: the shell's guest script stumbles where it runs: $(grep -iE 'Bad substitution|not found|No such file|nonexistent' "$sl/boxs/out" | sed -n '1p' | cut -c1-160)"
-    grep -qF -- '--autologin runner' "$sl/boxs/etc/systemd/system/serial-getty@ttyS0.service.d/ci-jobvm-shell.conf" || die "self-test: the shell's rehearsal does not write the getty that logs runner in"
-    grep -qxF 'ExecStopPost=-/bin/systemctl poweroff' "$sl/boxs/etc/systemd/system/serial-getty@ttyS0.service.d/ci-jobvm-shell.conf" || die "self-test: the getty the rehearsal writes does not power the VM off when it ends"
     grep -qxF "cd $sl/boxs/work" "$sl/boxs/etc/profile.d/ci-jobvm-shell.sh" || die "self-test: the login the rehearsal writes does not start in the work directory"
     echo "ci-jobvm: self-test: both local-mode guest scripts run to poweroff under $(readlink -f /bin/sh) with stand-ins — the command reads the unpacked files in the work directory with the proxy, and the host reads its status (3) off the console"
     # The exit line: there → its code, the last one; absent, malformed, or not a
