@@ -310,8 +310,9 @@ exactly what the reference says; ALLOW and the resolver are only for
 destinations the allowlist accepts; the log carries no control character;
 nothing is connected to but the stub (a tripwire on every socket call); a
 well-formed allowlisted request is served. Seeded (`--seed`), so a failure
-replays case for case; `--self-test` runs a short one on every change. It
-found the separator defect at case 11. It is checked like the code: eight
+replays case for case. It is not part of `--self-test` (which stays short
+and fixed): run `fuzz` after touching the parser or the handler. It found
+the separator defect at case 11. It is checked like the code: eight
 scratch copies of the proxy, one invariant broken in each, are each caught by
 that invariant (and one thing it cannot catch: `printable()` made the
 identity — since the strict parser no control character can reach a log

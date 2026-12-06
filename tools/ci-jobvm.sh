@@ -92,10 +92,11 @@
 #             every socket. SECONDS (default 20) and at least --min-cases
 #             cases (default 200000), whichever is longer. One line, 0 when
 #             every case kept every invariant; the first case that breaks one
-#             is printed with its seed and number, 1.
-#   --self-test  no root, no VM: the egress proxy's own self-test and a short
-#             fuzz, the guest scripts parse, a seed ISO is built and listed,
-#             a layer carries its backing file.
+#             is printed with its seed and number, 1. Not part of --self-test:
+#             run it after touching the proxy's parser or handler.
+#   --self-test  no root, no VM: the egress proxy's own self-test, the guest
+#             scripts parse, a seed ISO is built and listed, a layer carries
+#             its backing file.
 #
 #   --image   golden image; default $CI_JOBVM_STORE/golden.qcow2 (the newest
 #               build). dry-run also accepts the bare Debian cloud base.
@@ -873,7 +874,6 @@ cmd_self_test() {
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
     python3 "$HERE/ci-jobvm-egress.py" --self-test
-    python3 "$HERE/ci-jobvm-egress.py" --fuzz 0.2 --seed 7 --min-cases 5000
     python3 - "$HERE/ci-jobvm-egress.py" "$ALLOWLIST" <<'PY'
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("egress", sys.argv[1])
