@@ -122,7 +122,13 @@ The call needs a token with administration rights on **that one repository**.
 On the prototype host the factory uses the operator's own `gh` login — or,
 better, `CI_JOBVM_GH_TOKEN` (or `CI_JOBVM_GH_TOKEN_FILE`): a fine-grained
 token limited to the one repository (Administration: write). The credential
-stays with the factory; a job VM only ever gets its one-time configuration.
+stays with the factory: it lives in a shell variable and is handed to each
+`gh` call (`mint_jit`, `deregister`, the end-of-life check, `status`, `clean`)
+in that call's environment — never put into the shell's, so no other process
+has it; the proxy, QEMU and every `nc` QEMU spawns are started with `env -i`
+before `setpriv` and see an explicit environment only. A token that GitHub
+refuses is fatal, never a fall back to the broader login. A job VM only ever
+gets its one-time configuration.
 For the stick: the same kind of token, entered at boot (section 8).
 
 ## 3. Runbook (prototype, QEMU directly on a host)

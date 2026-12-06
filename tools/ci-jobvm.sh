@@ -103,8 +103,14 @@
 #   CI_JOBVM_RAM      /dev/shm/ci-jobvm          per-job layers and seeds (tmpfs only)
 #   CI_JOBVM_LIB      /usr/local/lib/ci-jobvm    the proxy + allowlist the VM user runs
 #   CI_JOBVM_NS       ci-jobvm                   the network namespace
-#   CI_JOBVM_GH_TOKEN (or _FILE)  the registration credential for `run`: a token
-#                     for ONE repository. Without it, whatever gh is logged in as.
+#   CI_JOBVM_GH_TOKEN (or _FILE)  the registration credential for run, status
+#                     and clean: a token for ONE repository (_FILE: the same,
+#                     one line in a file). Without it, whatever gh is logged
+#                     in as. It is never exported: it goes to each gh call in
+#                     that call's environment and to no other process.
+#   CI_JOBVM_PATH     the PATH of the proxy and of a job VM's launch chain
+#                     (everything else in their environment is passed
+#                     explicitly); the standard root PATH by default.
 #   CI_JOBVM_EXIT_IP  (else /etc/ci-jobvm/exit-ip) the hub's public address — the
 #                     only address CI traffic may leave as. NOT in this file:
 #                     the hub's address is not committed to a public repository.
@@ -127,7 +133,6 @@ STORE=${CI_JOBVM_STORE:-/var/lib/ci-jobvm/store}
 RAM=${CI_JOBVM_RAM:-/dev/shm/ci-jobvm}
 LIB=${CI_JOBVM_LIB:-/usr/local/lib/ci-jobvm}
 VM_USER=ci-jobvm
-VM_USER_CMD=(setpriv --reuid="$VM_USER" --regid="$VM_USER" --init-groups)
 NS=${CI_JOBVM_NS:-ci-jobvm}
 WG_IF=wgci
 WG_KEY=/etc/wireguard/wgci.key
@@ -167,6 +172,42 @@ IMAGE=
 QEMU_PID=
 PROXY_PID=
 CUR_ID=
+
+VM_PATH=${CI_JOBVM_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
+
+as_vm_user() {
+    # Sets VM_LAUNCH: the prefix of both launch chains (the proxy, a job VM
+    # with every nc QEMU spawns for guestfwd). It begins with `env -i`: a
+    # process running as the VM user sees nothing of this shell's
+    # environment, so nothing of it can be read from inside a VM (the
+    # registration credential in particular; 2026-12-06: they inherited it
+    # whole). env comes BEFORE setpriv: the environment is dropped while the
+    # process is still root's, not once it has become the VM user's.
+    # Everything a chain needs is passed explicitly; --self-test runs both
+    # chains with stubs and reads back what they saw.
+    VM_LAUNCH=(env -i "PATH=$VM_PATH" setpriv --reuid="$VM_USER" --regid="$VM_USER" --init-groups)
+}
+
+# --- the registration credential -----------------------------------------------
+# CI_JOBVM_GH_TOKEN (or _FILE) is a token for ONE repository. It lives in
+# REG_TOKEN, a plain shell variable, and goes to gh per call (reg_gh): in that
+# one call's environment and in no other process. It is never put into this
+# shell's environment, so no child of this tool inherits it. A token given as
+# a variable is taken out of the environment before anything else runs; across
+# the re-exec into the CI namespace it travels on a file descriptor.
+REG_TOKEN=
+if [ -n "${CI_JOBVM_GH_TOKEN:-}" ]; then
+    REG_TOKEN=$CI_JOBVM_GH_TOKEN
+    unset CI_JOBVM_GH_TOKEN
+fi
+if [ "${CI_JOBVM_TOKEN_FD:-}" = 1 ]; then
+    t=
+    { IFS= read -r t <&3; } 2>/dev/null || t=
+    { exec 3<&-; } 2>/dev/null || true
+    unset CI_JOBVM_TOKEN_FD
+    [ -n "$t" ] || { printf 'ci-jobvm: the registration credential did not survive the entry into the namespace\n' >&2; exit 3; }
+    REG_TOKEN=$t
+fi
 
 # --- prerequisites -------------------------------------------------------------
 
@@ -221,7 +262,8 @@ start_proxy() {
     # Inside the namespace its 127.0.0.1 is the namespace's own: nothing
     # outside can reach the proxy.
     [ -r "$LIB/ci-jobvm-egress.py" ] || { printf 'ci-jobvm: %s is missing — tools/ci-jobvm.sh install\n' "$LIB/ci-jobvm-egress.py" >&2; exit 3; }
-    "${VM_USER_CMD[@]}" python3 "$LIB/ci-jobvm-egress.py" --listen "127.0.0.1:$1" \
+    as_vm_user
+    "${VM_LAUNCH[@]}" python3 "$LIB/ci-jobvm-egress.py" --listen "127.0.0.1:$1" \
         --allow "$LIB/ci-jobvm-allow.list" 2>>"$2" &
     PROXY_PID=$!
 }
@@ -420,9 +462,11 @@ start_vm() {
     [ -n "${2:-}" ] && nic="$nic,guestfwd=tcp:$PROXY_IN_VM:$2-cmd:nc 127.0.0.1 $2"
     # As the unprivileged VM user, in its own job directory: a QEMU fault is a
     # fault in that account, not in root's.
-    # One exec chain (setpriv -> env -> sh -> qemu): the PID taken here is QEMU's.
-    # A new process sees nothing of this shell: every value is passed explicitly.
-    "${VM_USER_CMD[@]}" env -C "$1" IMAGE="$IMAGE" DISK_GB="$DISK_GB" SMP="$SMP" MEM="$MEM" nic="$nic" \
+    # One exec chain (env -> setpriv -> env -> sh -> qemu): the PID taken here
+    # is QEMU's. A new process sees nothing of this shell: every value is
+    # passed explicitly.
+    as_vm_user
+    "${VM_LAUNCH[@]}" env -C "$1" IMAGE="$IMAGE" DISK_GB="$DISK_GB" SMP="$SMP" MEM="$MEM" nic="$nic" \
         sh -c '
         set -e
         umask 022
@@ -557,22 +601,49 @@ print(json.dumps({"name": name, "runner_group_id": 1, "work_folder": "_work",
 PY
 }
 
+reg_gh() {
+    # gh, with the registration credential in ITS environment for this call
+    # only. Without one: whatever gh is logged in as.
+    if [ -n "$REG_TOKEN" ]; then
+        GH_TOKEN="$REG_TOKEN" gh "$@"
+    else
+        gh "$@"
+    fi
+}
+
+reg_credential() {
+    # $1 = "required": no credential at all is fatal (run). A credential that
+    # is there and is refused is always fatal — never a silent fall back to
+    # the broader login.
+    if [ -z "$REG_TOKEN" ] && [ -n "${CI_JOBVM_GH_TOKEN_FILE:-}" ]; then
+        [ -r "$CI_JOBVM_GH_TOKEN_FILE" ] || { printf 'ci-jobvm: CI_JOBVM_GH_TOKEN_FILE is not readable: %s\n' "$CI_JOBVM_GH_TOKEN_FILE" >&2; exit 3; }
+        REG_TOKEN=$(head -n 1 "$CI_JOBVM_GH_TOKEN_FILE")
+    fi
+    if [ -n "$REG_TOKEN" ]; then
+        reg_gh auth status >/dev/null 2>&1 \
+            || { printf 'ci-jobvm: the registration credential (CI_JOBVM_GH_TOKEN) is not accepted by GitHub for this account\n' >&2; exit 3; }
+    elif [ "${1:-}" = required ]; then
+        gh auth status >/dev/null 2>&1 \
+            || { printf 'ci-jobvm: no registration credential (gh is not logged in, CI_JOBVM_GH_TOKEN is not set)\n' >&2; exit 3; }
+    fi
+}
+
 mint_jit() {
     # $1 = repo, $2 = runner name, $3 = the session label. Prints the one-time
     # configuration. Nothing here is logged: the value is good for one
     # registration within an hour. The body is jit_request_body's output,
     # sent as it is (with --input, gh names no content type of its own).
     jit_request_body "$2" "$3" "${EXTRA_LABELS[@]}" \
-        | gh api -X POST "repos/$1/actions/runners/generate-jitconfig" \
+        | reg_gh api -X POST "repos/$1/actions/runners/generate-jitconfig" \
             -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json' \
             --input - --jq .encoded_jit_config
 }
 deregister() {
     # $1 = repo, $2 = runner name; $1 only (no $2): every job-VM runner.
     local id
-    for id in $(gh api "repos/$1/actions/runners?per_page=100" \
+    for id in $(reg_gh api "repos/$1/actions/runners?per_page=100" \
         --jq ".runners[] | select(.name | startswith(\"${2:-$LABEL-}\")) | .id" 2>/dev/null); do
-        gh api -X DELETE "repos/$1/actions/runners/$id" >/dev/null && log "deregistered leftover runner ${2:-$id}"
+        reg_gh api -X DELETE "repos/$1/actions/runners/$id" >/dev/null && log "deregistered leftover runner ${2:-$id}"
     done
     return 0
 }
@@ -677,21 +748,16 @@ cmd_run() {
     IMAGE=${IMAGE:-$GOLDEN}
     [ -r "$IMAGE" ] || { printf 'ci-jobvm: no image at %s (tools/ci-jobvm.sh image build --profile ...)\n' "$IMAGE" >&2; exit 3; }
     check_image_chain "$IMAGE"
-    runner_eol_check "$IMAGE"
-    # The registration credential. A token limited to this one repository is
+    # The registration credential: a token limited to this one repository is
     # the right one (CI_JOBVM_GH_TOKEN, or _FILE: fine-grained, Administration
     # write, one repository). Without it the factory uses whatever gh is logged
     # in as — on a personal machine that is usually far more than a CI factory
-    # needs. The credential stays with the factory: a job VM only ever gets its
+    # needs. It stays with the factory, in a shell variable and in the
+    # environment of each gh call that needs it: the proxy, QEMU and their nc
+    # run as the VM user with none of it, and a job VM only ever gets its
     # one-time configuration, which is good for a single job.
-    if [ -n "${CI_JOBVM_GH_TOKEN:-}" ]; then
-        GH_TOKEN=$CI_JOBVM_GH_TOKEN
-    elif [ -n "${CI_JOBVM_GH_TOKEN_FILE:-}" ]; then
-        [ -r "$CI_JOBVM_GH_TOKEN_FILE" ] || { printf 'ci-jobvm: CI_JOBVM_GH_TOKEN_FILE is not readable: %s\n' "$CI_JOBVM_GH_TOKEN_FILE" >&2; exit 3; }
-        GH_TOKEN=$(head -n 1 "$CI_JOBVM_GH_TOKEN_FILE")
-    fi
-    [ -n "${GH_TOKEN:-}" ] && export GH_TOKEN
-    gh auth status >/dev/null 2>&1 || { printf 'ci-jobvm: no registration credential (gh is not logged in, CI_JOBVM_GH_TOKEN is not set)\n' >&2; exit 3; }
+    reg_credential required
+    runner_eol_check "$IMAGE"
     # Everything that can refuse has. The session label is the first thing
     # about the run itself, and it is said before anything starts: it is what
     # the dispatch of the lane workflow must name to reach these VMs. It goes
@@ -747,7 +813,8 @@ cmd_run() {
 cmd_status() {
     [ -n "$REPO_SLUG" ] || usage
     need_cmds gh
-    gh api "repos/$REPO_SLUG/actions/runners?per_page=100" \
+    reg_credential
+    reg_gh api "repos/$REPO_SLUG/actions/runners?per_page=100" \
         --jq ".runners[] | select(.name | startswith(\"$LABEL-\")) | \"\(.name)  \(.status)  busy=\(.busy)  ephemeral=\(.ephemeral)\""
     log "layers in $RAM: $(find "$RAM" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l); job VMs running: $(vm_count)"
 }
@@ -761,7 +828,11 @@ cmd_clean() {
         [ -d "$d" ] || continue
         rm -rf "$d" && log "removed leftover layer $d"
     done
-    [ -n "$REPO_SLUG" ] && deregister "$REPO_SLUG"
+    if [ -n "$REPO_SLUG" ]; then
+        need_cmds gh
+        reg_credential
+        deregister "$REPO_SLUG"
+    fi
     return 0
 }
 
@@ -919,28 +990,131 @@ PY
     ( jit_request_body ci-jobvm-t '' ) >/dev/null 2>&1 && die "self-test: a one-time configuration was requested with no session label"
     ( jit_request_body ci-jobvm-t ci-ABC ) >/dev/null 2>&1 && die "self-test: a one-time configuration was requested with a malformed session label"
     echo "ci-jobvm: self-test: a one-time configuration carries [self-hosted, Linux, X64, ci-jobvm, <session label>] — and is never requested without one"
-    # mint_jit against a stand-in for gh: what it hands over, and on stdin.
+    # mint_jit against a stand-in for gh: what it hands over, on stdin, and
+    # in the environment of that one call.
     # (PATH names the stand-in first; the token is a dummy, so were the
     # stand-in not found the real gh could do nothing with it.)
-    printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s"\ncat > "%s"\necho STUB\n' "$tmp/gh.args" "$tmp/gh.body" > "$stub/gh"
+    printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s"\ncat > "%s"\nprintf "%%s\\n" "${GH_TOKEN-<unset>}" > "%s"\necho STUB\n' "$tmp/gh.args" "$tmp/gh.body" "$tmp/gh.token" > "$stub/gh"
     chmod +x "$stub/gh"
-    rc=0; ( EXTRA_LABELS=(hw-x); PATH="$stub:$PATH" GH_TOKEN=self-test-no-token mint_jit Amperstrand/x ci-jobvm-t ci-0badf00d ) > "$tmp/mint.out" 2>"$tmp/mint.err" || rc=$?
+    rc=0; ( EXTRA_LABELS=(hw-x); PATH="$stub:$PATH" REG_TOKEN=self-test-no-token mint_jit Amperstrand/x ci-jobvm-t ci-0badf00d ) > "$tmp/mint.out" 2>"$tmp/mint.err" || rc=$?
     { [ "$rc" = 0 ] && [ "$(cat "$tmp/mint.out")" = STUB ]; } || die "self-test: mint_jit does not print the configuration it gets back (rc=$rc $(cat "$tmp/mint.err"))"
+    [ "$(cat "$tmp/gh.token")" = self-test-no-token ] || die "self-test: the registration credential is not handed to gh in its environment"
     grep -qx 'repos/Amperstrand/x/actions/runners/generate-jitconfig' "$tmp/gh.args" && grep -qx -- '--input' "$tmp/gh.args" \
         && grep -qx 'Content-Type: application/json' "$tmp/gh.args" \
         || die "self-test: mint_jit no longer posts a JSON body to generate-jitconfig"
     python3 -c 'import json,sys; b = json.load(open(sys.argv[1])); assert b["name"] == "ci-jobvm-t" and b["labels"] == ["self-hosted", "Linux", "X64", "ci-jobvm", "ci-0badf00d", "hw-x"], b' "$tmp/gh.body" \
         || die "self-test: the body mint_jit sends does not carry every label"
     : > "$tmp/gh.body"
-    ( EXTRA_LABELS=(); PATH="$stub:$PATH" GH_TOKEN=self-test-no-token mint_jit Amperstrand/x ci-jobvm-t ci-0badf00d ) >/dev/null
+    ( EXTRA_LABELS=(); PATH="$stub:$PATH" GH_TOKEN='' REG_TOKEN='' mint_jit Amperstrand/x ci-jobvm-t ci-0badf00d ) >/dev/null
     python3 -c 'import json,sys; b = json.load(open(sys.argv[1])); assert b["labels"] == ["self-hosted", "Linux", "X64", "ci-jobvm", "ci-0badf00d"], b' "$tmp/gh.body" \
         || die "self-test: without extra labels the body is not exactly the five labels"
-    echo "ci-jobvm: self-test: mint_jit sends that body to generate-jitconfig as JSON — five labels, extras after them"
+    [ -z "$(cat "$tmp/gh.token")" ] || die "self-test: without a registration credential gh is still handed one"
+    # ... and this shell's environment is left as it was: the credential is
+    # given per call, never put into the environment of the shell itself.
+    ( EXTRA_LABELS=(); before=${GH_TOKEN-<unset>}; REG_TOKEN=self-test-no-token
+      PATH="$stub:$PATH" mint_jit Amperstrand/x ci-jobvm-t ci-0badf00d >/dev/null
+      [ "${GH_TOKEN-<unset>}" = "$before" ] ) \
+        || die "self-test: a gh call leaves GH_TOKEN in this shell's environment"
+    echo "ci-jobvm: self-test: mint_jit sends that body to generate-jitconfig as JSON — five labels, extras after them; the credential goes to gh's own environment and stays out of the shell's"
     # ... and a refused request is a failure, never a value a VM could boot with.
     printf '#!/bin/sh\necho "gh: refused" >&2\nexit 1\n' > "$stub/gh"
     rc=0; out=$( EXTRA_LABELS=(); PATH="$stub:$PATH" mint_jit Amperstrand/x ci-jobvm-t ci-0badf00d 2>/dev/null ) || rc=$?
     { [ "$rc" != 0 ] && [ -z "$out" ]; } || die "self-test: a refused request for a one-time configuration looks like a success (rc=$rc)"
     echo "ci-jobvm: self-test: a refused request for a one-time configuration fails and prints nothing"
+
+    # The registration credential never enters the environment of a process
+    # other than the gh call that needs it (2026-12-06: it was put into this
+    # shell's environment, and so into the proxy, QEMU and every nc QEMU
+    # spawns for guestfwd — all running as the VM user).
+    # 1. Nothing in this tool puts GH_TOKEN into an environment.
+    if grep -nE '(^|[;&|[:space:]])(export|declare[[:space:]]+-[A-Za-z]*x|local[[:space:]]+-[A-Za-z]*x)[[:space:]]+(-[A-Za-z]+[[:space:]]+)*[^#]*GH_TOKEN|GH_TOKEN=[^;&|]*;[[:space:]]*export|(^|[[:space:]])set[[:space:]]+-[A-Za-z]*a([[:space:]]|$)|al[l]export' "$0"; then
+        die "self-test: a line of this tool puts GH_TOKEN into the environment of its children"
+    fi
+    grep -q 'VM_LAUNCH=(env -i "PATH=\$VM_PATH" setpriv --reuid=' "$0" || die "self-test: the launch chains no longer start with env -i"
+    echo "ci-jobvm: self-test: no line of this tool puts GH_TOKEN into an environment; the launch chains start with env -i"
+    # 2. The commands themselves: status and clean hand the credential to gh
+    #    and to nothing else — as a variable, a file, or across the re-exec
+    #    on a file descriptor — and a refused one is fatal, never a fall back.
+    printf '#!/bin/sh\nprintf "%%s\\n" "${GH_TOKEN-<unset>}" > "%s"\nprintf "%%s\\n" "${CI_JOBVM_GH_TOKEN-<unset>}" > "%s"\n[ "$1" != auth ] || exit "${GH_STUB_AUTH:-0}"\necho STUB-LIST\n' "$tmp/gh.token" "$tmp/gh.inherited" > "$stub/gh"
+    chmod +x "$stub/gh"
+    printf 'file-placeholder\n' > "$tmp/token.file"
+    chmod 600 "$tmp/token.file"
+    out=$(env CI_JOBVM_GH_TOKEN=dedicated-placeholder PATH="$stub:$PATH" "$0" status --repo Amperstrand/x 2>/dev/null)
+    case "$out" in *STUB-LIST*) true;; *) out=;; esac
+    { [ -n "$out" ] && [ "$(cat "$tmp/gh.token")" = dedicated-placeholder ] && [ "$(cat "$tmp/gh.inherited")" = "<unset>" ]; } \
+        || die "self-test: status does not hand a registration credential given as a variable to gh, and to gh alone"
+    out=$(env "CI_JOBVM_GH_TOKEN_FILE=$tmp/token.file" PATH="$stub:$PATH" "$0" status --repo Amperstrand/x 2>/dev/null)
+    case "$out" in *STUB-LIST*) true;; *) out=;; esac
+    { [ -n "$out" ] && [ "$(cat "$tmp/gh.token")" = file-placeholder ]; } \
+        || die "self-test: status does not hand a registration credential given as a file to gh"
+    out=$(env -u GH_TOKEN -u CI_JOBVM_GH_TOKEN PATH="$stub:$PATH" "$0" status --repo Amperstrand/x 2>/dev/null)
+    case "$out" in *STUB-LIST*) true;; *) out=;; esac
+    t=$(cat "$tmp/gh.token")
+    { [ -n "$out" ] && { [ -z "$t" ] || [ "$t" = "<unset>" ]; }; } \
+        || die "self-test: without a registration credential status hands gh one"
+    mkdir -p "$tmp/ram"
+    if [ "$(vm_count)" = 0 ]; then
+        env -u GH_TOKEN -u CI_JOBVM_GH_TOKEN "CI_JOBVM_RAM=$tmp/ram" CI_JOBVM_GH_TOKEN=clean-placeholder PATH="$stub:$PATH" "$0" clean --repo Amperstrand/x >/dev/null 2>&1
+        { [ "$(cat "$tmp/gh.token")" = clean-placeholder ] && [ "$(cat "$tmp/gh.inherited")" = "<unset>" ]; } \
+            || die "self-test: clean does not hand the registration credential to gh, and to gh alone"
+    else
+        echo "ci-jobvm: self-test: clean's credential check skipped (a job VM is running)"
+    fi
+    out=$(env CI_JOBVM_TOKEN_FD=1 PATH="$stub:$PATH" "$0" status --repo Amperstrand/x 3<<<fd-placeholder 2>/dev/null)
+    case "$out" in *STUB-LIST*) true;; *) out=;; esac
+    { [ -n "$out" ] && [ "$(cat "$tmp/gh.token")" = fd-placeholder ]; } \
+        || die "self-test: the registration credential does not arrive from the file descriptor it crosses the namespace on"
+    rc=0; out=$(env CI_JOBVM_TOKEN_FD=1 PATH="$stub:$PATH" "$0" status --repo Amperstrand/x 3<<<'' 2>&1 >/dev/null) || rc=$?
+    { [ "$rc" = 3 ] && case "$out" in *"did not survive"*) true;; *) false;; esac; } \
+        || die "self-test: a credential lost across the namespace is not refused (rc=$rc)"
+    rc=0; out=$(env GH_STUB_AUTH=1 CI_JOBVM_GH_TOKEN=refused-placeholder PATH="$stub:$PATH" "$0" status --repo Amperstrand/x 2>/dev/null) || rc=$?
+    { [ "$rc" = 3 ] && [ -z "$out" ]; } || die "self-test: a refused registration credential falls back to the broader login (rc=$rc)"
+    echo "ci-jobvm: self-test: status and clean hand the credential to gh alone — as a variable, a file, a file descriptor; a refused one is fatal"
+    # 3. The launch chains. Stubs take the place of setpriv, the proxy,
+    #    qemu-img and QEMU; the shell that runs the chains is given
+    #    credentials, and what the stubs found in their environment is read
+    #    back.
+    chain_check() {
+        # --self-test only. $1 = where the stubs write. The stubs must be
+        # what the chains find: with the real setpriv they would start the
+        # real proxy and QEMU.
+        local p q
+        case "$VM_PATH" in "$stub":*) true;; *) die "self-test: the stubs are not first on the chains' PATH";; esac
+        [ -x "$stub/setpriv" ] && [ -x "$stub/python3" ] && [ -x "$stub/qemu-system-x86_64" ] || die "self-test: a stub is missing"
+        start_proxy 3128 "$1/egress.log"; p=$PROXY_PID
+        start_vm "$1/job" 3128; q=$QEMU_PID
+        sleep 0.3
+        kill "$q" "$p" 2>/dev/null
+        wait "$q" "$p" 2>/dev/null || true      # they were killed: 143 is the status of a stub well stopped
+    }
+    mkdir -p "$tmp/chain/job"
+    for c in setpriv python3 qemu-img qemu-system-x86_64; do
+        case "$c" in
+            setpriv) body='while [ $# -gt 0 ]; do case "$1" in -*) shift;; *) break;; esac; done; exec "$@"';;
+            python3) body='env > "'"$tmp"'/chain/python3.env"; exec sleep 1000';;
+            qemu-img) body='env > "'"$tmp"'/chain/qemu-img.env"; : > disk.qcow2';;
+            *) body='env > "'"$tmp"'/chain/qemu.env"; printf "%s\\n" "$@" > "'"$tmp"'/chain/qemu.args"; exec sleep 1000';;
+        esac
+        printf '#!/bin/sh\n%s\n' "$body" > "$stub/$c"
+        chmod +x "$stub/$c"
+    done
+    LIB=$HERE VM_PATH="$stub:$VM_PATH" GH_TOKEN=wide-login-placeholder CI_JOBVM_GH_TOKEN=dedicated-placeholder chain_check "$tmp/chain"
+    names() { cut -d= -f1 "$1" | sort | tr '\n' ' '; }
+    for stage in python3 qemu-img qemu; do
+        [ -s "$tmp/chain/$stage.env" ] || die "self-test: the launch chain did not reach $stage with its stubs"
+        if grep -qE '^(GH_TOKEN|CI_JOBVM_GH_TOKEN)=|wide-login-placeholder|dedicated-placeholder' "$tmp/chain/$stage.env"; then
+            die "self-test: a credential is in the environment of $stage ($(names "$tmp/chain/$stage.env"))"
+        fi
+    done
+    case " $(names "$tmp/chain/python3.env") " in *" PATH "*) true;; *) die "self-test: the proxy is started without a PATH";; esac
+    extra=$(names "$tmp/chain/python3.env" | tr ' ' '\n' | awk '$0 != "" && $0 != "PATH" && $0 != "PWD"' | tr '\n' ' ')
+    [ -z "$extra" ] || die "self-test: the proxy inherits more than a PATH: $extra"
+    for v in IMAGE DISK_GB SMP MEM nic PATH; do
+        grep -q "^$v=" "$tmp/chain/qemu.env" || die "self-test: QEMU is not handed $v explicitly"
+    done
+    extra=$(names "$tmp/chain/qemu.env" | tr ' ' '\n' | awk '$0 != "" && $0 !~ /^(PATH|PWD|IMAGE|DISK_GB|SMP|MEM|nic)$/' | tr '\n' ' ')
+    [ -z "$extra" ] || die "self-test: QEMU inherits more than what is passed to it: $extra"
+    echo "ci-jobvm: self-test: the launch chains pass an explicit environment and no credential — the proxy [$(names "$tmp/chain/python3.env")], QEMU [$(names "$tmp/chain/qemu.env")]"
     # The command itself. A namespace that does not exist: should the refusal
     # ever be gone, nothing can start (no tunnel, no VM) — the check fails.
     rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" run --repo Amperstrand/x --session-label 'ci-ABC' 2>&1 >/dev/null) || rc=$?
@@ -1123,7 +1297,7 @@ runner_eol_check() {
     local v at left
     v=$(man_get "$(readlink -f "$1" | sed 's/\.qcow2$//').manifest" runner_version)
     [ -n "$v" ] || return 0
-    at=$(gh api "repos/$REPO_SLUG/actions/runners/deprecations/$v" --jq '.runtime_deprecates_at // empty' 2>/dev/null) \
+    at=$(reg_gh api "repos/$REPO_SLUG/actions/runners/deprecations/$v" --jq '.runtime_deprecates_at // empty' 2>/dev/null) \
         || { log "note: could not read GitHub's end-of-life dates for runner $v"; return 0; }
     [ -n "$at" ] || { log "runner $v: GitHub has announced no end-of-life date for it"; return 0; }
     left=$(( ( $(date -u -d "$at" +%s) - $(date -u +%s) ) / 86400 ))
@@ -1647,6 +1821,11 @@ case "$cmd" in
     dry-run|run|image-build)
         if [ -z "${CI_JOBVM_IN_NS:-}" ]; then
             ns_running || die "no CI network: bring the tunnel up first (tools/ci-jobvm.sh net-up). Nothing runs without it."
+            # The registration credential crosses on a file descriptor, never
+            # in the environment of ip, env or what follows.
+            if [ -n "$REG_TOKEN" ]; then
+                exec ip netns exec "$NS" env CI_JOBVM_IN_NS=1 CI_JOBVM_TOKEN_FD=1 "$0" "${ARGS[@]}" 3<<<"$REG_TOKEN"
+            fi
             exec ip netns exec "$NS" env CI_JOBVM_IN_NS=1 "$0" "${ARGS[@]}"
         fi
         need_tunnel ;;
