@@ -3,6 +3,14 @@
 > **Superseded (owner decision, 2026-12-04): no self-hosted CI.** The fleet this
 > record decided on was removed; persistent vs ephemeral is moot unless CI on our
 > hardware is manually approved and triggered again.
+>
+> **2026-12-05 — the successor design is ephemeral, per job**
+> ([`ci-jobvm.md`](ci-jobvm.md)): one throwaway QEMU VM per job, a one-time
+> runner registration, deny-by-default egress. It answers two of the four
+> reasons below directly — the credential question (one-time registrations
+> minted per VM, nothing persisted) and the threat (a job cannot leave
+> anything for the next one). The reasoning below is kept as the record of
+> what was decided, and why, at the time.
 
 *Evidence gathered 2026-11-06 against the production fleet (9 orgs,
 15+ services on ai-legion, ~5 months of operational history across the
