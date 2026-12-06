@@ -2542,6 +2542,7 @@ VLOG
         git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q -m one || exit 1
         printf 'after\n' > modified.txt                 # modified: travels as it is
         printf 'untracked\n' > untracked.txt            # untracked, not ignored: travels
+        printf 'backslash\n' > 'we\ird.txt'             # a backslash in a name: the list is NUL-separated, not escaped
         printf 'ignored\n' > ignored.txt                # ignored: does not
         mkdir target; printf 'obj\n' > target/out.o     # ignored build output: does not
         rm removed.txt                                  # tracked, but gone from the work tree: nothing to copy
@@ -2553,12 +2554,13 @@ VLOG
     )
     n=$(checkout_tar "$sl/repo" "$sl/checkout.tar" "$sl/list") || die "self-test: the checkout tarball could not be made"
     tar -tf "$sl/checkout.tar" | LC_ALL=C sort > "$sl/members"
-    printf '%s\n' .gitignore modified.txt nested/ tracked.txt untracked.txt | LC_ALL=C sort > "$sl/want"
+    printf '%s\n' .gitignore modified.txt nested/ tracked.txt untracked.txt 'we\ird.txt' | LC_ALL=C sort > "$sl/want"
     cmp -s "$sl/members" "$sl/want" \
         || die "self-test: the checkout tarball is not exactly the tracked, the modified and the untracked file — no ignored file, no ignored build output, nothing for a tracked file that is gone: got $(tr '\n' ' ' < "$sl/members")"
-    { [ "$n" = 5 ] && [ ! -e "$sl/list" ]; } || die "self-test: checkout_tar does not say how many entries it made ($n), or leaves its list behind"
+    { [ "$n" = 6 ] && [ ! -e "$sl/list" ]; } || die "self-test: checkout_tar does not say how many entries it made ($n), or leaves its list behind"
     mkdir "$sl/x"; tar -xf "$sl/checkout.tar" -C "$sl/x"
     [ "$(cat "$sl/x/modified.txt")" = after ] || die "self-test: a modified file does not travel as it is on disk"
+    [ "$(cat "$sl/x/we\\ird.txt" 2>/dev/null)" = backslash ] || die "self-test: a file whose name holds a backslash does not travel (the list is read as escaped, not NUL-separated)"
     { [ -d "$sl/x/nested" ] && [ -z "$(ls -A "$sl/x/nested")" ]; } || die "self-test: a repository inside the repository travels with files in it — they are not this repository's"
     mkdir "$sl/plain"
     rc=0; out=$(checkout_tar "$sl/plain" "$sl/plain.tar" "$sl/plain.list" 2>&1) || rc=$?
@@ -2733,6 +2735,8 @@ VLOG
     body_of cmd_shell | grep -F 'shell_exit_code "$dir/shell-status.log" CI_JOBVM_LOGIN' >/dev/null || die "self-test: a shell's status is not read from the VM's second serial line — a VM ended another way would pass for a shell left"
     body_of cmd_shell | grep -F 'check_image_chain "$IMAGE"' >/dev/null || die "self-test: local mode does not check that the image sits on the core it was built on"
     [ "$SHELL_LIFETIME" = 3600 ] || die "self-test: a local-mode VM's default maximum lifetime is not one hour ($SHELL_LIFETIME s)"
+    { [ "$BOOT_TIMEOUT" = 120 ] && body_of wait_shell_vm | grep -F '"$BOOT_TIMEOUT"' >/dev/null; } \
+        || die "self-test: a local-mode VM that has not reached its start-up script is not ended two minutes after boot"
     echo "ci-jobvm: self-test: a local-mode VM's layer is on disk under the store and removed with the VM; its console is not kept; nothing in local mode talks to GitHub; the namespace, the tunnel and the proxy gate it like a job (read from the source — the command itself is not run here)"
     # The command line: what is refused, and where.
     for args in "shell" "shell --dir x" "shell --profile p --" "dry-run --dir x" "dry-run -- true" "run --repo o/r -- true"; do
