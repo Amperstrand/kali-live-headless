@@ -1141,6 +1141,8 @@ cleanup() {
     trap - EXIT INT TERM
     # CUR_DIR: a VM whose directory is not under $RAM (local mode: on disk)
     [ -n "$had" ] && teardown_vm "${CUR_DIR:-$RAM/$had}" "${CUR_DIR:+no-log}"
+    # ... and, for one on disk (local mode), the directory that held it
+    [ -z "${CUR_DIR:-}" ] || rmdir "$SHELL_RUNS" 2>/dev/null || true
     # a VM ended by a signal or a failure: its runner logs are judged the same way
     [ -n "$had" ] && [ -e "$STORE/logs/$had-diag.tgz" ] && log "$(diag_keep "$STORE/logs/$had-diag.tgz" "${jit:-}")"
     [ -n "$PROXY_PID" ] && kill "$PROXY_PID" 2>/dev/null
@@ -1479,7 +1481,7 @@ cmd_shell() {
     sleep 0.5
     kill -0 "$PROXY_PID" 2>/dev/null || die "the egress proxy did not start"
     note "local mode, the $PROFILE image (built $(man_get "${img%.qcow2}.manifest" built | sed 's/^$/unknown/')), ${SMP} vCPU / ${MEM} MB; $n entries of $dir_abs copied in — nothing comes back; layer on disk: $dir"
-    note "egress: the job's boundary ($ALLOWLIST); the VM ends after ${MAX_LIFETIME} s at most$( [ "$mode" = shell ] && printf ' — or earlier: Ctrl-C ends it, and leaving the shell makes it power off')"
+    note "egress: the job's boundary ($ALLOWLIST); the VM ends after ${MAX_LIFETIME} s at most$( [ "$mode" = shell ] && printf ' — or earlier: leaving the shell makes it power off; Ctrl-A x ends it from here')"
     start_vm "$dir" "$port" "" "$tty"
     # the console up to the command's exit line; the VM's own shutting down is not shown
     CONSOLE_STOP=''; [ "$mode" != command ] || CONSOLE_STOP='CI_JOBVM_SHELL: exit '
@@ -2676,7 +2678,8 @@ VLOG
     body_of cmd_shell | grep -F 'dir=$SHELL_RUNS/$id' >/dev/null || die "self-test: a local-mode VM's directory is not under $SHELL_RUNS"
     ! body_of cmd_shell | grep -qE '\$RAM|need_tmpfs_ram' || die "self-test: local mode uses the tmpfs"
     body_of cmd_shell | grep -F 'teardown_vm "$dir" no-log' >/dev/null || die "self-test: a local-mode VM's layer is not removed when it ends, or its console is kept in the store"
-    body_of cmd_shell | grep -F 'rmdir "$SHELL_RUNS"' >/dev/null || die "self-test: the directory holding local-mode layers is not taken away when it is empty"
+    body_of cmd_shell | grep -F 'rmdir "$SHELL_RUNS"' >/dev/null && body_of cleanup | grep -F 'rmdir "$SHELL_RUNS"' >/dev/null \
+        || die "self-test: the directory holding local-mode layers is not taken away when it is empty — on the way out, and on a signal too"
     ! body_of cmd_shell | grep -qE 'mint_jit|reg_gh|deregister|jit_request_body|REG_TOKEN|GH_TOKEN|image_for_repo' \
         || die "self-test: local mode speaks to GitHub: $(body_of cmd_shell | grep -nE 'mint_jit|reg_gh|deregister|jit_request_body|REG_TOKEN|GH_TOKEN|image_for_repo' | sed -n '1{=;p;}' | tr '\n' ' ' | cut -c1-140)"
     sed -n '/^    dry-run|run|image-build|shell)$/,/^    esac$/p' "$0" | grep -q 'need_tunnel' || die "self-test: shell no longer runs inside the CI namespace, or is no longer gated on the tunnel"
