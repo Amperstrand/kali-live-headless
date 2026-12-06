@@ -253,6 +253,7 @@ exports to the job.
 | jobs on the three-level chain (job layer → project → core), image found by repository | as fast as on a standalone image: fmt 11 s, test 70 s, clippy 55 s, audit 33 s, deny 24 s |
 | second project, `tollgate-s3-rs` (its first image, standalone: 1.1 GiB, build 10 min incl. `cargo-deny` + `cargo-audit`) | 5 jobs (fmt, clippy, test, deny, audit), one VM each, 11–69 s job time, 30–88 s VM lifetime; all five in ~5 min, one at a time, cold caches; afterwards 0 layers / 0 VMs / 0 runners |
 | the session label (2026-12-06): `run --repo Amperstrand/tollgate-s3-rs --jobs 1 --idle-timeout 30`, nothing dispatched | the factory printed `session label: ci-5c5cad04 — dispatch the lane workflow with input lane=ci-5c5cad04` before the first VM; GitHub listed the run's job-VM runners `online` with exactly `[self-hosted, Linux, X64, ci-jobvm, ci-5c5cad04]`, every VM of the run alike; six VMs came and went at the 30 s idle timeout (wall 32 s each), no job ran; after `kill -TERM` of the factory: 0 VMs, 0 layers, 0 job-VM runners |
+| third project, `cdk-walletd` (layer on the core: two musl targets, `musl-tools`, the aarch64 cross gcc and binutils, `gh`, `cargo-deny` compiled; 2026-12-06) | 0.24 GiB, build 4 min 21 s at 4 vCPU / 3072 MB; `image verify` PASS after the build and again by hand; no job of this project has run yet |
 
 ## 6. The egress allowlist
 
