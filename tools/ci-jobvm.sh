@@ -929,17 +929,22 @@ PY
         for prof in "$HERE"/ci-jobvm-profiles/*.sh; do
             [ -r "$prof" ] || continue
             load_profile "$prof"
+            resolve_rust_toolchain
             core_fake "$tmp"
             if [ "$PROFILE_LAYER" = core ]; then guest_core_script 3128 > "$tmp/image"; else guest_project_script 3128 > "$tmp/image"; fi
             sh -n "$tmp/image" || die "self-test: $prof: its build script does not parse under /bin/sh"
+            # a milestone must be an echo: a bare one is a command, in the guest
+            ! grep -q '^CI_JOBVM_IMAGE:' "$tmp/image" || die "self-test: $prof: a milestone line of its build script is not an echo — the guest would run it as a command"
             nprof=$((nprof + 1))
         done
         echo "ci-jobvm: self-test: $nprof profile(s): build scripts parse under $(readlink -f /bin/sh)"
         load_profile "$HERE/ci-jobvm-profiles/core.sh"
+        resolve_rust_toolchain
         guest_core_script 3128 > "$tmp/image"
         grep -q '^run_step rustup as_runner sh -c "curl.*[0-9] \$comps \$targets"$' "$tmp/image" \
             || die "self-test: the rust installer does not pass its flags to the shell that knows them"
         echo "ci-jobvm: self-test: the rust installer passes its flags where the guest expands them"
+        grep -Fqx "printf '%s\\n' '1.99.0' > /etc/ci-jobvm/toolchain" "$tmp/image" || die "self-test: the core's build script does not record the core's toolchain in /etc/ci-jobvm/toolchain"
         load_profile "$HERE/ci-jobvm-profiles/tollgate-s3-rs.sh"
         core_fake "$tmp"
         guest_project_script 3128 > "$tmp/p"
@@ -971,6 +976,157 @@ PY
         [ "$(image_for_repo Amperstrand/x)" = "$STORE/golden-a.qcow2" ] || die "self-test: the image for a repository was not found"
         [ -z "$(image_for_repo Amperstrand/y)" ] || die "self-test: an image was found for a repository that has none"
         echo "ci-jobvm: self-test: the image for a repository is found by its manifest"
+        # The repository's own pin (PROFILE_RUST_TOOLCHAIN=repo): the version
+        # is read from the repository's rust-toolchain.toml — here, by gh —
+        # and anything but an exact version is refused, saying what was
+        # found. A stand-in for gh answers with canned content; one for
+        # rustup plays the toolchain the check script compares against.
+        stub2=$tmp/stubs-pin
+        mkdir -p "$stub2"
+        blob=0123456789abcdef0123456789abcdef01234567
+        canned() { python3 -c 'import base64, json, sys; print(json.dumps({"type": "file", "encoding": "base64", "sha": sys.argv[2], "content": base64.b64encode(sys.argv[1].encode()).decode()}))' "$1" "${2:-$blob}"; }
+        cat > "$stub2/gh" <<STUB
+#!/bin/sh
+[ "\${GH_STUB_MODE:-}" != missing ] || { echo 'gh: Not Found (HTTP 404)' >&2; exit 1; }
+printf '%s\n' "\$*" > "$tmp/pin.args"
+cat "$tmp/pin.json"
+STUB
+        cat > "$stub2/rustup" <<STUB
+#!/bin/sh
+printf '%s\n' "\$*" >> "$tmp/rustup.args"
+env > "$tmp/rustup.env"
+[ "\$1" = show ] || exit 99
+[ -z "\${2:-}" ] && { echo 'Default host: x86_64-unknown-linux-gnu'; exit 0; }
+printf '%s\n' "\${RUSTUP_STUB_LINE}"
+exit "\${RUSTUP_STUB_RC:-0}"
+STUB
+        chmod +x "$stub2/gh" "$stub2/rustup"
+        pin_profile() { printf '%s\n' 'PROFILE_NAME=t' 'PROFILE_LAYER=project' 'PROFILE_FEATURES="rust"' 'PROFILE_RUST_TOOLCHAIN=repo' 'PROFILE_PROJECT_URL=https://github.com/Amperstrand/x.git' "PROFILE_PROJECT_REF=$1" > "$tmp/repo.sh"; }
+        pin_resolve() { ( load_profile "$tmp/repo.sh"; resolve_rust_toolchain; printf '%s %s %s\n' "$PROFILE_RUST_TOOLCHAIN" "$RUST_TOOLCHAIN_SOURCE" "$RUST_TOOLCHAIN_BLOB" ); }
+        pin_profile main
+        canned $'[toolchain]\nchannel = "1.99.0"\ncomponents = ["rustfmt"]\n' > "$tmp/pin.json"
+        out=$(PATH="$stub2:$PATH" pin_resolve)
+        [ "$out" = "1.99.0 repo $blob" ] || die "self-test: an exact version in the repository's rust-toolchain.toml was not taken as the toolchain (got: $out)"
+        grep -qx 'api repos/Amperstrand/x/contents/rust-toolchain.toml?ref=main' "$tmp/pin.args" || die "self-test: rust-toolchain.toml was not asked for at the profile's ref"
+        echo "ci-jobvm: self-test: PROFILE_RUST_TOOLCHAIN=repo takes the version from the repository's rust-toolchain.toml at PROFILE_PROJECT_REF, and the file's blob sha"
+        pin_refuse() {
+            # $1 = the text of rust-toolchain.toml, or "missing"; $2 = what
+            # the refusal must say. Prints the refusal.
+            local err mode=
+            [ "$1" != missing ] || mode=missing
+            canned "$1" > "$tmp/pin.json"
+            err=$(GH_STUB_MODE=$mode PATH="$stub2:$PATH" pin_resolve 2>&1) && die "self-test: PROFILE_RUST_TOOLCHAIN=repo accepted a rust-toolchain.toml that is: ${1//$'\n'/ }"
+            case "$err" in
+                *"ci-jobvm: PROFILE_RUST_TOOLCHAIN=repo"*"$2"*) echo "ci-jobvm: self-test: refused (${2}): ${err#ci-jobvm: }" | cut -c1-220 ;;
+                *) die "self-test: a rust-toolchain.toml that is '${1//$'\n'/ }' was refused without saying what was found: $err" ;;
+            esac
+        }
+        pin_refuse missing 'has no rust-toolchain.toml at main'
+        pin_refuse $'[toolchain]\nchannel = "stable"\n' "names the channel 'stable'"
+        pin_refuse $'[toolchain]\nchannel = "nightly"\n' "names the channel 'nightly'"
+        pin_refuse $'[toolchain]\nchannel = "beta"\n' "names the channel 'beta'"
+        pin_refuse $'[toolchain]\nchannel = "1.99"\n' "not an exact version"
+        pin_refuse $'[toolchain]\nchannel = ">=1.98"\n' "not an exact version"
+        pin_refuse $'[toolchain]\nchannel = \n' 'is malformed'
+        pin_refuse $'[build]\njobs = 2\n' 'has no [toolchain] table'
+        pin_refuse $'[toolchain]\nprofile = "minimal"\n' 'names no channel'
+        printf '%s\n' 'PROFILE_NAME=t' 'PROFILE_LAYER=project' 'PROFILE_FEATURES="rust"' 'PROFILE_RUST_TOOLCHAIN=repo' > "$tmp/repo.sh"
+        ( load_profile "$tmp/repo.sh" ) >/dev/null 2>&1 && die "self-test: PROFILE_RUST_TOOLCHAIN=repo was accepted without a repository and a ref"
+        sha64=$(printf '%s%s' "$blob" "$blob" | cut -c1-64)
+        core_repo() { printf '%s\n' 'PROFILE_NAME=t' 'PROFILE_LAYER=core' 'PROFILE_FEATURES="rust"' "PROFILE_RUST_TOOLCHAIN=$1" 'PROFILE_PACKAGES=x' 'PROFILE_RUNNER_VERSION=1.2.3' "PROFILE_RUNNER_SHA256=$sha64" 'PROFILE_PROJECT_URL=https://github.com/Amperstrand/x.git' 'PROFILE_PROJECT_REF=main' > "$tmp/repo.sh"; }
+        core_repo 1.99.0
+        ( load_profile "$tmp/repo.sh" ) >/dev/null 2>&1 || die "self-test: the core fixture of the next check does not load (that check would pass for the wrong reason)"
+        core_repo repo
+        err=$( (load_profile "$tmp/repo.sh") 2>&1) && die "self-test: a core was allowed to take its toolchain from a repository"
+        case "$err" in *'a core names its own exact version'*) ;; *) die "self-test: a core with PROFILE_RUST_TOOLCHAIN=repo was refused for another reason: $err" ;; esac
+        pin_profile main
+        canned $'[toolchain]\nchannel = "1.99.0"\n' not-a-blob-sha > "$tmp/pin.json"
+        err=$(PATH="$stub2:$PATH" pin_resolve 2>&1) && die "self-test: PROFILE_RUST_TOOLCHAIN=repo accepted an answer that names no git blob sha"
+        case "$err" in *'names no git blob sha'*) ;; *) die "self-test: an answer without a blob sha was refused without saying so: $err" ;; esac
+        # ... so the pin exists in one place: the build script and the manifest
+        # say where the version came from, and record it where a job reads it.
+        pin_profile main
+        canned $'[toolchain]\nchannel = "1.99.0"\n' > "$tmp/pin.json"
+        # ... and `image script` renders it, the lookup included.
+        ( PROFILE_FILE=$tmp/repo.sh PATH="$stub2:$PATH" cmd_image_script ) > "$tmp/p"
+        sh -n "$tmp/p" || die "self-test: a repo profile's build script does not parse under /bin/sh"
+        head -1 "$tmp/p" | grep -q '^#!' || die "self-test: image script prints something before the script: $(head -1 "$tmp/p" | cut -c1-120)"
+        grep -Fqx "printf '%s\\n' '1.99.0' > /etc/ci-jobvm/toolchain" "$tmp/p" || die "self-test: the build script does not record the toolchain in /etc/ci-jobvm/toolchain"
+        grep -q "the repository's own pin: rust-toolchain.toml at main, blob 0123456789ab" "$tmp/p" || die "self-test: the build script does not say the version came from the repository"
+        cmp -s <(sed -n "/^cat > \/usr\/local\/bin\/ci-jobvm-check-toolchain <<'CI_JOBVM_CHECK_TOOLCHAIN'$/,/^CI_JOBVM_CHECK_TOOLCHAIN$/p" "$tmp/p" | sed '1d;$d') "$HERE/ci-jobvm-check-toolchain.sh" \
+            || die "self-test: the build script does not carry ci-jobvm-check-toolchain, whole"
+        grep -qx 'chmod 755 /usr/local/bin/ci-jobvm-check-toolchain' "$tmp/p" || die "self-test: the build script does not make ci-jobvm-check-toolchain executable"
+        echo "ci-jobvm: self-test: a repo profile's build script records /etc/ci-jobvm/toolchain and bakes in ci-jobvm-check-toolchain"
+        ( PATH="$stub2:$PATH"; load_profile "$tmp/repo.sh"; resolve_rust_toolchain; guest_project_script 3128 >/dev/null; OUT_IMAGE=$STORE/golden-t.qcow2 BUILD_ID=build-t-1 image_manifest ) > "$tmp/m"
+        grep -qx 'rust_toolchain=1.99.0' "$tmp/m" && grep -qx 'rust_toolchain_source=repo' "$tmp/m" && grep -qx "rust_toolchain_file_sha=$blob" "$tmp/m" \
+            || die "self-test: the manifest does not record that the toolchain is the repository's pin, by the file's blob sha"
+        grep -qx "golden_sha256=$(sha256sum "$STORE/golden-t.qcow2" | cut -d' ' -f1)" "$tmp/m" || die "self-test: the manifest no longer carries the image's own sha256"
+        ( load_profile "$HERE/ci-jobvm-profiles/micronuts.sh"; resolve_rust_toolchain; guest_project_script 3128 >/dev/null; OUT_IMAGE=$STORE/golden-t.qcow2 BUILD_ID=build-t-1 image_manifest ) > "$tmp/m"
+        { grep -qx 'rust_toolchain_source=core' "$tmp/m" && ! grep -q '^rust_toolchain_file_sha=' "$tmp/m"; } || die "self-test: the manifest does not say the toolchain is the core's"
+        echo "ci-jobvm: self-test: the manifest says where the toolchain came from — repo, with the file's blob sha; or core"
+        # The check script itself, both outcomes, against temporary files.
+        check_toolchain() {
+            # $1 = the image's record, $2 = what rustup answers, $3 = its exit status
+            env CI_JOBVM_TOOLCHAIN_FILE="$1" PATH="$stub2:$PATH" RUSTUP_STUB_LINE="$2" RUSTUP_STUB_RC="${3:-0}" "$HERE/ci-jobvm-check-toolchain.sh" 2>&1
+        }
+        : > "$tmp/rustup.args"
+        printf '1.99.0\n' > "$tmp/rec"
+        line="ci-jobvm: this repository pins X; the image was built for 1.99.0 — rebuild the image before trusting this job"
+        rc=0; out=$(check_toolchain "$tmp/rec" "1.99.0-x86_64-unknown-linux-gnu (overridden by '/w/repo/rust-toolchain.toml')") || rc=$?
+        { [ "$rc" = 0 ] && [ "$out" = 'ci-jobvm: the active toolchain is 1.99.0 — the one this image was built for' ]; } || die "self-test: the toolchain check does not pass a repository that pins the image's version (rc=$rc: $out)"
+        rc=0; out=$(check_toolchain "$tmp/rec" "1.98.0-x86_64-unknown-linux-gnu (overridden by '/w/repo/rust-toolchain.toml')") || rc=$?
+        { [ "$rc" = 1 ] && [ "$out" = "${line/X/1.98.0}" ]; } || die "self-test: the toolchain check does not refuse a repository that pins another version (rc=$rc: $out)"
+        rc=0; out=$(check_toolchain "$tmp/rec" "error: override toolchain '1.23.45-x86_64-unknown-linux-gnu' is not installed: the toolchain file at '/w/repo/rust-toolchain.toml' specifies an uninstalled toolchain" 1) || rc=$?
+        { [ "$rc" = 1 ] && [ "$out" = "${line/X/1.23.45}" ]; } || die "self-test: the toolchain check does not refuse a pin the image does not have (rc=$rc: $out)"
+        rc=0; out=$(check_toolchain "$tmp/rec" "1.98.0-x86_64-unknown-linux-gnu (default)") || rc=$?
+        { [ "$rc" = 1 ] && [ "$out" = 'ci-jobvm: the active toolchain is 1.98.0, not the one the image was built for (1.99.0) — rebuild the image before trusting this job' ]; } || die "self-test: the toolchain check does not refuse a default toolchain other than the image's (rc=$rc: $out)"
+        rc=0; out=$(check_toolchain "$tmp/no-such-record" "1.99.0-x86_64-unknown-linux-gnu (default)") || rc=$?
+        { [ "$rc" = 1 ] && case "$out" in *'does not record the toolchain it was built with'*'rebuild the image before trusting this job'*) true;; *) false;; esac; } \
+            || die "self-test: the toolchain check passes on an image that records no toolchain (rc=$rc: $out)"
+        grep -qx 'RUSTUP_AUTO_INSTALL=0' "$tmp/rustup.env" || die "self-test: the toolchain check lets rustup install a missing toolchain (RUSTUP_AUTO_INSTALL is not 0)"
+        grep -qx 'RUSTUP_DIST_SERVER=http://127.0.0.1:9/' "$tmp/rustup.env" || die "self-test: the toolchain check leaves rustup a real download host"
+        ! grep -v '^show' "$tmp/rustup.args" | grep -q . || die "self-test: the toolchain check runs a rustup command other than show: $(grep -v '^show' "$tmp/rustup.args" | head -1)"
+        echo "ci-jobvm: self-test: ci-jobvm-check-toolchain passes the image's own toolchain and refuses any other, a pin it lacks, and an image without a record — with rustup told to install nothing"
+        # The verification script asks for all three — and parses under /bin/sh.
+        guest_script_verify > "$tmp/v"
+        sh -n "$tmp/v" || die "self-test: the verification script does not parse under /bin/sh"
+        for key in toolchain-file check-equal check-missing; do
+            grep -q "^echo \"CI_JOBVM_CHECK: $key " "$tmp/v" || die "self-test: the verification script does not report '$key'"
+        done
+        echo "ci-jobvm: self-test: the verification script reads /etc/ci-jobvm/toolchain and runs ci-jobvm-check-toolchain both ways"
+        # What image verify makes of a verification boot: a log with every
+        # check passes; one that lacks the record, or where the check script
+        # did not do its two things, fails.
+        cat > "$tmp/v.log" <<'VLOG'
+CI_JOBVM_CHECK: listener 2.338.2 (rc=0)
+CI_JOBVM_CHECK: rustc rustc 1.99.0 (0000000 2026-01-01)
+CI_JOBVM_CHECK: toolchains 1.99.0-x86_64-unknown-linux-gnu (default)
+CI_JOBVM_CHECK: targets thumbv7em-none-eabihf
+CI_JOBVM_CHECK: components clippy-x86_64-unknown-linux-gnu rustfmt-x86_64-unknown-linux-gnu
+CI_JOBVM_CHECK: tools
+CI_JOBVM_CHECK: runner groups runner
+CI_JOBVM_CHECK: sudo group 0
+CI_JOBVM_CHECK: toolchain-file 1.99.0
+CI_JOBVM_CHECK: check-equal rc=0 ci-jobvm: the active toolchain is 1.99.0 — the one this image was built for
+CI_JOBVM_CHECK: check-missing rc=1 ci-jobvm: this repository pins 1.23.45; the image was built for 1.99.0 — rebuild the image before trusting this job
+CI_JOBVM_CHECK: DONE
+VLOG
+        verify_verdict "$STORE/golden-core.manifest" "$tmp/v.log" >/dev/null || die "self-test: image verify refuses a log that has everything the manifest requires"
+        v_fail() {
+            # $1 = the check, $2 = what the verdict must say, $3 = what
+            # replaces its line (none: the line is gone).
+            local rc=0 out
+            awk -v k="CI_JOBVM_CHECK: $1 " -v r="$3" 'index($0, k) == 1 { if (r != "none") print k r; next } { print }' "$tmp/v.log" > "$tmp/v.bad"
+            out=$(verify_verdict "$STORE/golden-core.manifest" "$tmp/v.bad" 2>&1) || rc=$?
+            { [ "$rc" = 1 ] && case "$out" in *"VERDICT: FAIL"*"$2"*) true;; *) false;; esac; } \
+                || die "self-test: image verify did not refuse a log where '$1' is '$3' (rc=$rc: $(printf '%s' "$out" | tail -1 | cut -c1-200))"
+        }
+        v_fail toolchain-file '/etc/ci-jobvm/toolchain is' '1.98.0'
+        v_fail toolchain-file '/etc/ci-jobvm/toolchain is' 'cat: /etc/ci-jobvm/toolchain: No such file or directory'
+        v_fail toolchain-file '/etc/ci-jobvm/toolchain is' none
+        v_fail check-equal 'where nothing is pinned' 'rc=1 ci-jobvm: the active toolchain is stable, not the one'
+        v_fail check-missing 'under a pin this image cannot have' 'rc=0 ci-jobvm: the active toolchain is 1.23.45 — the one this image was built for'
+        echo "ci-jobvm: self-test: image verify refuses an image whose toolchain record is not the manifest's, or whose check script does not pass and refuse as it should"
     else
         echo "ci-jobvm: self-test: profile and layer checks skipped (qemu-img missing)"
     fi
@@ -1166,7 +1322,10 @@ PY
 #   PROFILE_FEATURES  feature flags, space-separated: rust cargo-tools pcsclite
 #                     crates-cache
 #   PROFILE_PACKAGES  apt packages beyond the features (a core: its base set)
-#   PROFILE_RUST_TOOLCHAIN, _COMPONENTS, _TARGETS   parameters of `rust`
+#   PROFILE_RUST_TOOLCHAIN, _COMPONENTS, _TARGETS   parameters of `rust`;
+#                     PROFILE_RUST_TOOLCHAIN=repo means the channel of the
+#                     repository's own rust-toolchain.toml, read at
+#                     PROFILE_PROJECT_REF (an exact version only)
 #   PROFILE_RUST_EXTRA_TOOLCHAINS  other exact versions to install as well
 #   PROFILE_CARGO_INSTALL          parameters of `cargo-tools`
 #   PROFILE_PROJECT_URL, _REF      parameters of `crates-cache`; the URL also
@@ -1176,6 +1335,11 @@ PY
 # The core image holds what projects share and is built once. A project image
 # is a delta on it — only what differs — and records which core it was built
 # on; it refuses to run on any other.
+#
+# Every image records the toolchain it was built with in
+# /etc/ci-jobvm/toolchain and carries tools/ci-jobvm-check-toolchain.sh as
+# /usr/local/bin/ci-jobvm-check-toolchain: what a job runs after checkout to
+# see that the toolchain rustup picks for its repository is that one.
 
 feature_list() { echo "rust cargo-tools pcsclite crates-cache"; }
 
@@ -1203,7 +1367,8 @@ load_profile() {
     # Nothing of a profile loaded before may survive into this one.
     unset PROFILE_NAME PROFILE_LAYER PROFILE_FEATURES PROFILE_PACKAGES PROFILE_RUST_TOOLCHAIN \
         PROFILE_RUST_COMPONENTS PROFILE_RUST_TARGETS PROFILE_RUST_EXTRA_TOOLCHAINS PROFILE_CARGO_INSTALL \
-        PROFILE_PROJECT_URL PROFILE_PROJECT_REF PROFILE_RUNNER_VERSION PROFILE_RUNNER_SHA256
+        PROFILE_PROJECT_URL PROFILE_PROJECT_REF PROFILE_RUNNER_VERSION PROFILE_RUNNER_SHA256 \
+        RUST_TOOLCHAIN_SOURCE RUST_TOOLCHAIN_BLOB RUST_TOOLCHAIN_VERSION
     # shellcheck source=/dev/null
     . "$p"
     PROFILE_FILE=$p
@@ -1216,14 +1381,22 @@ load_profile() {
     PROFILE_PACKAGES=${PROFILE_PACKAGES:-}
     list_ok "$PROFILE_PACKAGES" || die "$p: PROFILE_PACKAGES has a malformed package name"
     PROFILE_RUST_TOOLCHAIN=${PROFILE_RUST_TOOLCHAIN:-}
+    case "$PROFILE_RUST_TOOLCHAIN" in
+        ''|repo) ;;
+        *) version_ok "$PROFILE_RUST_TOOLCHAIN" \
+            || die "$p: PROFILE_RUST_TOOLCHAIN must be an exact version (e.g. 1.99.0), 'repo' for the repository's own rust-toolchain.toml, or empty for the core's" ;;
+    esac
+    if [ "$PROFILE_RUST_TOOLCHAIN" = repo ]; then
+        [ "$PROFILE_LAYER" = project ] || die "$p: PROFILE_RUST_TOOLCHAIN=repo is for a project image — a core names its own exact version"
+        [ -n "${PROFILE_PROJECT_URL:-}" ] && [ -n "${PROFILE_PROJECT_REF:-}" ] \
+            || die "$p: PROFILE_RUST_TOOLCHAIN=repo needs PROFILE_PROJECT_URL and PROFILE_PROJECT_REF: the repository, and the ref whose rust-toolchain.toml is read"
+    fi
     PROFILE_RUST_COMPONENTS=${PROFILE_RUST_COMPONENTS:-}
     PROFILE_RUST_TARGETS=${PROFILE_RUST_TARGETS:-}
     PROFILE_RUST_EXTRA_TOOLCHAINS=${PROFILE_RUST_EXTRA_TOOLCHAINS:-}
     PROFILE_CARGO_INSTALL=${PROFILE_CARGO_INSTALL:-}
     PROFILE_PROJECT_URL=${PROFILE_PROJECT_URL:-}
     PROFILE_PROJECT_REF=${PROFILE_PROJECT_REF:-}
-    [ -z "$PROFILE_RUST_TOOLCHAIN" ] || version_ok "$PROFILE_RUST_TOOLCHAIN" \
-        || die "$p: PROFILE_RUST_TOOLCHAIN must be an exact version (e.g. 1.99.0), or empty for the core's"
     list_ok "$PROFILE_RUST_COMPONENTS" || die "$p: PROFILE_RUST_COMPONENTS is malformed"
     list_ok "$PROFILE_RUST_TARGETS" || die "$p: PROFILE_RUST_TARGETS is malformed"
     for f in $PROFILE_RUST_EXTRA_TOOLCHAINS; do version_ok "$f" || die "$p: PROFILE_RUST_EXTRA_TOOLCHAINS must list exact versions"; done
@@ -1299,9 +1472,150 @@ check_image_chain() {
     want=$(man_get "$m" core_sha256)
     have=$(sha256sum "$CORE_IMAGE" | cut -d' ' -f1)
     [ "$want" = "$have" ] \
-        || die "$(basename "$img") was built on a different core image (built on ${want:0:12}…, the core is now ${have:0:12}…) — rebuild it: tools/ci-jobvm.sh image build --profile tools/ci-jobvm-profiles/$(man_get "$m" profile).sh"
+            || die "$(basename "$img") was built on a different core image (built on ${want:0:12}…, the core is now ${have:0:12}…) — rebuild it: tools/ci-jobvm.sh image build --profile tools/ci-jobvm-profiles/$(man_get "$m" profile).sh"
     qemu-img info --backing-chain "$img" 2>/dev/null | grep -q "backing file: $CORE_IMAGE" \
         || die "$(basename "$img") does not sit on $CORE_IMAGE — rebuild it"
+}
+
+# --- the repository's own pin ---------------------------------------------------
+
+repo_toolchain_lookup() {
+    # $1 = OWNER/NAME, $2 = a ref. PROFILE_RUST_TOOLCHAIN=repo: reads the
+    # repository's rust-toolchain.toml at that ref — here, where gh is logged
+    # in; the build VM never sees the repository — and sets
+    # RUST_TOOLCHAIN_VERSION to the channel under [toolchain] and
+    # RUST_TOOLCHAIN_BLOB to the file's git blob sha. An exact version only:
+    # a moving channel, a range, a file that is missing or malformed is
+    # refused, saying what was found.
+    local got
+    if ! got=$(reg_gh api "repos/$1/contents/rust-toolchain.toml?ref=$2" 2>&1); then
+        case "$got" in
+            *404*|*"Not Found"*) die "PROFILE_RUST_TOOLCHAIN=repo, but $1 has no rust-toolchain.toml at $2 (GitHub: Not Found — or this login cannot read the repository): pin the version in the profile instead" ;;
+        esac
+        die "PROFILE_RUST_TOOLCHAIN=repo: could not read rust-toolchain.toml at $2 in $1 — $(printf '%s' "$got" | head -1 | cut -c1-200)"
+    fi
+    # GitHub's answer travels to Python in that one process's environment,
+    # and the program in a heredoc: it contains quotes of both kinds.
+    got=$(CI_JOBVM_PIN_JSON="$got" python3 - "$1" "$2" 2>&1 <<'PY'
+import base64, json, os, re, sys
+
+
+def refuse(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+
+try:
+    d = json.loads(os.environ["CI_JOBVM_PIN_JSON"])
+except ValueError:
+    refuse("GitHub's answer is not JSON")
+where = f"rust-toolchain.toml at {sys.argv[2]} in {sys.argv[1]}"
+if not isinstance(d, dict) or d.get("type") != "file" or d.get("encoding") != "base64":
+    refuse(f"{where}: GitHub did not return a file")
+sha = d.get("sha", "")
+if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+    refuse(f"{where}: GitHub names no git blob sha ({str(sha)[:40]!r})")
+try:
+    text = base64.b64decode(d["content"]).decode("utf-8")
+except (KeyError, ValueError, UnicodeDecodeError) as e:
+    refuse(f"{where}: its content could not be decoded ({e})")
+try:
+    import tomllib
+except ImportError:
+    refuse(f"{where}: this host's Python cannot read TOML (needs 3.11+)")
+try:
+    doc = tomllib.loads(text)
+except tomllib.TOMLDecodeError as e:
+    refuse(f"{where} is malformed: {' '.join(str(e).split())}")
+tc = doc.get("toolchain")
+if not isinstance(tc, dict):
+    found = ", ".join(k for k, v in doc.items() if isinstance(v, dict)) or "none"
+    refuse(f"{where} has no [toolchain] table (tables found: {found})")
+if "channel" not in tc:
+    refuse(f"{where}: [toolchain] names no channel (keys found: {', '.join(tc) or 'none'})")
+ch = tc["channel"]
+if not isinstance(ch, str):
+    refuse(f"{where}: its channel is not a string ({ch!r})")
+if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", ch):
+    refuse(f"{where} names the channel {ch!r} - not an exact version (MAJOR.MINOR.PATCH, e.g. 1.99.0); "
+           "a moving channel cannot be built into an image")
+print(ch, sha)
+PY
+    ) || die "PROFILE_RUST_TOOLCHAIN=repo: $got"
+    read -r RUST_TOOLCHAIN_VERSION RUST_TOOLCHAIN_BLOB <<< "$got"
+}
+
+resolve_rust_toolchain() {
+    # PROFILE_RUST_TOOLCHAIN=repo becomes the version the repository pins;
+    # nothing to do for any other value. Leaves RUST_TOOLCHAIN_SOURCE saying
+    # where the version is from (core | profile | repo). Requires
+    # load_profile; gh is needed only for repo.
+    RUST_TOOLCHAIN_SOURCE=profile
+    [ -n "$PROFILE_RUST_TOOLCHAIN" ] || RUST_TOOLCHAIN_SOURCE=core
+    [ "$PROFILE_RUST_TOOLCHAIN" = repo ] || return 0
+    local repo
+    repo=${PROFILE_PROJECT_URL#https://github.com/}
+    repo=${repo%.git}
+    need_cmds gh
+    repo_toolchain_lookup "$repo" "$PROFILE_PROJECT_REF"
+    PROFILE_RUST_TOOLCHAIN=$RUST_TOOLCHAIN_VERSION
+    RUST_TOOLCHAIN_SOURCE=repo
+}
+
+rust_source_note() {
+    # One phrase — for the build log — on where an image's toolchain version
+    # is from. Requires resolve_rust_toolchain.
+    case "${RUST_TOOLCHAIN_SOURCE:-}" in
+        repo) printf "the repository's own pin: rust-toolchain.toml at %s, blob %s…" "$PROFILE_PROJECT_REF" "${RUST_TOOLCHAIN_BLOB:0:12}" ;;
+        profile) printf 'an exact version in the profile' ;;
+        *) printf "the core's" ;;
+    esac
+}
+
+image_manifest() {
+    # Prints the manifest of the image just built: every input, and the
+    # image's own SHA-256. Requires load_profile, resolve_rust_toolchain and
+    # (a project) load_core, with the EFF_* the build script left; OUT_IMAGE
+    # and BUILD_ID say what was built.
+    local repo
+    repo=${PROFILE_PROJECT_URL#https://github.com/}
+    repo=${repo%.git}
+    {
+        printf 'profile=%s\n' "$PROFILE"
+        printf 'layer=%s\n' "$PROFILE_LAYER"
+        printf 'built=%s\n' "$(date -u +%FT%TZ)"
+        printf 'features=%s\n' "$PROFILE_FEATURES"
+        if [ "$PROFILE_LAYER" = core ]; then
+            printf 'base=%s\n' "$BASE_NAME"
+            printf 'base_sha512=%s\n' "$BASE_SHA512"
+            printf 'rust_toolchain=%s\n' "$PROFILE_RUST_TOOLCHAIN"
+            printf 'rust_components=%s\n' "$PROFILE_RUST_COMPONENTS"
+            printf 'rust_targets=%s\n' "$PROFILE_RUST_TARGETS"
+            printf 'cargo_tools=%s\n' "$PROFILE_CARGO_INSTALL"
+            printf 'runner_version=%s\n' "$PROFILE_RUNNER_VERSION"
+            printf 'runner_sha256=%s\n' "$PROFILE_RUNNER_SHA256"
+        else
+            printf 'core_sha256=%s\n' "$(sha256sum "$CORE_IMAGE" | cut -d' ' -f1)"
+            printf 'rust_toolchain=%s\n' "$EFF_RUST_TOOLCHAIN"
+            printf 'rust_components=%s\n' "$EFF_RUST_COMPONENTS"
+            printf 'rust_targets=%s\n' "$EFF_RUST_TARGETS"
+            printf 'cargo_tools=%s\n' "$PROFILE_CARGO_INSTALL"
+            printf 'runner_version=%s\n' "$CORE_runner_version"
+            printf 'runner_sha256=%s\n' "$CORE_runner_sha256"
+        fi
+        printf 'rust_extra_toolchains=%s\n' "$PROFILE_RUST_EXTRA_TOOLCHAINS"
+        # Where the toolchain version is from. `repo`: the repository's own
+        # rust-toolchain.toml, by the git blob sha of that file.
+        printf 'rust_toolchain_source=%s\n' "$RUST_TOOLCHAIN_SOURCE"
+        [ "$RUST_TOOLCHAIN_SOURCE" != repo ] || printf 'rust_toolchain_file_sha=%s\n' "$RUST_TOOLCHAIN_BLOB"
+        printf 'packages=%s\n' "$PROFILE_PACKAGES"
+        printf 'project_repo=%s\n' "$repo"
+        printf 'project_cache=%s@%s\n' "$PROFILE_PROJECT_URL" "$PROFILE_PROJECT_REF"
+        printf 'golden_sha256=%s\n' "$(sha256sum "$OUT_IMAGE" | cut -d' ' -f1)"
+        printf 'golden_bytes=%s\n' "$(stat -c %s "$OUT_IMAGE")"
+        printf 'build_log=%s\n' "$STORE/logs/$BUILD_ID-serial.log"
+        printf 'egress_log=%s\n' "$STORE/logs/image-build-egress.log"
+    }
 }
 
 runner_eol_check() {
@@ -1441,6 +1755,30 @@ systemctl poweroff
 EPILOGUE
 }
 
+guest_toolchain_record() {
+    # $1 = the toolchain the image was built with. Every image says so itself,
+    # in a file, and carries the script a job compares that file with. The
+    # script is baked in whole, from this tree, between markers it cannot
+    # contain. Requires resolve_rust_toolchain.
+    grep -qx 'CI_JOBVM_CHECK_TOOLCHAIN' "$HERE/ci-jobvm-check-toolchain.sh" \
+        && die "ci-jobvm-check-toolchain.sh contains the heredoc's end marker"
+    printf '%s\n' "mkdir -p /etc/ci-jobvm" "printf '%s\\n' '$1' > /etc/ci-jobvm/toolchain"
+    cat <<'RECORD'
+cat > /usr/local/bin/ci-jobvm-check-toolchain <<'CI_JOBVM_CHECK_TOOLCHAIN'
+RECORD
+    cat "$HERE/ci-jobvm-check-toolchain.sh"
+    cat <<'RECORD'
+CI_JOBVM_CHECK_TOOLCHAIN
+chmod 755 /usr/local/bin/ci-jobvm-check-toolchain
+RECORD
+    guest_echo "toolchain record: /etc/ci-jobvm/toolchain = \$(cat /etc/ci-jobvm/toolchain) ($(rust_source_note))"
+    cat <<'RECORD'
+ct=$(cd / && as_runner ci-jobvm-check-toolchain >/tmp/ct.out 2>&1; echo "rc=$? $(tr '\n' ' ' </tmp/ct.out)")
+rm -f /tmp/ct.out
+echo "CI_JOBVM_IMAGE: ci-jobvm-check-toolchain in / : $ct"
+RECORD
+}
+
 guest_core_script() {
     # $1 = proxy port. The core: the base system's packages, the runner, then
     # the features — in full. Requires load_profile (a core).
@@ -1471,6 +1809,7 @@ DEPENDENCIES
             pcsclite) ;;
         esac
     done
+    has_word "$PROFILE_FEATURES" rust && guest_toolchain_record "$PROFILE_RUST_TOOLCHAIN"
     guest_epilogue
 }
 
@@ -1489,7 +1828,7 @@ guest_feature_project() {
             elif [ "$EFF_RUST_TOOLCHAIN" != "$CORE_rust_toolchain" ]; then
                 # This project's own version: installed beside the core's and
                 # made the default, so rustup needs no network in a job.
-                guest_echo "rust $EFF_RUST_TOOLCHAIN (this project's own version; the core has $CORE_rust_toolchain)"
+                guest_echo "rust $EFF_RUST_TOOLCHAIN ($(rust_source_note); the core has $CORE_rust_toolchain)"
                 guest_rust_flags "$EFF_RUST_COMPONENTS" "$EFF_RUST_TARGETS"
                 printf '%s\n' "run_step 'rustup toolchain $EFF_RUST_TOOLCHAIN' as_runner rustup toolchain install $EFF_RUST_TOOLCHAIN --profile minimal \$comps \$targets" \
                     "run_step 'rustup default' as_runner rustup default $EFF_RUST_TOOLCHAIN"
@@ -1498,7 +1837,7 @@ guest_feature_project() {
                 mt=$(missing_words "$CORE_rust_targets" "$PROFILE_RUST_TARGETS")
                 [ -z "$mc" ] || printf '%s\n' "run_step 'rustup component add' as_runner rustup component add $mc"
                 [ -z "$mt" ] || printf '%s\n' "run_step 'rustup target add' as_runner rustup target add $mt"
-                guest_echo "rust: the core's $EFF_RUST_TOOLCHAIN; components added: '$mc'; targets added: '$mt'"
+                guest_echo "rust $EFF_RUST_TOOLCHAIN — $(rust_source_note); components added: '$mc'; targets added: '$mt'"
             fi
             for t in $PROFILE_RUST_EXTRA_TOOLCHAINS; do
                 printf '%s\n' "run_step 'rustup toolchain $t' as_runner rustup toolchain install $t --profile minimal"
@@ -1524,6 +1863,7 @@ guest_project_script() {
         echo "apt_install $pkgs"
     fi
     for f in $PROFILE_FEATURES; do guest_feature_project "$f"; done
+    has_word "$PROFILE_FEATURES" rust && guest_toolchain_record "$EFF_RUST_TOOLCHAIN"
     guest_epilogue
 }
 
@@ -1549,6 +1889,7 @@ cmd_image_script() {
     # the guest. For reading, and for `sh -n`.
     [ -n "$PROFILE_FILE" ] || { printf 'ci-jobvm: image script needs --profile FILE\n' >&2; exit 2; }
     load_profile "$PROFILE_FILE"
+    resolve_rust_toolchain
     if [ "$PROFILE_LAYER" = core ]; then
         guest_core_script 3128
         return
@@ -1564,6 +1905,7 @@ cmd_image_build() {
     [ -n "$PROFILE_FILE" ] || usage
     load_profile "$PROFILE_FILE"
     need_root
+    resolve_rust_toolchain
     need_cmds qemu-system-x86_64 qemu-img genisoimage nc socat python3
     EFF_RUST_TOOLCHAIN='' EFF_RUST_COMPONENTS='' EFF_RUST_TARGETS=''
     if [ "$PROFILE_LAYER" = core ]; then
@@ -1572,7 +1914,10 @@ cmd_image_build() {
         load_core
         verify_core
     fi
-    local port bdir bid out tmp manifest repo
+    local port bdir tmp
+    bid=build-$PROFILE-$(date +%s)
+    BUILD_ID=$bid
+    OUT_IMAGE=$STORE/golden-$PROFILE.qcow2
     mkdir -p "$STORE/build" "$STORE/logs" "$RAM"
     port=$(free_port)
     : > "$STORE/logs/image-build-egress.log"
@@ -1580,7 +1925,6 @@ cmd_image_build() {
     trap cleanup EXIT INT TERM
     sleep 0.5
     kill -0 "$PROXY_PID" 2>/dev/null || die "the egress proxy did not start"
-    bid=build-$PROFILE-$(date +%s)
     bdir=$STORE/build/$bid
     install -d -m 700 -o "$VM_USER" -g "$VM_USER" "$bdir"
     if [ "$PROFILE_LAYER" = core ]; then
@@ -1592,6 +1936,7 @@ cmd_image_build() {
         guest_project_script "$port" > "$bdir/user-data"
         log "image build: $bid — the $PROFILE layer, on the core built $(man_get "$STORE/golden-core.manifest" built); ${SMP} vCPU, ${MEM} MB"
     fi
+    log "rust $PROFILE_RUST_TOOLCHAIN — $(rust_source_note)"
     make_seed "$bdir"
     start_vm "$bdir" "$port"
     wait_vm "$bdir"
@@ -1600,7 +1945,9 @@ cmd_image_build() {
     cp -f "$bdir/serial.log" "$STORE/logs/$bid-serial.log"
     grep -a 'runner listener (build VM)' "$bdir/serial.log" | grep -aq 'rc=0, output: [0-9]' \
         || log "note: the runner's listener did not answer in the build VM — $(grep -a 'runner listener (build VM)' "$bdir/serial.log" | tail -1 | sed 's/^.*rc=/rc=/' | cut -c1-200); the verification boot decides"
-    out=$STORE/golden-$PROFILE.qcow2
+    grep -a 'CI_JOBVM_IMAGE: ci-jobvm-check-toolchain in /' "$bdir/serial.log" | tail -1 | grep -aq ': rc=0' \
+        || log "note: ci-jobvm-check-toolchain did not pass in the build VM — $(grep -a 'CI_JOBVM_IMAGE: ci-jobvm-check-toolchain in /' "$bdir/serial.log" | tail -1 | sed 's/^.*in \/: //' | cut -c1-200); the verification boot decides"
+    out=$OUT_IMAGE
     tmp=$out.tmp.$$
     if [ "$PROFILE_LAYER" = core ]; then
         log "capturing the core image (compressed qcow2)"
@@ -1620,40 +1967,7 @@ cmd_image_build() {
     fi
     rm -rf "$bdir"
     manifest=$STORE/golden-$PROFILE.manifest
-    repo=${PROFILE_PROJECT_URL#https://github.com/}
-    repo=${repo%.git}
-    {
-        printf 'profile=%s\n' "$PROFILE"
-        printf 'layer=%s\n' "$PROFILE_LAYER"
-        printf 'built=%s\n' "$(date -u +%FT%TZ)"
-        printf 'features=%s\n' "$PROFILE_FEATURES"
-        if [ "$PROFILE_LAYER" = core ]; then
-            printf 'base=%s\n' "$BASE_NAME"
-            printf 'base_sha512=%s\n' "$BASE_SHA512"
-            printf 'rust_toolchain=%s\n' "$PROFILE_RUST_TOOLCHAIN"
-            printf 'rust_components=%s\n' "$PROFILE_RUST_COMPONENTS"
-            printf 'rust_targets=%s\n' "$PROFILE_RUST_TARGETS"
-            printf 'cargo_tools=%s\n' "$PROFILE_CARGO_INSTALL"
-            printf 'runner_version=%s\n' "$PROFILE_RUNNER_VERSION"
-            printf 'runner_sha256=%s\n' "$PROFILE_RUNNER_SHA256"
-        else
-            printf 'core_sha256=%s\n' "$(sha256sum "$CORE_IMAGE" | cut -d' ' -f1)"
-            printf 'rust_toolchain=%s\n' "$EFF_RUST_TOOLCHAIN"
-            printf 'rust_components=%s\n' "$EFF_RUST_COMPONENTS"
-            printf 'rust_targets=%s\n' "$EFF_RUST_TARGETS"
-            printf 'cargo_tools=%s\n' "$PROFILE_CARGO_INSTALL"
-            printf 'runner_version=%s\n' "$CORE_runner_version"
-            printf 'runner_sha256=%s\n' "$CORE_runner_sha256"
-        fi
-        printf 'rust_extra_toolchains=%s\n' "$PROFILE_RUST_EXTRA_TOOLCHAINS"
-        printf 'packages=%s\n' "$PROFILE_PACKAGES"
-        printf 'project_repo=%s\n' "$repo"
-        printf 'project_cache=%s@%s\n' "$PROFILE_PROJECT_URL" "$PROFILE_PROJECT_REF"
-        printf 'golden_sha256=%s\n' "$(sha256sum "$out" | cut -d' ' -f1)"
-        printf 'golden_bytes=%s\n' "$(stat -c %s "$out")"
-        printf 'build_log=%s\n' "$STORE/logs/$bid-serial.log"
-        printf 'egress_log=%s\n' "$STORE/logs/image-build-egress.log"
-    } > "$manifest"
+    image_manifest > "$manifest.tmp" && mv -f "$manifest.tmp" "$manifest"
     kill "$PROXY_PID" 2>/dev/null
     PROXY_PID=
     trap - EXIT INT TERM
@@ -1681,6 +1995,15 @@ echo "CI_JOBVM_CHECK: components $(p rustup component list --installed)"
 echo "CI_JOBVM_CHECK: tools $(cd /home/runner/.cargo/bin 2>/dev/null && for t in *; do case $t in cargo|cargo-clippy|cargo-fmt|cargo-miri|clippy-driver|rls|rust-analyzer|rustc|rustdoc|rustfmt|rustup) ;; *) printf '%s=%s; ' "$t" "$(timeout 20 runuser -u runner -- env PATH="/home/runner/.cargo/bin:$PATH" "./$t" --version 2>&1 | head -1)" ;; esac; done)"
 echo "CI_JOBVM_CHECK: runner groups $(id -nG runner 2>&1)"
 echo "CI_JOBVM_CHECK: sudo group $(id -nG runner 2>/dev/null | grep -cw sudo)"
+echo "CI_JOBVM_CHECK: toolchain-file $(cat /etc/ci-jobvm/toolchain 2>&1)"
+# The check script, both outcomes, in a VM that has no network at all: in /
+# the image's own toolchain is the active one; under a pin no image can have
+# (1.23.45 was never released) it refuses — and installs nothing to help itself.
+ct() { runuser -u runner -- env PATH="/home/runner/.cargo/bin:$PATH" ci-jobvm-check-toolchain >/tmp/ct.out 2>&1; echo "rc=$? $(tr '\n' ' ' </tmp/ct.out)"; }
+echo "CI_JOBVM_CHECK: check-equal $(cd / && ct)"
+pin=$(mktemp -d) && chmod 755 "$pin" && printf '[toolchain]\nchannel = "1.23.45"\n' > "$pin/rust-toolchain.toml"
+echo "CI_JOBVM_CHECK: check-missing $(cd "$pin" && ct)"
+rm -rf "$pin" /tmp/ct.out
 echo "CI_JOBVM_CHECK: DONE"
 systemctl poweroff
 VERIFY
@@ -1689,8 +2012,10 @@ VERIFY
 cmd_image_verify() {
     # Boots an image the way a job VM does (layer in tmpfs, no network at all)
     # and checks it against its own manifest: the runner's listener starts,
-    # the manifest's toolchain, components, targets and tools are there, and
-    # the runner user has no sudo. Verdict from the VM's own output.
+    # the manifest's toolchain, components, targets and tools are there, the
+    # image's own record of its toolchain is that toolchain and its check
+    # script passes and refuses as it should, and the runner user has no
+    # sudo. Verdict from the VM's own output (verify_verdict).
     need_root
     need_cmds qemu-system-x86_64 qemu-img genisoimage
     local img=${IMAGE:-$GOLDEN} port dir name line m
@@ -1716,7 +2041,15 @@ cmd_image_verify() {
     CUR_ID=
     line=$STORE/logs/$name-serial.log
     log "VM gone; wall ${VM_WALL:-?} s (qemu rc ${VM_RC:-?})"
-    python3 - "$m" "$line" <<'PY'
+    verify_verdict "$m" "$line"
+}
+
+verify_verdict() {
+    # $1 = a manifest, $2 = the serial log of a verification boot. Every
+    # check a manifest can require, against what the VM said; prints them
+    # and VERDICT: PASS or FAIL. On its own so --self-test can feed it logs
+    # written by hand.
+    python3 - "$1" "$2" <<'PY'
 import re, sys
 man = {}
 for line in open(sys.argv[1], errors="replace"):
@@ -1748,6 +2081,16 @@ if man.get("rust_toolchain", ""):
     for v in man.get("rust_extra_toolchains", "").split():
         if not any(x == v or x.startswith(v + "-") for x in toolchains):
             bad.append(f"toolchain {v} is not installed")
+    # the image's own record of its toolchain, and the script a job compares it with
+    tf = get("toolchain-file")
+    if tf != man["rust_toolchain"]:
+        bad.append(f"/etc/ci-jobvm/toolchain is {tf[:80]!r}, want {man['rust_toolchain']}")
+    ct = get("check-equal")
+    if not ct.startswith("rc=0"):
+        bad.append(f"ci-jobvm-check-toolchain where nothing is pinned: {ct[:160]!r}, want rc=0")
+    cm = get("check-missing")
+    if not cm.startswith("rc=1") or "this repository pins 1.23.45" not in cm:
+        bad.append(f"ci-jobvm-check-toolchain under a pin this image cannot have: {cm[:160]!r}, want rc=1 naming the pin")
 tools = get("tools")
 for t in man.get("cargo_tools", "").split():
     if not re.search(re.escape(t) + r"=.*\d+\.\d+", tools):
