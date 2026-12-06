@@ -12,12 +12,17 @@ exist before and does not exist afterwards. This tool does the same with QEMU
 on a host you control.
 
 ```
-GitHub job  ──(waits for a runner labelled ci-jobvm)──►  job VM (QEMU/KVM)
-                                                        │ boots a copy-on-write layer of a golden image
-   factory (started BY HAND) ── mints a one-time  ──────┤ registers with that configuration
-                              runner configuration      │ runs exactly ONE job, powers off
-                                                        └─ the layer is deleted
+GitHub job  ──(waits for ci-jobvm AND the session label)──►  job VM (QEMU/KVM)
+                                                           │ boots a copy-on-write layer of a golden image
+    factory (started BY HAND) ── mints a one-time  ────────┤ registers as [self-hosted, Linux, X64, ci-jobvm, <session label>]
+                               runner configuration        │ runs exactly ONE job, powers off
+                                                           └─ the layer is deleted
 ```
+
+The **session label** (`ci-` and 8 hex digits) belongs to one factory run.
+The factory prints it before the first VM boots and registers every VM of
+the run with it; a dispatch that names it is the only thing that reaches
+these VMs (sections 3 and 7).
 
 What a job cannot do, by construction:
 
@@ -105,6 +110,14 @@ registers, serves one job, deregisters and exits. The value is good for one
 registration and is never written outside tmpfs or passed as a process
 argument (it travels on stdin into the seed ISO).
 
+The same request names the runner's labels, and that is where the session
+label is set: every VM of a run registers as
+`[self-hosted, Linux, X64, ci-jobvm, <session label>]` (extra `--label`s
+after them). `jit_request_body` in the script is the one place this set is
+written — it refuses to build a body without a well-formed session label,
+so there is no run without one — and `--self-test` parses its JSON and
+checks `mint_jit` hands exactly that body to `gh`.
+
 The call needs a token with administration rights on **that one repository**.
 On the prototype host the factory uses the operator's own `gh` login — or,
 better, `CI_JOBVM_GH_TOKEN` (or `CI_JOBVM_GH_TOKEN_FILE`): a fine-grained
@@ -130,11 +143,32 @@ tools/ci-jobvm.sh image build --profile tools/ci-jobvm-profiles/micronuts.sh    
 tools/ci-jobvm.sh image script --profile tools/ci-jobvm-profiles/micronuts.sh   # what its build VM runs
 tools/ci-jobvm.sh image verify                              # boot the captured image and check it
 tools/ci-jobvm.sh dry-run                                   # probe a job VM's isolation, no GitHub
-tools/ci-jobvm.sh run --repo Amperstrand/micronuts --jobs 1  # BY HAND: one VM, one job, gone
+tools/ci-jobvm.sh run --repo Amperstrand/micronuts --jobs 1  # BY HAND: starts a session, prints its label
 tools/ci-jobvm.sh status --repo Amperstrand/micronuts
 tools/ci-jobvm.sh clean --repo Amperstrand/micronuts        # after a crash
 tools/ci-jobvm.sh net-down                                 # when no VM and no factory is running
 ```
+
+### A job on the lane: two steps, both by hand
+
+```sh
+# 1. Start the factory. Before the first VM boots it prints the session label
+#    of this run (made here, or the one given with --session-label ci-…):
+tools/ci-jobvm.sh run --repo Amperstrand/micronuts --jobs 1
+# ci-jobvm: session label: ci-3f9a1c0e — dispatch the lane workflow with input lane=ci-3f9a1c0e
+
+# 2. Dispatch the lane workflow from a ref that has the dispatch-only lane
+#    workflow (section 7), naming that label:
+gh workflow run vm-lane.yml --repo Amperstrand/micronuts --ref REF -f lane=ci-3f9a1c0e
+```
+
+The label is not a secret — it is only of use to someone who can dispatch
+the workflow — but it is never written anywhere but the terminal, the
+factory log and the registration itself. A dispatch with another label does
+not match these VMs: its jobs wait. Every VM of the run carries the same
+label; when the factory is stopped the label names no runner. There is no
+option to run without one, and a malformed `--session-label` is refused
+before anything else happens.
 
 `dry-run`, `run` and `image build` re-execute themselves inside the
 namespace and refuse to start without it — and refuse again unless, from
@@ -178,15 +212,18 @@ in `wgci.conf` (`PostUp`/`PostDown`) so they survive a hub reboot. To remove
 the tunnel from the hub: `systemctl disable --now wg-quick@wgci`, delete
 `/etc/wireguard/wgci.conf`, remove the two `ufw` rules commented `wgci`.
 
-`run` keeps one job VM waiting; a job that is already queued is picked up
-within seconds. With `--jobs N` it repeats: after each job the VM is destroyed
-and a fresh one is started. `--idle-timeout` (default 1800 s) removes a VM
-that waited that long without a job. One job at a time in the prototype.
+`run` keeps one job VM waiting; a job that is already queued **and names the
+run's session label** is picked up within seconds. With `--jobs N` it
+repeats: after each job the VM is destroyed and a fresh one is started, all
+with the run's session label. `--idle-timeout` (default 1800 s) removes a
+VM that waited that long without a job — the run then goes on with a fresh
+VM, with the same label, until its jobs are done or the factory is stopped.
+One job at a time in the prototype.
 
-Jobs address the lane with:
+Jobs address the lane with the session label of one run:
 
 ```yaml
-runs-on: [self-hosted, Linux, X64, ci-jobvm]
+runs-on: [self-hosted, Linux, X64, ci-jobvm, ${{ inputs.lane }}]
 ```
 
 and nothing else changes in the job: `cargo`, `rustc`, `git`, `curl` work
@@ -208,6 +245,7 @@ exports to the job.
 | project layers on the core: `tollgate-s3-rs` / `micronuts` | 0.13 GiB (6 min: two cargo tools compiled) / 0.36 GiB (3 min, with a crates cache) — as standalone images they were 1.1 and 1.26 GiB |
 | jobs on the three-level chain (job layer → project → core), image found by repository | as fast as on a standalone image: fmt 11 s, test 70 s, clippy 55 s, audit 33 s, deny 24 s |
 | second project, `tollgate-s3-rs` (its first image, standalone: 1.1 GiB, build 10 min incl. `cargo-deny` + `cargo-audit`) | 5 jobs (fmt, clippy, test, deny, audit), one VM each, 11–69 s job time, 30–88 s VM lifetime; all five in ~5 min, one at a time, cold caches; afterwards 0 layers / 0 VMs / 0 runners |
+| the session label (2026-12-06): `run --repo Amperstrand/tollgate-s3-rs --jobs 1 --idle-timeout 30`, nothing dispatched | the factory printed `session label: ci-5c5cad04 — dispatch the lane workflow with input lane=ci-5c5cad04` before the first VM; GitHub listed the run's job-VM runners `online` with exactly `[self-hosted, Linux, X64, ci-jobvm, ci-5c5cad04]`, every VM of the run alike; six VMs came and went at the 30 s idle timeout (wall 32 s each), no job ran; after `kill -TERM` of the factory: 0 VMs, 0 layers, 0 job-VM runners |
 
 ## 6. The egress allowlist
 
@@ -251,14 +289,38 @@ Adding a host is a decision: every entry is a way for untrusted code to talk
 out. Do it per project and per factory run — `CI_JOBVM_ALLOWLIST`, a copy of
 this list with the additions (section 3) — not in the default list.
 
-## 7. Trigger policy (owner decision, 2026-12-04)
+## 7. Trigger policy (owner decision, 2026-12-04; session label 2026-12-06)
 
-CI on our hardware is never automatic. Two things are true at once:
+CI on our hardware is never automatic. Three things are true at once:
 
-- the factory is started **by hand** (`ci-jobvm.sh run`); without it a job
-  on the lane simply waits — for up to 24 h, then fails;
-- the lane workflow is limited to same-repository pull requests and
-  `workflow_dispatch`.
+- the factory is started **by hand** (`ci-jobvm.sh run`), and every run has
+  a one-time **session label** it prints before the first VM boots;
+- the lane workflow is **dispatch-only**: it triggers on `workflow_dispatch`
+  alone, takes one required string input, `lane`, and every job is
+  `runs-on: [self-hosted, Linux, X64, ci-jobvm, ${{ inputs.lane }}]` with
+  `if: github.event_name == 'workflow_dispatch'`;
+- a job reaches the VMs of a run only by naming that run's label (in the
+  lane workflow: through its `lane` input). A dispatch that names another
+  label never matches these VMs: its jobs wait — for up to 24 h, then fail.
+  What a job that names *fewer* labels does is the known limit below.
+
+The label is what makes "by hand" true at both ends: the person at the
+terminal starts the factory and reads its label there, and only a dispatch
+carrying that label can use the VMs. It is not a secret and it is not a
+credential — anyone who can dispatch the workflow and learns the label can
+send jobs to the same VMs, and a repository's collaborators always can.
+What an untrusted job can do is bounded by the VM and the allowlist (section
+1), not by the label.
+
+**Known limit — a job that asks for fewer labels matches.** GitHub gives a
+job to any runner that has every label the job names, so a job's labels are
+a *subset* of a matching runner's. A bare `runs-on: self-hosted` therefore
+matches every runner of the repository, the lane's VMs included, label or
+no label; so does a job with the four lane labels and no session label (the
+lane workflow's form before it became dispatch-only). The label narrows who
+can *target* the lane; it cannot keep a job off it that asks for less.
+Never start a factory for a repository whose workflows contain such a job:
+check the `runs-on:` lines first.
 
 For fork pull requests the `if:` in a workflow is convenience, not the
 boundary (a fork's author edits the file): the boundary is the per-job VM and
@@ -299,8 +361,11 @@ registration, deny-by-default egress with a log.
   cannot yet say "the repository's own `rust-toolchain.toml`", so the pin
   exists in two places for such a project.
 - One core image (0.94 GiB) plus 0.13–0.36 GiB per project on the host's disk.
-- Fork pull requests are not wired up: the lane workflow only runs for
-  same-repository pull requests and dispatch.
+- Fork pull requests are not wired up: the lane workflow is dispatch-only.
+- A job that asks for fewer labels than the lane's VMs carry still matches
+  them (section 7): a bare `runs-on: self-hosted` matches any runner of the
+  repository. A dispatch's label is checked by GitHub's label match, which
+  is by subset; there is no second check inside the VM.
 - The tunnel is brought up by hand per boot (`net-up`), by decision; nothing
   re-establishes it automatically.
 - No hardware passthrough (`hostusb`/`vfio`): a job cannot touch a board.
