@@ -2554,7 +2554,7 @@ VLOG
     )
     n=$(checkout_tar "$sl/repo" "$sl/checkout.tar" "$sl/list") || die "self-test: the checkout tarball could not be made"
     tar -tf "$sl/checkout.tar" | LC_ALL=C sort > "$sl/members"
-    printf '%s\n' .gitignore modified.txt nested/ tracked.txt untracked.txt 'we\ird.txt' | LC_ALL=C sort > "$sl/want"
+    printf '%s\n' .gitignore modified.txt nested/ tracked.txt untracked.txt 'we\\ird.txt' | LC_ALL=C sort > "$sl/want"   # as tar -t lists it: a backslash escaped
     cmp -s "$sl/members" "$sl/want" \
         || die "self-test: the checkout tarball is not exactly the tracked, the modified and the untracked file — no ignored file, no ignored build output, nothing for a tracked file that is gone: got $(tr '\n' ' ' < "$sl/members")"
     { [ "$n" = 6 ] && [ ! -e "$sl/list" ]; } || die "self-test: checkout_tar does not say how many entries it made ($n), or leaves its list behind"
