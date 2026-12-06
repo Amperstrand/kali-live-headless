@@ -113,21 +113,64 @@ def parse_target(line):
     return None, "not a proxy request (origin-form target)", None, None
 
 
+HOSTNAME = re.compile(r"[A-Za-z0-9_-]{1,63}(?:\.[A-Za-z0-9_-]{1,63})*")
+PORT_DIGITS = re.compile(r"[0-9]{1,5}")
+NUMERIC_LABEL = re.compile(r"0[xX][0-9a-fA-F]+|[0-9]+")
+
+
+def strict_host(host):
+    """True only for a strict hostname or a strict dotted-decimal IPv4 literal.
+
+    A hostname: letters, digits, `-`, `_`, dots; labels of 1-63 characters;
+    253 at most; no leading, trailing or empty (double-dot) label. A host
+    whose last label is numeric (`127.1`, `0x7f.1`, a leading-zero octal part,
+    a bare number) is read as an address by the resolver, so it is one only as
+    a strict dotted decimal — nothing the allowlist checked can be read
+    another way. Anything else is not a host.
+    """
+    if len(host) > 253 or not HOSTNAME.fullmatch(host):
+        return False
+    if not NUMERIC_LABEL.fullmatch(host.rpartition(".")[2]):
+        return True
+    try:
+        ipaddress.IPv4Address(host)
+    except ValueError:
+        return False
+    return True
+
+
 def split_hostport(text, default_port):
-    """Split `host:port`, `[v6]:port` or a bare host; (None, None) when bad."""
-    text = text.strip()
-    if text.startswith("["):
-        host, _, rest = text[1:].partition("]")
-        if not rest.startswith(":"):
+    """Split `host:port`, `[v6]:port` or a bare host; (None, None) when bad.
+
+    The host is only ever what `strict_host` accepts, or a bracketed IPv6
+    literal that ipaddress accepts; the port is one to five ASCII digits.
+    Anything else is refused HERE, as a bad target, and never shown to the
+    resolver — which does not read the name the allowlist checked: C stops
+    at a NUL, so `evil.example\x00.github.com` passed the allowlist as a
+    subdomain of github.com and resolved to evil.example (confirmed on
+    1eebe1f, 2026-12-06); the IDNA codec raises UnicodeError — not an
+    OSError — for a long or non-ASCII label; int() raises on `²`, which
+    str.isdigit() calls a digit.
+    """
+    bracketed = text.startswith("[")
+    if bracketed:
+        host, close, rest = text[1:].partition("]")
+        if not close or not rest.startswith(":"):
             return None, None
         port = rest[1:]
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return None, None
     elif text.count(":") == 1:
         host, port = text.split(":")
     elif ":" in text:
         return None, None  # bare IPv6 without brackets: not supported
     else:
         host, port = text, str(default_port)
-    if not host or not port.isdigit() or not 0 < int(port) < 65536:
+    if not bracketed and not strict_host(host):
+        return None, None
+    if not PORT_DIGITS.fullmatch(port) or not 0 < int(port) < 65536:
         return None, None
     return host, int(port)
 
@@ -385,13 +428,46 @@ def self_test():
         if kind is not None and allowed(host, port, entries):
             raise SystemExit(f"ci-jobvm-egress: self-test: {line!r} passed the allowlist as {host!r}")
     print("ci-jobvm-egress: self-test: %d adversarial request lines refused" % len(refused))
+    # A host is only what strict_host accepts (2026-12-06: `evil.example\x00.github.com`
+    # passed the allowlist as a subdomain of github.com while the resolver, reading a C
+    # string, saw only evil.example). Refused by the parser, as a bad target.
+    long_label = "a" * 64
+    bad_hosts = [
+        "evil.example\x00.github.com", "127.0.0.1\x00.github.com", "169.254.169.254\x00.github.com", "1.1.1.1\x00.github.com",
+        "github.com\x00", "\x00github.com",
+        long_label + ".github.com", "x" * 254, "x\x80.github.com", "x\xfftwo.github.com", "x\x1b.github.com",
+        "github .com", " github.com", "github.com ", "github.com/", "github.com/x", "gi/thub.com", "github.com.",
+        "github.com..", ".github.com", "gi..thub.com", "[github.com]", "user@github.com",
+        "127.1", "0x7f.1", "0177.0.0.1", "2852039166", "1.2.3", "1.2.0x7f", "1.2.3.4.5", "256.1.1.1",  # leak-ok: octal for 127.0.0.1, a parser fixture
+        "[v1.foo]:443", "[]:443",
+    ]
+    for host in bad_hosts:
+        for text in (host + ":443", host):
+            if split_hostport(text, default_port=443) != (None, None):
+                raise SystemExit(f"ci-jobvm-egress: self-test: {text!r} was taken for a host")
+        kind, _host, _port, _path = parse_target("CONNECT %s:443 HTTP/1.1" % host)
+        # (a host with a space in it is two tokens on a request line: split_hostport, above, is its test)
+        if kind is not None and not any(c.isspace() for c in host):
+            raise SystemExit(f"ci-jobvm-egress: self-test: CONNECT %s:443 was served" % (host,))
+    good = [("github.com:443", ("github.com", 443)), ("github.com", ("github.com", 443)),
+            ("GITHUB.COM:80", ("GITHUB.COM", 80)), ("a_b.github.com:8080", ("a_b.github.com", 8080)),
+            ("a" * 63 + ".github.com:443", ("a" * 63 + ".github.com", 443)),
+            ("203.0.113.9:80", ("203.0.113.9", 80)), ("0.0.0.0:1", ("0.0.0.0", 1)),   # leak-ok: RFC 5737 and the unspecified address, parser fixtures
+            ("[2620:fe::fe]:443", ("2620:fe::fe", 443)), ("[::ffff:127.0.0.1]:80", ("::ffff:127.0.0.1", 80))]
+    bad_ports = ["github.com:\xb2", "github.com:" + "9" * 5000, "github.com:-1", "github.com:65536", "github.com:0"]
+    for text, want in good + [(text, (None, None)) for text in bad_ports]:
+        got = split_hostport(text, default_port=443)
+        if got != want:
+            raise SystemExit(f"ci-jobvm-egress: self-test: split_hostport({text!r}) = {got}, want {want}")
+    print("ci-jobvm-egress: self-test: %d bad hosts and %d bad ports refused by the parser; %d good ones taken"
+          % (2 * len(bad_hosts), len(bad_ports), len(good)))
     # The real handler, against a local server standing in for the origin:
     # bytes read past the head must travel on, Proxy-* headers must not, and
     # a control character in a request line must not reach the log.
     import io
     import threading
 
-    received, port, ready = [], [], threading.Event()
+    received, port, ready, resolved = [], [], threading.Event(), []
 
     def serve():
         """One origin: accepts one connection, keeps what it was sent."""
@@ -447,6 +523,7 @@ def self_test():
         received.clear()
         port.clear()
         ready.clear()
+        resolved.clear()
 
         async def fake_outbound(candidates, port_, timeout):
             thread = threading.Thread(target=serve, daemon=True)
@@ -457,9 +534,15 @@ def self_test():
             threads.append(thread)
             return reader, writer
 
+        async def fake_resolve(host, port_, timeout):
+            """The stub resolver: writes down every name it is asked for."""
+            resolved.append((host, port_))
+            await asyncio.sleep(0)
+            return [(socket.AF_INET, ("127.0.0.1", port_))]
+
         threads = []
         saved = resolve_public, open_outbound
-        resolve_public = lambda host, port_, timeout: asyncio.sleep(0, result=[(socket.AF_INET, ("127.0.0.1", port_))])
+        resolve_public = fake_resolve
         open_outbound = fake_outbound
         try:
             log = io.StringIO()
@@ -494,10 +577,19 @@ def self_test():
         got, out, log = await exchange(b"GET http://deb\x1b[2J.debian.org/ HTTP/1.1\r\n\r\n",
                                        [("deb.debian.org", 80)])
         need("\x1b" not in log and "DENY" in log, "a control character reached the log: %r" % log)
+        # A host with a NUL in it ends in an allowlisted name and resolves as
+        # what precedes the NUL: it must be refused before anyone is asked.
+        for target in ("evil.example\x00.github.com:443", "127.0.0.1\x00.github.com:443",
+                       "169.254.169.254\x00.github.com:443", "a" * 64 + ".github.com:443", "github.com:\xb2"):
+            got, out, log = await exchange(("CONNECT %s HTTP/1.1\r\n\r\nCLIENT-HELLO" % target).encode("latin-1"),
+                                           [("github.com", None)])
+            need(not resolved, "the resolver was asked for %r" % (resolved,))
+            need(got == b"" and not out.startswith(b"HTTP/1.1 200"), "CONNECT %r was established: %r" % (target, got))
+            need("DENY" in log and "ALLOW" not in log, "CONNECT %r was not denied: %r" % (target, log))
 
     asyncio.run(handler_checks())
     print("ci-jobvm-egress: self-test: bytes past the head travel on; Proxy-* headers do not; "
-          "the log carries no control characters")
+          "the log carries no control characters; a bad host is never resolved")
     for line in ("GET /index.html HTTP/1.1", "GET https://github.com/ HTTP/1.1", "CONNECT bad:x HTTP/1.1",
                  "CONNECT [::1]:99999 HTTP/1.1", "GARBAGE", "CONNECT a:1 b c HTTP/1.1"):
         if parse_target(line)[0] is not None:
