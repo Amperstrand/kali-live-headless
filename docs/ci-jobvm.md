@@ -50,6 +50,7 @@ factory's registration token is whatever `gh` is logged in as.
 | `tools/ci-jobvm-egress.py` | the egress proxy (Python 3, standard library only) |
 | `tools/ci-jobvm-allow.list` | the default allowlist: GitHub's documented hosts, Debian, Rust |
 | `tools/ci-jobvm-profiles/<project>.sh` | what a project's job VM needs: feature flags and the dependencies it adds. `core.sh` is the shared core; every other is a layer on it |
+| `tools/ci-jobvm-check-toolchain.sh` | baked into every image as `/usr/local/bin/ci-jobvm-check-toolchain`: the first step of a lane workflow after checkout — is the toolchain rustup picks for this repository the one the image was built with? |
 
 ### The images: a core, and one layer per project
 
@@ -69,6 +70,18 @@ means the core's; an exact version means this project's own, installed in
 its layer beside the core's and made the default — so a job needs no
 network for it. `PROFILE_RUST_EXTRA_TOOLCHAINS` adds more;
 `PROFILE_RUST_COMPONENTS` and `_TARGETS` add to the core's.
+
+`PROFILE_RUST_TOOLCHAIN=repo` (a project layer only) means the version in the
+repository's own `rust-toolchain.toml`, so the pin exists in one place. At
+`image build` and `image script` the host — where `gh` is logged in — reads
+the file at `PROFILE_PROJECT_REF` (`gh api
+"repos/OWNER/NAME/contents/rust-toolchain.toml?ref=REF"`, base64-decoded) and
+takes `channel` under `[toolchain]`; only the version string travels into the
+build VM. An exact version only (`MAJOR.MINOR.PATCH`): `stable`, `nightly`,
+`beta`, a range, a missing or a malformed file is refused, saying what was
+found. The manifest records `rust_toolchain_source=repo` and the file's git
+blob sha (`rust_toolchain_file_sha`), so a build says exactly which pin it
+was built for. Empty still means the core's.
 
 The **core image** (`tools/ci-jobvm-profiles/core.sh`) is built once from
 the Debian 13 cloud image, **SHA-512 pinned in the script**: the system,
@@ -95,6 +108,40 @@ components, targets and tools are there; the runner user has no sudo.
 That check is the gate, and it has earned it: the first core built this
 way was refused for lacking the components and target it claimed (a
 quoting slip that installed a bare toolchain).
+
+Every image also records the toolchain it was built with in
+`/etc/ci-jobvm/toolchain` (the core: the core's; a project layer: its
+effective one). `image verify` checks that the file equals the manifest's
+`rust_toolchain`, and that the image's own `ci-jobvm-check-toolchain` passes
+where nothing is pinned and refuses under a pin no image can have — in the
+verification VM, which has no network at all.
+
+**In the job: `ci-jobvm-check-toolchain`, the first step of every lane
+workflow, right after `actions/checkout`.** A repository's own
+`rust-toolchain.toml` outranks the image's default toolchain — rustup resolves
+it first — and a job VM can reach rustup's download hosts. So a pull request
+that adds or changes that file would run a toolchain `image verify` never
+saw. The script compares the toolchain rustup would use in the current
+directory (`rustup show active-toolchain`) with `/etc/ci-jobvm/toolchain`:
+equal → exit 0; different → exit 1 and one clear line, `this repository pins
+X; the image was built for Y — rebuild the image before trusting this job`.
+
+```yaml
+- uses: actions/checkout@<full commit sha>  # v4
+- run: ci-jobvm-check-toolchain
+```
+
+It downloads nothing and needs no network — by construction, not by rustup's
+defaults: it runs rustup with `RUSTUP_AUTO_INSTALL=0` and `RUSTUP_DIST_SERVER`
+pointed at a closed port of the VM's own loopback. Without the first,
+`rustup show active-toolchain` *installs* a toolchain the repository names and
+the image lacks (measured with rustup 1.29.3: it, `rustup toolchain list`
+and `rustc -vV` all printed "syncing channel updates").
+
+The Rust download hosts (`rustup.rs`, `static.rust-lang.org`, `crates.io`)
+stay on the allowlist on purpose: some jobs install a nightly themselves —
+`cdk-walletd`'s mipsel leg builds `std` from source with one. The check is a
+step a workflow calls, not a wall: a workflow that omits it has no guard.
 
 The listener check *inside the build VM* is informational. It aborted in
 the five builds made with the old script; with the current one it
@@ -395,9 +442,14 @@ registration, deny-by-default egress with a log.
 - The listener check inside the build VM aborted in the five builds made
   with the old script and answers with the current one; the cause was never
   identified (section 2). The verification boot gates an image.
-- A project needing a different Rust version declares it in its profile; it
-  cannot yet say "the repository's own `rust-toolchain.toml`", so the pin
-  exists in two places for such a project.
+- `PROFILE_RUST_TOOLCHAIN=repo` takes the version from the repository's own
+  `rust-toolchain.toml` at build time, so the pin exists in one place — for a
+  repository that pins an exact version at the ref the profile names. Still
+  open: the profile names the *ref* (a branch moves, and a changed pin needs
+  a rebuild — which `ci-jobvm-check-toolchain` then makes visible in the
+  job); a repository that pins a moving channel (`nightly`) cannot have it
+  baked and cannot use `repo`; and a project with no `rust-toolchain.toml`
+  at its root names its version in the profile.
 - One core image (0.94 GiB) plus 0.13–0.36 GiB per project on the host's disk.
 - Fork pull requests are not wired up: the lane workflow is dispatch-only.
 - A job that asks for fewer labels than the lane's VMs carry still matches
@@ -416,10 +468,15 @@ registration, deny-by-default egress with a log.
 - `config.sh --check` is not a check in runner 2.338.2 (it is the interactive
   setup); the tools do not call it.
 - A repository's own `rust-toolchain.toml` outranks the image's default
-  toolchain, and the image does not read it: a pull request that adds or
-  changes that file runs a toolchain `image verify` never saw (review,
-  2026-12-05). The profile should take the version from the repository, and
-  the job should assert that the active toolchain is the image's.
+  toolchain (review, 2026-12-05). Built 2026-12-06: the profile can take the
+  version from the repository (`repo`), every image records its toolchain in
+  `/etc/ci-jobvm/toolchain`, and `ci-jobvm-check-toolchain` makes a job
+  refuse another one (section 2). Still open: the check is a step the
+  workflow must call — nothing in the VM or the runner enforces it; it
+  compares channel names, not the toolchain's content; and images built
+  before 2026-12-06 have neither the record nor the script — on them it
+  exits 1 ("does not record the toolchain"), so rebuild the core and its
+  layers before a lane workflow gains that step.
 - The manifest is not yet every input: `cargo install` pins no `--version`,
   apt versions are not recorded, and the crates cache follows a branch name.
 - The runner's own `_diag` logs die with the VM; the serial console and
