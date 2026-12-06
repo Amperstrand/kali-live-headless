@@ -604,8 +604,9 @@ registration, deny-by-default egress with a log.
 - The bound on what a job writes is per factory (2026-12-06): each `run` on
   a host mounts its own limited tmpfs, and nothing adds the limits of
   several runs up against the host's memory — the default takes a third of
-  what is available *when the run starts*. One factory at a time per host,
-  as before. And a job that hits the limit gets an I/O error, not `ENOSPC`
+  what is available *when the run starts*. One factory at a time per host
+  stays the operator's rule — the tool itself does not refuse a second
+  `run`. And a job that hits the limit gets an I/O error, not `ENOSPC`
   (its filesystem still has room): a scratch disk sized to the limit would
   give a job the ordinary "disk full"; not built.
 - Without `CI_JOBVM_GH_TOKEN` the factory registers runners with whatever `gh`
