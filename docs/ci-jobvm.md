@@ -47,7 +47,7 @@ factory's registration token is whatever `gh` is logged in as.
 
 | File | Role |
 |---|---|
-| `tools/ci-jobvm.sh` | the factory: `image base`, `image build`, `image verify`, `image info`, `image script`, `dry-run`, `run`, `status`, `clean`, `net-*`, `fuzz`, `--self-test` |
+| `tools/ci-jobvm.sh` | the factory: `image base`, `image build`, `image verify`, `image info`, `image script`, `dry-run`, `run`, `status`, `clean`, `net-*`, `fuzz`, `--self-test`; `shell`: local mode, section 3 |
 | `tools/ci-jobvm-egress.py` | the egress proxy (Python 3, standard library only) |
 | `tools/ci-jobvm-allow.list` | the default allowlist: GitHub's documented hosts, Debian, Rust |
 | `tools/ci-jobvm-profiles/<project>.sh` | what a project's job VM needs: feature flags and the dependencies it adds. `core.sh` is the shared core; every other is a layer on it |
@@ -221,6 +221,7 @@ tools/ci-jobvm.sh image script --profile tools/ci-jobvm-profiles/micronuts.sh   
 tools/ci-jobvm.sh image verify                              # boot the captured image and check it
 tools/ci-jobvm.sh dry-run                                   # probe a job VM's isolation, no GitHub; rehearse the package export
 tools/ci-jobvm.sh run --repo Amperstrand/micronuts --jobs 1  # BY HAND: starts a session, prints its label
+tools/ci-jobvm.sh shell --profile tools/ci-jobvm-profiles/tollgate-s3-rs.sh -- cargo test   # BY HAND: local mode, no GitHub (below)
 tools/ci-jobvm.sh status --repo Amperstrand/micronuts
 tools/ci-jobvm.sh clean --repo Amperstrand/micronuts        # after a crash
 tools/ci-jobvm.sh net-down                                 # when no VM and no factory is running
@@ -302,6 +303,74 @@ What is kept is checked first, and stays untrusted data:
 A kept archive is `root:root`, mode 600. An unchecked one (`status`) is a VM
 still writing, or a factory that died before it judged the file: treat it
 with the same care, then delete it.
+
+### Local mode: the project's image on this machine, with your checkout
+
+`shell` boots the image a job of that profile boots — no GitHub, no runner —
+for you, by hand, on a machine the tunnel is up on:
+
+```sh
+tools/ci-jobvm.sh shell --profile tools/ci-jobvm-profiles/tollgate-s3-rs.sh -- cargo test
+tools/ci-jobvm.sh shell --profile tools/ci-jobvm-profiles/tollgate-s3-rs.sh --dir ../tollgate-s3-rs     # a shell
+```
+
+**What it is.** The VM runs as the unprivileged VM user, in the CI namespace,
+behind the job's egress proxy and allowlist, as a job VM does — and it
+refuses without the tunnel like every other command that boots one. The
+image is `golden-<profile>.qcow2`; when there is none, the tool says so and
+names the `image build` to run first. One local-mode VM runs at a time.
+
+**What goes in.** A copy of the files git knows in `--dir` (the current
+directory by default): tracked and untracked-but-not-ignored, as they are on
+disk now (`git ls-files -co --exclude-standard -z`). A modified file travels
+modified. Ignored build output (`target/`), an ignored file, and a tracked
+file removed from the work tree but not from the index do not travel; a
+submodule or a nested repository is an empty directory. The directory has to
+be a git repository. The copy is a tarball on the cloud-init seed disc,
+unpacked into `/home/runner/work`, owned by `runner`: at most 2 GiB, which an
+ISO 9660 image carries whole.
+
+**What does not go in: `.git`.** No git command works in the VM (`git
+status` says "not a git repository"), and a build script that asks git finds
+nothing. I followed the file list as it was given and did not decide
+otherwise; it is the first thing to revisit if a build needs the history or
+a version from it.
+
+**One way.** Nothing is shared and nothing comes back: what changes in the
+VM is lost when it ends. The VM's layer is on disk under
+`$CI_JOBVM_STORE/run/`, never the tmpfs, and goes with the VM; its console
+is not kept in the store.
+
+**A command.** With `-- COMMAND…` the command runs as `runner`, in
+`/home/runner/work`, with `~/.cargo/bin` on the PATH, the six proxy
+variables and `TERM=dumb`; its stdout and stderr go through a pipe, as a
+job's step sees them (no colour). The tool prints the console from the
+guest's first `CI_JOBVM:` line to `CI_JOBVM_SHELL: exit N` on stdout — two
+lines of the system's own may come before `CI_JOBVM: command starts` — and
+exits with N. Exit 125: the VM ended without reporting (it had not reached
+its start-up script 120 s after boot, its maximum lifetime had elapsed, or
+it was killed). The tool's own notes go to stderr. The tool's own codes are
+1, 2 and 3 as well (a failed step, usage, a missing prerequisite): a
+command's status is told by the exit line, not by the code alone.
+
+**A shell.** Without `--`, and only on a real terminal: QEMU's serial
+console is the terminal (`-serial mon:stdio`), and `runner` is logged in on
+it, in `/home/runner/work`, with a command's PATH and proxy. Leaving the
+shell powers the VM off, and the tool exits with the shell's status. Ctrl-A
+x, QEMU's own escape, ends the VM at any time: exit 125, and the tool says
+so. Ctrl-C is the guest's interrupt, not a way out. The host's `TERM` and
+terminal size are passed in; a later resize of the terminal does not reach
+the guest (`stty` inside it does).
+
+**How long.** `--max-lifetime` seconds, the factory's option, with a default
+of one hour here; a VM that has not reached its start-up script 120 s after
+boot is ended. Measured on ai-legion (2026-12-06): `cargo test` on a crate
+without dependencies in 11–20 s wall, the start-up script reached 5.6–7.4 s
+after boot; the shell's prompt about 11 s after start.
+
+**What it is for.** Your own tree, by hand: a test run in the image a job
+would use, a look around in it. The copy takes no review with it. Nothing of
+a job's isolation is given up.
 
 ## 4. The hub end
 
@@ -575,6 +644,17 @@ registration, deny-by-default egress with a log.
   the VM. Other lanes may need it; the owner decides. Not changed.
 - The factory's calls to GitHub run as root — it must be root for the
   namespace and QEMU setup.
+- Local mode (section 3) does not carry `.git`: no git command works in the
+  VM. It copies the files git knows, as told; whether a build that needs the
+  history should get the repository is not decided.
+- In local mode the host's cargo cache is not copied: crates are fetched
+  through the proxy. `crates.io`, its index and its static host are on the
+  default allowlist (measured 2026-12-06: a crate with one dependency
+  fetched it and passed its test). The web front of crates.io answers 403 to
+  curl's default user agent — the origin, not the proxy.
+- Not verified in local mode: a checkout near the 2 GiB limit; file names
+  outside ASCII; a command whose output is not text. The interactive shell
+  was driven through a pseudo-terminal by a script, not typed into by hand.
 
 ## 10. Hardware through labgrid (design — not built, not verified on hardware)
 
