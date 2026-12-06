@@ -2552,7 +2552,8 @@ VLOG
         ( cd nested && git -c init.defaultBranch=t init -q . && printf 'inner\n' > inner.txt && git add inner.txt \
             && git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q -m inner ) || exit 1
     )
-    n=$(checkout_tar "$sl/repo" "$sl/checkout.tar" "$sl/list") || die "self-test: the checkout tarball could not be made"
+    n=$(checkout_tar "$sl/repo" "$sl/checkout.tar" "$sl/list" 2>"$sl/tar.err") || die "self-test: the checkout tarball could not be made"
+    [ ! -s "$sl/tar.err" ] || die "self-test: making the copy warns — the list is not read the way tar is told to (got: $(head -1 "$sl/tar.err" | cut -c1-120))"
     tar -tf "$sl/checkout.tar" | LC_ALL=C sort > "$sl/members"
     printf '%s\n' .gitignore modified.txt nested/ tracked.txt untracked.txt 'we\\ird.txt' | LC_ALL=C sort > "$sl/want"   # as tar -t lists it: a backslash escaped
     cmp -s "$sl/members" "$sl/want" \
