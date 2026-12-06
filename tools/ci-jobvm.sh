@@ -605,14 +605,17 @@ if [ "$checkout" != yes ]; then
     systemctl poweroff
     exit 1
 fi
-echo "CI_JOBVM: checkout: $(find "$work" -mindepth 1 | wc -l) entries unpacked in $work, runner's"
+echo "CI_JOBVM: checkout: $(find "$work" -mindepth 1 ! -type d | wc -l) entries unpacked in $work, runner's"
 SHELL
     if [ "$2" = command ]; then
         shift 2
         printf 'set --%s\n' "$(for arg; do sh_word "$arg"; done)"
         cat <<'SHELL'
 cd "$work"
-# the kernel's own messages would land between the command's lines
+# the console is the command's while it runs: no login prompt, no terminal probing
+systemctl mask serial-getty@ttyS0.service 2>/dev/null || true
+systemctl stop serial-getty@ttyS0.service 2>/dev/null || true
+# and the kernel's own messages would land between the command's lines
 dmesg -n 1 2>/dev/null || true
 echo "CI_JOBVM: command starts — as runner, in $work, through the egress proxy"
 # stdout and stderr through a pipe: the command sees what a job's step sees,
@@ -2534,9 +2537,10 @@ VLOG
     l_of() { grep -n -- "$2" "$sl/$1" | sed -n '1{s/:.*//;p;}' || true; }      # --self-test only: the line a pattern is on
     l_tar=$(l_of cmd 'tar --no-same-owner -xf'); l_set=$(l_of cmd '^set --'); l_run=$(l_of cmd 'runuser -u runner --')
     l_rc=$(l_of cmd '^echo "CI_JOBVM_SHELL: exit'); l_off=$(l_of cmd '^systemctl poweroff')
-    { [ -n "$l_tar" ] && [ -n "$l_set" ] && [ -n "$l_run" ] && [ -n "$l_rc" ] && [ -n "$l_off" ] \
-        && [ "$l_set" -lt "$l_run" ] && [ "$l_tar" -lt "$l_run" ] && [ "$l_run" -lt "$l_rc" ] && [ "$l_rc" -lt "$l_off" ]; } \
-        || die "self-test: the command's guest script does not unpack the checkout before the command, run it as runner, say its status, and power off — in that order (lines: tar $l_tar, set $l_set, run $l_run, exit $l_rc, poweroff $l_off)"
+    l_mask=$(l_of cmd '^systemctl mask serial-getty@ttyS0[.]service')
+    { [ -n "$l_tar" ] && [ -n "$l_set" ] && [ -n "$l_run" ] && [ -n "$l_rc" ] && [ -n "$l_off" ] && [ -n "$l_mask" ] \
+        && [ "$l_mask" -lt "$l_run" ] && [ "$l_set" -lt "$l_run" ] && [ "$l_tar" -lt "$l_run" ] && [ "$l_run" -lt "$l_rc" ] && [ "$l_rc" -lt "$l_off" ]; } \
+        || die "self-test: the command's guest script does not unpack the checkout before the command, run it as runner, say its status, and power off — in that order (lines: tar $l_tar, set $l_set, mask $l_mask, run $l_run, exit $l_rc, poweroff $l_off)"
     grep -qxF "set -- 'cargo' 'test'" "$sl/cmd" || die "self-test: the command's words are not in the guest script as they were given"
     grep -qF 'runuser -u runner -- env HOME=/home/runner USER=runner LOGNAME=runner PWD="$work"' "$sl/cmd" || die "self-test: the command does not run as runner, in the work directory"
     grep -qF ') 2>&1 | cat' "$sl/cmd" || die "self-test: the command's output does not go through a pipe — it would be given the console terminal to write to"
@@ -2653,13 +2657,16 @@ VLOG
         rc=0; "$0" $args >/dev/null 2>&1 || rc=$?
         [ "$rc" = 2 ] || die "self-test: '$args' was not refused as a usage error (rc=$rc)"
     done
-    rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" shell --profile "$HERE/ci-jobvm-profiles/tollgate-s3-rs.sh" -- true 2>&1 >/dev/null) || rc=$?
-    { [ "$rc" != 2 ] && case "$out" in *'no CI network'*) true;; *) false;; esac; } \
-        || die "self-test: 'shell -- … -- true' did not pass validation and stop at the namespace (rc=$rc: $(printf '%s' "$out" | sed -n '1p' | cut -c1-160))"
+    for form in "-- true" "--smp 2 --mem 2048"; do
+        # shellcheck disable=SC2086
+        rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" shell --profile "$HERE/ci-jobvm-profiles/tollgate-s3-rs.sh" --dir . $form 2>&1 >/dev/null) || rc=$?
+        { [ "$rc" != 2 ] && case "$out" in *'no CI network'*) true;; *) false;; esac; } \
+            || die "self-test: 'shell … $form' did not pass the option check and stop at the namespace — a command, and no -- at all, are both well-formed (rc=$rc: $(printf '%s' "$out" | sed -n '1p' | cut -c1-160))"
+    done
     rc=0; out=$("$0" --help 2>&1) || rc=$?
     { [ "$rc" = 2 ] && case "$out" in *'shell --profile FILE [--dir CHECKOUT]'*'-- COMMAND…'*'lost with it'*'125'*) true;; *) false;; esac; } \
         || die "self-test: the usage does not say how shell is used, what becomes of changes made in the VM, or its exit code (rc=$rc)"
-    echo "ci-jobvm: self-test: shell without a profile, an empty command, and --dir or -- on another command are usage errors; a well-formed one stops at the namespace when there is none"
+    echo "ci-jobvm: self-test: shell without a profile, a \"--\" with nothing after it, and --dir or -- on another command are usage errors; a command — or no \"--\" at all — passes the option check and stops at the namespace when there is none"
     if command -v genisoimage >/dev/null 2>&1 && command -v xorriso >/dev/null 2>&1; then
         cp "$tmp/dry" "$tmp/user-data"; printf 'instance-id: t\n' > "$tmp/meta-data"
         printf 'not a tarball, but a file of that name\n' > "$tmp/$SHELL_TARBALL"
@@ -3731,6 +3738,8 @@ while [ $# -gt 0 ]; do
         --profile) PROFILE_FILE=${2:?}; shift 2 ;;
         --dir) SHELL_DIR=${2:?}; shift 2 ;;
         --) [ "$cmd" = shell ] || { printf 'ci-jobvm: unknown option for %s: --\n\n' "$cmd" >&2; usage; }
+            # a `--` with nothing after it is neither a command nor "no -- at all"
+            [ $# -ge 2 ] || { printf 'ci-jobvm: nothing follows -- : give the command the VM runs, or no -- at all for a shell\n\n' >&2; usage; }
             shift; SHELL_CMD=("$@"); break ;;
         --seed) FUZZ_SEED=${2:?}; shift 2 ;;
         --min-cases) FUZZ_MIN=${2:?}; shift 2 ;;
@@ -3751,7 +3760,6 @@ fi
 # --dir is nobody else's — all refused here, whole, before anything is made.
 if [ "$cmd" = shell ]; then
     [ -n "$PROFILE_FILE" ] || { printf 'ci-jobvm: shell needs --profile FILE — the project whose image the VM boots\n\n' >&2; usage; }
-    [ ${#SHELL_CMD[@]} -gt 0 ] || { printf 'ci-jobvm: nothing follows -- : give the command the VM runs, or no -- at all for a shell\n\n' >&2; usage; }
 elif [ -n "$SHELL_DIR" ]; then
     printf 'ci-jobvm: --dir is an option of shell, not of %s\n\n' "$cmd" >&2; usage
 fi
