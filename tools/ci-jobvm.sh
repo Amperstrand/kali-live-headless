@@ -2564,7 +2564,7 @@ VLOG
     { [ -d "$sl/x/nested" ] && [ -z "$(ls -A "$sl/x/nested")" ]; } || die "self-test: a repository inside the repository travels with files in it — they are not this repository's"
     mkdir "$sl/plain"
     rc=0; out=$(checkout_tar "$sl/plain" "$sl/plain.tar" "$sl/plain.list" 2>&1) || rc=$?
-    { [ "$rc" != 0 ] && case "$out" in *'not a git repository'*) true;; *) false;; esac && [ ! -e "$sl/plain.tar" ]; } \
+    { [ "$rc" != 0 ] && case "$out" in *'--dir is not a git repository'*) true;; *) false;; esac && [ ! -e "$sl/plain.tar" ]; } \
         || die "self-test: a directory that is not a git repository was tarred for the VM, or refused without saying so (rc=$rc: $(printf '%s' "$out" | tail -1 | cut -c1-160))"
     # ... and one too large for the seed disc is refused before any VM exists.
     keep=$SHELL_TARBALL_MAX; SHELL_TARBALL_MAX=100
