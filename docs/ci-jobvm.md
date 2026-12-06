@@ -664,81 +664,320 @@ and 4 giving way.
 
 **The rule: a job VM never learns that a coordinator exists.** It already
 cannot reach one — its only route is the tunnel to the hub, and the
-coordinator listens on the site network (`dry-run`: `deny-lan`). The only
-way to get a device is to be lent one, and the lending happens outside
-the VM.
+coordinator is not on it. (It runs on the lab workstation, which
+`tools/seedling-wifi/labgrid-ssh` reaches through an SSH tunnel; and a VM
+cannot reach the site network at all: `dry-run`: `deny-lan`.) The only way
+to get a device is to be lent one, and the lending happens outside the VM.
 
 ```
-job VM ── no route to the coordinator ────────────────┐
-   │  exactly the lent device (USB passthrough / a serial socket)
-   ▼                                                  │
-QEMU (unprivileged) ◄── starts it with the device ── the factory
-                                                       │  asks, per job
-                                            the hardware broker (host side)
-                                                       │  acquire / release, tagged
-                                                       ▼
-                                            the labgrid coordinator
+              job VM ── only what was lent: a serial port, a USB device
+                 ▲
+              QEMU (the VM user, in the CI namespace; no route but the proxy)
+                 │  a Unix socket per lent resource
+              the broker ── the factory's one part outside the CI namespace
+                 │           (started by `run`, gone with it)
+                 ├── lease ───────────────────────► the labgrid coordinator
+                 │                                  (on the workstation)
+                 └── serial, USB/IP, power ─────────── the device host
+                                                    (exporter and USB/IP server,
+                                                     a machine of its own)
 ```
 
-**A job asks by label, never by call.** A hardware job names a place as an
-extra runner label (`runs-on: [..., ci-jobvm, hw-stm32-ccid]`). The factory
-creates a VM for such a job only once the broker holds a lease on that
-place, and passes exactly that place's devices to the VM. The lease lasts
-as long as the VM: nothing to forget, nothing a job can hold longer than
-its own lifetime, and no API inside the VM to misuse. Queueing is where it
-already is — the job waits in GitHub's queue.
+### A job asks by label, never by call
 
-**The broker** (part of the factory process, started by `run`, gone with
-it — no daemon) keeps one FIFO per place and grants the next lease when:
+A hardware job names a place as an extra runner label. `run` is started by
+hand with `--hw-place PLACE`, and the factory registers the VMs of that
+session with one label more, `hw-PLACE` (a place name of lower-case letters,
+digits and `-`; whether GitHub accepts every such label is to be seen on a
+first run). A lane workflow with hardware jobs takes a second input,
+`hw_lane`, and such a job names it and the place:
 
-- the place is free on the coordinator — held by nobody, human sessions
-  included; a hold is a hold regardless of who holds it;
-- no job VM of this factory holds it;
-- a per-place pause since the last job lease has elapsed, so a person is
-  never starved by a queue of jobs.
+```yaml
+runs-on: [self-hosted, Linux, X64, ci-jobvm, "${{ inputs.hw_lane }}", "hw-PLACE"]
+```
 
-Acquisitions carry a tag naming the lease, so only the broker can release
-what it took. On VM exit the lease is released at once; a factory that
-dies releases in its exit path, and `clean` releases what a crash left
-behind. (Acquisitions on this coordinator outlive the process that made
-them: on 2026-12-05 `labgrid-client who` listed holds five days old. The
-broker must therefore be tested for the crash case, not trusted.)
+With two inputs, neither kind of job matches the other kind of VM. A job
+that names a place never runs on a VM without it, so it never runs without
+its board; and a job that names none never runs on a VM that has one. (One
+input would not give the second guarantee: a VM's labels are matched as a
+superset, so a job naming only the session label also matches a VM that
+carries a place's.) The operator passes as `hw_lane` the label the hardware
+factory printed, and as `lane` the label of a plain session if the run has
+plain jobs too — on one host, with one factory at a time, that is two
+sessions in a row, and the jobs of the run wait in GitHub's queue for the
+one that fits them.
 
-**How a place's devices reach the VM** depends on the place's resources:
+The factory creates a VM for such a job only once the broker holds a lease
+on that place, and hands the VM exactly that place's devices. The lease
+lasts as long as the VM: nothing to forget, nothing a job can hold longer
+than its own lifetime, and no API inside the VM to misuse. Queueing is
+where it already is — the job waits in GitHub's queue.
+
+**A lease nobody uses ends by itself.** A VM that waits longer than
+`--idle-timeout` for a job is removed, and its lease with it; a hardware
+session is started with a short one (the runbook's 600 s). One place per
+session in the first cut.
+
+### What labgrid lends — read from its source (2026-12-06)
+
+labgrid 26.0, as installed on ai-legion
+(`/usr/local/lib/python3.12/dist-packages/labgrid`). The coordinator's
+own version on the workstation was not checked.
+
+| Question | Answer | Read in |
+|---|---|---|
+| who holds a place | a string the client sends, `host/user`; any client may claim any name (`LG_HOSTNAME`, `LG_USERNAME`) | `remote/client.py` (`gethostname`, `getuser`); `remote/coordinator.py` (`AcquirePlace`) |
+| is a held place refused | yes, whoever holds it: `Place NAME is already acquired by HOST/USER` | `remote/client.py` (`_acquire_place`); `remote/coordinator.py` |
+| does only the holder release | no. The check is in the client (`--kick` overrides it); the coordinator releases for whoever asks | `remote/client.py` (`_release_place`); `remote/coordinator.py` (`ReleasePlace`) |
+| does an acquisition expire | no: *acquired reservations do not expire* | `remote/coordinator.py` (`schedule_reservations`) |
+| is there a tag on an acquisition | no. Tags are a place's metadata (`set-tags key=value`) | `remote/client.py` (`set_tags`) |
+| a serial port | the exporter starts `ser2net` while the port is acquired: `telnet(rfc2217,mode=server),tcp,PORT` on a free port of its own host | `remote/exporter.py` (`SerialPortExport`, `poll`) |
+| a USB device | not the device. The client does the work **on the exporter's host**, over SSH: it runs the tool there, or a `labgrid` agent it copies there. A plain `USBDevice` has no export at all | `util/agentwrapper.py`, `util/proxy.py`; `remote/exporter.py` (no `exports["USBDevice"]`) |
+| power | the client drives the switch itself, over SSH to the exporter's host: a USB or serial switch by running its tool there, a networked PDU through a forward opened there | `driver/powerdriver.py`; `util/proxy.py` |
+
+So labgrid is the **lease** and the **serial channel** of this design, and
+not the way a USB device travels. Three things follow:
+
+- the lease is the coordinator's own record, keyed by the name the broker
+  claims; `who` shows a person and the factory alike — a hold is a hold
+  regardless of who holds it;
+- anyone who can reach the coordinator's port can release a lease from
+  under a running job. That is a denial of service every labgrid user has
+  today, not a hole in the VM host — provided the broker is the only
+  client on the VM host, and no VM can reach the port (none can);
+- how a board travels into a VM is this tool's own mechanism, and the
+  device host has to provide it (below).
+
+What the places are today was **not re-read**: the tunnel key that
+`tools/seedling-wifi/labgrid-ssh` expects (`~/.ssh/klh-seedling`) is not
+on ai-legion, and the coordinator's port does not answer on the
+workstation's site-LAN address (measured 2026-12-06: the connection times
+out). The reading of 2026-12-05 stands (13 places, 3 held by other
+sessions). The places that `tools/seedling-wifi/blabgrid-exporter.py`
+creates are **machines** (a `NetworkService`: SSH as root), not devices;
+whether all of them are of that kind was not re-read either.
+
+### Three machines, three amounts of trust
+
+| Machine | Runs | Holds | Its kernel enumerates a lent board? |
+|---|---|---|---|
+| the VM host (ai-legion) | the broker, the factory, QEMU, the proxy | the registration token, the tunnel key | never |
+| the device host | an exporter, a USB/IP server, the lending hook | nothing that opens anything else | yes — that is what it is for |
+| the workstation | the coordinator | what it holds today | no |
+
+The device host is the machine that pays if a board is hostile. Its kernel
+sees the device, so it holds no credential but what a boot derives, is on
+no mesh and no tunnel, has no SSH authorization anywhere, and boots clean
+(on the stick: live boot, system in RAM — section 8). A board that
+misbehaves costs a reboot, and the place is quarantined (below).
+
+Why not run the factory on the device host — the "KVM on the machine that
+holds the hardware" model of `docs/labgrid-access-control.md`? It would
+work, and it would put the hostile device on the kernel that runs the job
+VMs and holds the one-time registration. Keeping the two machines apart
+limits what a board can reach to a machine with nothing on it. The cost is
+the relay below.
+
+### The broker sits outside the CI namespace
+
+The factory, its proxy and QEMU run in the namespace whose only route is
+the tunnel to the hub (`net-up`: `ip route add default dev $WG_IF`). The
+coordinator and the device host are on the site LAN: unreachable from
+there, by construction (section 1). And `run` gets there by replacing
+itself (`exec ip netns exec … "$0"`), so no part of it is left outside.
+Therefore:
+
+- `run --hw-place P` does **not** exec. Its outer instance stays as the
+  broker, in the host's own network namespace (it is root, as the factory
+  is today), and starts the factory of today as its child inside the CI
+  namespace. What the broker holds that talks to the network — the SSH
+  tunnel, the client, the relays — runs as the VM user, through the same
+  `setpriv` the launch chains use. Plain runs keep the `exec` and change
+  nothing.
+- The two talk over a pipe the child inherits (one JSON object per line)
+  and over Unix sockets in `/run/ci-jobvm/hw/` (the run's directory, group
+  `ci-jobvm`, mode 750) — a path is the same in both namespaces. Each
+  socket is a relay the broker holds: what the VM writes goes into one TCP
+  connection of the broker's, to the exporter's `ser2net` port or to the
+  device host's USB/IP port, and back. Bytes, nothing parsed.
+- The broker reaches the coordinator the way people do, through an SSH
+  tunnel to the workstation, with a key of its own that may forward to
+  that one port and nothing else — on the workstation's side:
+
+  ```
+  restrict,port-forwarding,permitopen="127.0.0.1:20408" ssh-ed25519 <the broker's public key>
+  ```
+
+  It reaches the device host on the site LAN.
+- QEMU is started with what was lent: a serial port as
+  `-chardev socket,path=SOCKET` behind a virtio-serial port with a fixed
+  name; USB as a `guestfwd` to a command that connects to the socket — the
+  shape in which the proxy is handed to the VM today. The guest attaches
+  the board itself (`usbip attach`), before the runner starts, with the
+  address and the bus id rendered into its boot script.
+
+**The lease, per job VM:**
+
+| Step | Who | What | If it fails |
+|---|---|---|---|
+| 1 | operator | `run --repo … --hw-place P`; it prints the session label; dispatch the lane workflow with it as `hw_lane` | — |
+| 2 | broker | is the place known, and does it export what the session needs? Note its exported resources as the baseline | the run refuses before any VM |
+| 3 | broker | acquire the place. Held by anyone — a person, another factory — it waits, up to a bound it prints; a place is never taken from its holder | no VM is started; the factory says who holds it and exits |
+| 4 | broker | the device host lends: exactly the leased device is bound to the USB/IP server. The broker opens the relays | release, say why, exit |
+| 5 | factory | the VM starts with the sockets; the guest attaches the board; one job, or the idle timeout | — |
+| 6 | factory | VM gone: it tells the broker | — |
+| 7 | broker | the relays close; the device host unbinds the board; power off, if the place has a power port; release | `clean` (below) |
+| 8 | broker | health: the place exports again what its configuration matches. Then the pause | the place is quarantined for this session |
+
+The broker grants no lease on a place while a job VM of this factory holds
+it, and none before a per-place pause has passed since that place's last
+lease ended, so a person is never starved by a queue of jobs.
+
+### What reaches the VM
 
 | Resource | To the VM | Open |
 |---|---|---|
-| serial (`SerialPort`, `NetworkSerialPort`) | a socket QEMU offers as a serial device — no device node needed | — |
-| USB (`USBDevice`) | QEMU USB passthrough of exactly the named devices | the unprivileged QEMU must be given access to those nodes, without disturbing the exporter's own udev rules — unverified |
-| power (`NetworkPowerPort`) | not passed: stays with the broker | whether a job needs to switch power at all |
+| serial (`SerialPort`, `USBSerialPort` — exported as `NetworkSerialPort`) | a virtio-serial port with a fixed name, fed from the exporter's `ser2net` port through the broker's socket | the node's name and its permissions for the runner user (unverified); the telnet negotiation of `ser2net` — answered away by the broker, or by QEMU's `telnet:` client (unverified) |
+| USB (`USBDevice`) | **USB/IP from the device host into the guest.** The guest's kernel is the client, the device host's the server; the VM host relays bytes and never sees the device | the device host must not let the board's own drivers bind before the handoff (below) |
+| power (`NetworkPowerPort`) | not passed: stays with the broker | whether a job needs to switch power at all; if it does, a fixed set of requests through the broker |
 
-**A lent board is a hostile USB device.** Job code that can reflash a board
-can make it re-enumerate as anything, and whichever kernel enumerates it is
-then attacked by it — USB2Shell (CVE-2026-98232, disclosed 2026-12) gets
-root from a crafted USB device on an unpatched Linux. So a board must never
-hang off the VM host's own USB stack: not through `usb-host`, not exported
-from it by USB/IP, not on a machine that holds credentials. Two shapes are
-safe. A **separate device host** — a labgrid exporter on its own small
-machine, which the job reaches only over the network: serial and power
-through the broker, USB by USB/IP *from the device host into the VM*, so
-that only the guest kernel and the device host ever see the device. Or a
-**whole USB controller passed to the VM by VFIO** (needs IOMMU, and a
-controller per concurrent job). The table above says what the VM receives;
-it does not say the host may touch the device. After every lease, a health
-check; a place that fails it is quarantined until a person looks (the LAVA
-and Twister pattern).
+The alternative for USB is QEMU's own redirection: `-device usb-redir`
+(present in QEMU 8.2.2; it takes any chardev), fed by a `usbredirserver`
+on the device host. It asks nothing of the guest but a USB-capable kernel,
+and QEMU follows a board that re-enumerates. It costs more on the VM host:
+QEMU then parses every USB packet on the way. USB/IP is the design because
+the VM host only relays; `usb-redir` is the fallback if USB/IP fails its
+first proof.
 
-**What has to be proven before this exists** (hardware, by hand): USB/IP
-from a device host into the VM, or VFIO of a controller; coexistence with
-labgrid's exporter; behaviour across a device reset.
+**Passing a whole USB controller by VFIO is not possible on ai-legion
+today.** The host has one controller (`0000:00:14.0`, xHCI), and it shares
+IOMMU group 4 with another SoC device (`0000:00:14.2`). It would take a
+controller of its own, on a card.
 
-**What can be built and tested first, with no hardware:** the broker's
-logic against a stand-in for `labgrid-client` — FIFO order; a place held
-by anyone is not granted; release on VM exit and on factory death; the
-pause. The stand-in must model the real client's behaviour (`acquire`
-refuses a held place; `who`'s output; tags), or it proves nothing.
+**The image cannot use a USB device today, however it is handed over.**
+The job image's kernel is Debian's cloud kernel, built with
+`CONFIG_USB_SUPPORT` unset: no host controller, no USB serial, no USB/IP
+(`modinfo vhci-hcd`: *not found*), no `usbip` tool, and `/sys/bus/usb` does
+not exist (measured 2026-12-06 in the core image). A hardware lane needs an
+image with the generic kernel (`linux-image-amd64`), plus — for USB/IP —
+`usbip-core`, `vhci-hcd` and the `usbip` tool: a layer on the core, as the
+project profiles are. `image verify` of such an image asserts the modules
+the lane needs — for USB/IP `usbip-core` and `vhci-hcd`; for `usb-redir`
+the driver of the emulated controller (`xhci-hcd`); in both cases the
+project's own — and that the runner user can reach the lent serial port.
 
-Status (2026-12-05): designed after reading the live coordinator's state
-through the client (13 places, 3 held by other sessions). No code, no
-lease taken, nothing acquired.
+### The device host
 
+What runs on it, and nothing else:
+
+- `labgrid-exporter`, with one place per board: its serial port, its USB
+  device, its power port if it has one;
+- the USB/IP server (`usbipd`), on the address the VM host reaches it at;
+- **the lending hook**, run over SSH with a forced command from the
+  broker's key: `lend BUSID` binds exactly that device to the USB/IP
+  server; `unlend` unbinds it; `off` switches the power off. It is
+  idempotent, because `clean` may call `unlend` at any time.
+
+A board stays closed to the device host's own drivers until the hook lends
+it, so that the kernel gets no chance to probe it as a mass-storage device
+— USB2Shell's path. *Which mechanism guarantees that* (authorization, the
+order of binding, a filter of the server) is the first thing to prove on
+hardware; it is not assumed here.
+
+No job VM runs on the device host. It has no route to the hub, and nothing
+of the VM host's is on it.
+
+### A lent board is a hostile USB device
+
+Job code that can reflash a board can make it re-enumerate as anything,
+and whichever kernel enumerates it is then attacked by it — USB2Shell
+(CVE-2026-98232, disclosed 2026-12) takes root on an unpatched Linux from
+a crafted USB storage device at plug-in, with no login. So a board must
+never hang off the VM host's own USB stack: not through `usb-host`, not
+attached there by USB/IP, not exported from it by USB/IP, and not on a
+machine that holds credentials. Two shapes are safe: a **separate device
+host**, as designed here — serial and power through the broker, USB by
+USB/IP *from the device host into the VM*, so that only the guest kernel
+and the device host ever see the device; or a **whole USB controller
+passed to the VM by VFIO** (an IOMMU, and a controller per concurrent
+job; not available on this host today). The table above says what the VM
+receives; it does not say the VM host may touch the device. The broker
+asserts it before and after every lease: nothing attached on the VM host's
+USB/IP client (ai-legion has `vhci_hcd` and `usbip_core` loaded today, and
+nothing listening on the USB/IP port — measured 2026-12-06).
+
+After every lease, a health check; a place that fails it is quarantined
+until a person looks (the LAVA and Twister pattern).
+
+`docs/labgrid-access-control.md` hands USB devices to its VMs with
+libvirt's `usb-host` (`managed='yes'`) and says the host is still
+protected. With USB2Shell that does not hold: the host's kernel enumerates
+the device. That note predates this section and is not corrected here.
+
+### When a factory dies; health and quarantine
+
+Every exit path of the broker releases (a signal, the end of its jobs, an
+error). After a `kill -9` nothing runs — and the lease does not go away by
+itself: acquisitions never expire (the table above; on 2026-12-05 `who`
+listed holds five days old). So the broker must be tested for the crash
+case, not trusted. `clean` then:
+
+1. refuses while a factory of this host is alive;
+2. lists what the broker's name still holds (`labgrid-client who`) and
+   releases it — `release` works for any holder, a fact of the coordinator
+   used here on purpose;
+3. tells the device host `unlend` for each place it held.
+
+**Health (step 8)** compares the place's exported resources after the
+lease with the baseline of step 2. A device that is gone, one at another
+bus path, or an exporter that no longer answers quarantines the place: the
+broker takes no further lease on it in this session and says so. A board
+a job reflashed may legitimately show another identity — that is exactly
+the case a person has to look at, which is what quarantine means. On a
+stick-booted device host the operator can reboot it; that proves nothing
+by itself, and the next lease takes a new baseline.
+
+### Decisions that are the owner's
+
+- which machine is the device host, and where it stands;
+- the broker's tunnel key on the workstation (forwarding to the
+  coordinator's port and nothing else);
+- the lending hook and the USB/IP server on the device host;
+- an image with the generic kernel for hardware lanes (larger: the generic
+  kernel, its modules and firmware);
+- which places get a `hw-` label, the bound on waiting for a held place,
+  and the pause after each lease;
+- whether a job may ever switch power.
+
+### What has to be proven before this exists (hardware, by hand)
+
+1. **On the device host:** a board lent by USB/IP (fallback: `usb-redir`)
+   with no driver of its own ever bound — `lsusb -t` and the kernel log
+   during a whole lease.
+2. **Into the guest:** the image with the generic kernel attaches the
+   board; a reflash that makes it re-enumerate; the serial port's name and
+   permissions for the runner user.
+3. **Through the broker:** the relay under both namespaces carries bytes
+   and nothing else.
+4. **The coordinator's real answers:** a held place refused; `who` naming
+   the broker; a lease released by `clean` after a `kill -9`. The table
+   above was read from the source of the client installed here; the
+   coordinator on the workstation is a program of its own.
+5. **A hostile device on the device host**, if one is available: what it
+   costs, and whether the quarantine sees it.
+
+### What can be built and tested first, with no hardware
+
+The broker's state machine (the eight steps) against a stand-in for
+`labgrid-client` that behaves as the table says: refuses a held place;
+records as holder whatever name the client claims; releases for any
+holder; never expires. A stand-in for `ser2net` and for the USB/IP server
+on loopback. The pipe protocol between broker and factory. The relays:
+bytes in, bytes out, nothing parsed. `clean` after a `kill -9` of the
+broker. The image checks in `image verify`. The stand-in must model the
+real client's behaviour, or it proves nothing.
+
+Status (2026-12-06): re-designed. Read from labgrid 26.0's source and
+measured on ai-legion and in the core image as marked; the live
+coordinator was not reached from this host. No code, no lease taken,
+nothing acquired. The reading of 2026-12-05 stands.
