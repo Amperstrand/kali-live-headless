@@ -84,9 +84,16 @@
 #             before the first VM boots: dispatch the lane workflow with it
 #             as the input 'lane'. No run without one. The factory stops by
 #             itself after --max-lifetime (default 4 hours): a run nobody
-#             dispatches to would otherwise replace its idle VM — and mint a
-#             one-time configuration — forever.
-#   status    job-VM runners GitHub still knows for the repository.
+#             dispatches to would otherwise replace its idle VM — and mint
+#             a one-time configuration — forever.
+#             A job VM hands its runner's own logs (_diag) to the host as
+#             data, through a second serial port, once the runner has
+#             exited: after the VM is gone the host keeps them — checked,
+#             mode 600, root's — as $CI_JOBVM_STORE/logs/<vm id>-diag.tgz,
+#             or deletes them and says why (never from the network; the
+#             tmpfs layer still dies with the VM).
+#   status    job-VM runners GitHub still knows for the repository, and
+#             which runner-log archives are kept in the store's logs/.
 #   clean     delete leftover layers (none may be running) and deregister
 #             job-VM runners GitHub still lists.
 #   fuzz      the egress proxy's randomised test, on this tree's proxy: no
@@ -203,6 +210,9 @@ IMAGE=
 QEMU_PID=
 PROXY_PID=
 CUR_ID=
+DIAG_PORT=ci-jobvm-diag                # the serial port a job VM's runner logs leave by (its name, host and guest)
+DIAG_LIMIT=$((64 * 1024 * 1024))       # a kept runner-log archive is at most this big, on disk (bytes)
+DIAG_INFLATE=$((128 * 1024 * 1024))    # ... and inflates to at most this (bytes): a small file that inflates without end is refused
 
 VM_PATH=${CI_JOBVM_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
 
@@ -473,8 +483,59 @@ runuser -u runner -- env PATH="/home/runner/.cargo/bin:\$PATH" https_proxy="\$ht
 rc=\$?
 rm -f /run/ci-jobvm/jit
 echo "CI_JOBVM: runner exited rc=\$rc at guest uptime \$(cut -d' ' -f1 /proc/uptime) s"
+RUN
+    guest_diag_export
+    cat <<RUN
 systemctl poweroff
 RUN
+}
+
+guest_diag_export() {
+    # The runner's own logs (_diag) — the only place that says why a
+    # registration, download or upload step failed — leave the VM as data,
+    # through its second serial port, into a file on the host's disk. The
+    # host keeps what arrives only after checking it (diag_keep), so this is
+    # called once the runner has exited and the one-time configuration is
+    # gone: nothing that leaves the VM is written to make sense of a token.
+    # A _diag over 64 MB is not sent — said on the console, with the size.
+    # One line says what was sent and how many bytes.
+    cat <<DIAG
+diag_port=/dev/serial/by-id/virtio-ports/$DIAG_PORT
+diag_wait=0
+while [ ! -e "\$diag_port" ] && [ "\$diag_wait" -lt 100 ]; do sleep 0.1; diag_wait=\$((diag_wait + 1)); done
+if [ ! -e "\$diag_port" ]; then
+    # no by-id link: the port may still be there under its own name
+    for diag_dev in /sys/class/virtio-ports/*; do
+        [ -r "\$diag_dev/name" ] && [ "\$(cat "\$diag_dev/name")" = "$DIAG_PORT" ] && diag_port=/dev/\$(basename "\$diag_dev")
+    done
+fi
+if [ ! -e "\$diag_port" ]; then
+    echo "CI_JOBVM: runner logs not sent: no serial port for $DIAG_PORT"
+elif [ ! -d /opt/actions-runner/_diag ]; then
+    echo "CI_JOBVM: runner logs not sent: /opt/actions-runner/_diag does not exist"
+else
+    diag_mb=\$(du -sm /opt/actions-runner/_diag | cut -f1)
+    if [ "\${diag_mb:-0}" -gt 64 ]; then
+        echo "CI_JOBVM: runner logs not sent: \${diag_mb} MB in _diag, over 64 MB"
+    else
+        # (tar exits 1 when a file changes under it; the archive is still taken)
+        diag_tar=ok
+        tar -C /opt/actions-runner -czf /tmp/ci-jobvm-diag.tgz _diag 2>/tmp/ci-jobvm-diag.err || [ \$? = 1 ] || diag_tar=failed
+        if [ "\$diag_tar" = failed ]; then
+            echo "CI_JOBVM: runner logs not sent: tar failed (\$(head -1 /tmp/ci-jobvm-diag.err))"
+        else
+            diag_bytes=\$(wc -c < /tmp/ci-jobvm-diag.tgz)
+            if cat /tmp/ci-jobvm-diag.tgz > "\$diag_port"; then
+                echo "CI_JOBVM: runner logs sent: \$diag_bytes bytes of _diag (\${diag_mb} MB) to \$diag_port"
+            else
+                echo "CI_JOBVM: runner logs not sent: writing to \$diag_port failed"
+            fi
+        fi
+        rm -f /tmp/ci-jobvm-diag.tgz
+    fi
+fi
+rm -f /tmp/ci-jobvm-diag.err
+DIAG
 }
 
 # --- VM lifecycle --------------------------------------------------------------
@@ -489,23 +550,45 @@ make_seed() {
 }
 
 start_vm() {
-    # $1 = job dir, $2 = proxy port
+    # $1 = job dir, $2 = proxy port, $3 = on disk: the file the VM's runner
+    # logs go to — a job VM only; build, verification and dry-run VMs give none.
     # restrict=on: no host, no site LAN, no internet — only guestfwd (the proxy),
     # and nothing at all when no proxy port is given (verification boots).
     local nic="user,model=virtio-net-pci,restrict=on,ipv6=off"
     [ -n "${2:-}" ] && nic="$nic,guestfwd=tcp:$PROXY_IN_VM:$2-cmd:nc 127.0.0.1 $2"
+    local diag=
+    if [ -n "${3:-}" ]; then
+        # A second serial port, for data the VM hands out as it ends: its
+        # runner's own logs (guest_diag_export). QEMU — unprivileged — writes
+        # what the guest sends into this file, on the disk, never into the
+        # tmpfs layer that dies with the VM: so root makes the file here and
+        # leaves it to the VM user while the VM runs, and takes it back — or
+        # deletes it — once the VM is gone (diag_keep). What the guest sends
+        # is untrusted: nothing reads it as anything but bytes to be checked.
+        : > "$3" && chown "$VM_USER:$VM_USER" "$3" && chmod 600 "$3" \
+            || { rm -f "$3"; die "could not make $3 for the VM's runner logs"; }
+        diag=$3
+    fi
     # As the unprivileged VM user, in its own job directory: a QEMU fault is a
     # fault in that account, not in root's.
     # One exec chain (env -> setpriv -> env -> sh -> qemu): the PID taken here
     # is QEMU's. A new process sees nothing of this shell: every value is
     # passed explicitly.
     as_vm_user
-    "${VM_LAUNCH[@]}" env -C "$1" IMAGE="$IMAGE" DISK_GB="$DISK_GB" SMP="$SMP" MEM="$MEM" nic="$nic" \
+    "${VM_LAUNCH[@]}" env -C "$1" IMAGE="$IMAGE" DISK_GB="$DISK_GB" SMP="$SMP" MEM="$MEM" nic="$nic" diag="$diag" \
+        diag_name="$DIAG_PORT" \
         sh -c '
         set -e
         umask 022
         qemu-img create -q -f qcow2 -b "$IMAGE" -F qcow2 disk.qcow2 "${DISK_GB}G"
         : > serial.log
+        # A job VM has a second serial port; what the guest writes to it
+        # lands in the file on the host. Every other VM has no such device.
+        if [ -n "$diag" ]; then
+            set -- -device virtio-serial-pci -chardev "file,id=diag,path=$diag" -device "virtserialport,chardev=diag,name=$diag_name"
+        else
+            set --
+        fi
         # The guest is untrusted: no memory merging with other VMs, no guest
         # memory in a core dump, and a seccomp filter on the system calls QEMU
         # makes itself (spawning the guestfwd helper stays allowed). NOT used:
@@ -515,7 +598,7 @@ start_vm() {
         exec qemu-system-x86_64 -machine q35,accel=kvm,mem-merge=off,dump-guest-core=off -cpu host -smp "$SMP" -m "$MEM" \
             -drive file=disk.qcow2,if=virtio,format=qcow2,discard=unmap \
             -drive file=seed.iso,if=virtio,media=cdrom,format=raw,readonly=on \
-            -nic "$nic" \
+            -nic "$nic" "$@" \
             -sandbox on \
             -display none -no-reboot -serial file:serial.log \
             -monitor unix:monitor.sock,server,nowait' &
@@ -616,7 +699,174 @@ teardown_vm() {
         cp -f "$dir/serial.log" "$STORE/logs/$(basename "$dir")-serial.log" 2>/dev/null || true
         rm -rf "$dir"
     fi
-    QEMU_PID=
+        QEMU_PID=
+}
+
+# --- the runner's own logs ------------------------------------------------------
+
+diag_check() {
+    # $1 = the file a job VM wrote its runner logs to, $2 = the most it may be
+    # on disk (bytes), $3 = the most it may inflate to; then what must not be
+    # in it — the one-time configuration the VM ran with (and, as it is base64
+    # of JSON, every credential it holds). They reach the program on a file
+    # descriptor: not on standard input (the program itself comes from there),
+    # never as an argument. Status 0 and one line of summary when it is a
+    # runner-log archive this tool keeps; status 1 and the reason otherwise.
+    # The file was written by an untrusted guest: it is read as bytes, with a
+    # bound on how far it inflates, and never extracted to the disk.
+    local FILE=$1 LIMIT=$2 INFLATE=$3
+    shift 3
+    python3 - "$FILE" "$LIMIT" "$INFLATE" 3<<NEEDLES <<'PY'
+$(printf '%s\n' "$@")
+NEEDLES
+import base64, io, json, os, re, sys, tarfile, zlib
+
+path, limit, inflate_limit = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+needles = [n for n in re.split(rb"[\0\n]", os.fdopen(3, "rb").read()) if n]
+
+
+def refuse(msg):
+    print(f"ci-jobvm: the runner logs the VM sent are not kept: {msg}")
+    sys.exit(1)
+
+
+def with_what_it_holds(needle):
+    # the configuration itself, and the credentials inside it: the runner
+    # would log the token, not the base64 blob it came in
+    out = [needle]
+    try:
+        doc = json.loads(base64.b64decode(needle, validate=True))
+    except ValueError:
+        return out
+
+    def walk(o):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if isinstance(v, str):
+                    if re.search(r"token|authoriz|secret|password|credential", k, re.I) and len(v) >= 16:
+                        out.append(v.encode())
+                else:
+                    walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    walk(doc)
+    return out
+
+
+needles = [n for needle in needles for n in with_what_it_holds(needle)]
+
+try:
+    with open(path, "rb") as f:
+        raw = f.read(limit + 1)
+except OSError as e:
+    refuse(f"it cannot be read ({e.strerror})")
+if len(raw) > limit:
+    refuse(f"{os.path.getsize(path)} bytes, over the {limit} bytes kept at most")
+
+# inflate with a bound: a few KB can hold GBs
+d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+out = bytearray()
+pos = 0
+try:
+    while pos < len(raw) and not d.eof:
+        chunk = raw[pos:pos + 65536]
+        pos += len(chunk)
+        while True:
+            out += d.decompress(chunk, inflate_limit + 1 - len(out))
+            if len(out) > inflate_limit:
+                refuse(f"it inflates to more than {inflate_limit} bytes")
+            if d.eof or not d.unconsumed_tail:
+                break
+            chunk = d.unconsumed_tail
+except zlib.error as e:
+    refuse(f"it is not gzip data ({e})")
+if not d.eof:
+    refuse("truncated — its gzip stream does not end")
+if d.unused_data or raw[pos:]:
+    refuse("there is data after its gzip stream")
+
+try:
+    tf = tarfile.open(fileobj=io.BytesIO(bytes(out)), mode="r:")
+    members = tf.getmembers()
+except Exception as e:
+    refuse(f"it is not a tar archive ({e})")
+files = unpacked = 0
+for m in members:
+    name = m.name.rstrip("/") if m.isdir() else m.name
+    parts = name.split("/")
+    if parts[0] != "_diag" or any(p in ("", ".", "..") for p in parts):
+        refuse(f"'{name[:80]}' is not under _diag/")
+    if not (m.isreg() or m.isdir()) or m.sparse is not None:
+        refuse(f"'{name[:80]}' is not a plain file or a directory")
+    # (a member whose data does not end inside the archive: tarfile itself
+    # refuses it, "unexpected end of data" — asserted in the self-test)
+    if m.isreg():
+        files += 1
+        unpacked += m.size
+if not files:
+    refuse("it holds no file")
+if len(out) < 1024 or out[-1024:].strip(b"\0"):
+    refuse("truncated — the archive has no end")
+data = bytearray()
+for m in members:
+    if m.isreg():
+        data += tf.extractfile(m).read()
+for n in needles:
+    if n and n in data:
+        refuse("it holds the one-time configuration the VM ran with")
+print(f"{files} file(s), {unpacked} bytes unpacked")
+PY
+}
+
+diag_keep() {
+    # $1 = the file a job VM wrote its runner logs to, $2 = the one-time
+    # configuration that VM ran with. Called once the VM is gone: keeps the
+    # file — when diag_check takes it, mode 600 and root's — or deletes it,
+    # and says which in the note it prints. The configuration never reaches a
+    # process argument or a log line.
+    local f=$1 out rc=0
+    if [ ! -e "$f" ]; then
+        printf 'runner logs: none (no file was made for this VM)\n'
+        return 0
+    fi
+    if [ ! -s "$f" ]; then
+        rm -f "$f"
+        printf 'runner logs: none sent (the VM wrote nothing to the port)\n'
+        return 0
+    fi
+    out=$(diag_check "$f" "$DIAG_LIMIT" "$DIAG_INFLATE" "${2:-}" 2>&1) || rc=$?
+    if [ "$rc" != 0 ]; then
+        rm -f "$f"
+        printf 'runner logs not kept — %s\n' "${out#ci-jobvm: the runner logs the VM sent are not kept: }"
+        return 0
+    fi
+    # taken back from the VM user before anyone reads it
+    if { [ "$(id -u)" != 0 ] || chown root:root "$f"; } && chmod 600 "$f"; then
+        printf 'runner logs kept: %s (%s bytes; %s)\n' "$f" "$(stat -c %s "$f")" "$out"
+    else
+        rm -f "$f"
+        printf 'runner logs not kept — the file could not be taken back from the VM user\n'
+    fi
+    return 0
+}
+
+diag_status() {
+    # The runner-log archives in the store's logs/. A kept one is root's and
+    # mode 600 — checked once its VM was gone; any other is a VM's that never
+    # got that far (a factory that died), and is not a kept one.
+    local f kept=0 unchecked=0 newest=
+    for f in "$STORE/logs/$LABEL"-*-diag.tgz; do
+        [ -e "$f" ] || continue
+        if [ "$(stat -c %U "$f" 2>/dev/null)" = root ] && [ "$(stat -c %a "$f" 2>/dev/null)" = 600 ]; then
+            kept=$((kept + 1))
+            newest=$f
+        else
+            unchecked=$((unchecked + 1))
+        fi
+    done
+    log "runner logs kept in $STORE/logs (checked, root's, mode 600): $kept$( [ -n "$newest" ] && printf ' — newest %s (%s bytes)' "$(basename "$newest")" "$(stat -c %s "$newest")"); unchecked (a VM still writing, or a factory that died): $unchecked"
 }
 
 # --- GitHub side ---------------------------------------------------------------
@@ -727,9 +977,11 @@ deregister() {
 }
 
 cleanup() {
-    local rc=$?
+    local rc=$? had=${CUR_ID:-}
     trap - EXIT INT TERM
-    [ -n "$CUR_ID" ] && teardown_vm "$RAM/$CUR_ID"
+    [ -n "$had" ] && teardown_vm "$RAM/$had"
+    # a VM ended by a signal or a failure: its runner logs are judged the same way
+    [ -n "$had" ] && [ -e "$STORE/logs/$had-diag.tgz" ] && log "$(diag_keep "$STORE/logs/$had-diag.tgz" "${jit:-}")"
     [ -n "$PROXY_PID" ] && kill "$PROXY_PID" 2>/dev/null
     [ -n "${CI_JOBVM_ALLOWLIST:-}" ] && rm -f "$LIB/ci-jobvm-allow.list.run"
     [ -n "$REPO_SLUG" ] && [ -n "$CUR_ID" ] && deregister "$REPO_SLUG" "$CUR_ID"
@@ -880,21 +1132,25 @@ cmd_run() {
             teardown_vm "$dir"; CUR_ID=
             die "could not mint a one-time runner configuration for $REPO_SLUG (needs a repository admin token)"
         fi
+        # The one-time configuration stays in this shell's variable (never its
+        # environment) until the VM is gone: what the VM then hands out as its
+        # runner logs is kept only if it does not hold that value (diag_keep).
         printf '%s\n' "$jit" | guest_script_run "$port" "$id" > "$dir/user-data"
-        unset jit
         make_seed "$dir"
-        start_vm "$dir" "$port"
+        start_vm "$dir" "$port" "$STORE/logs/$id-diag.tgz"
         log "job VM $id is booting and will wait for a job"
         wait_vm "$dir"
         teardown_vm "$dir"
         CUR_ID=
+        diag_note=$(diag_keep "$STORE/logs/$id-diag.tgz" "$jit")
+        unset jit
         if grep -q 'Running job:' "$STORE/logs/$id-serial.log"; then
             done=$((done + 1))
             # The result line the runner prints to its own log is not on the
             # console; what the guest reports is the runner's exit code.
-            log "job $done/$JOBS done: $(grep -a -oE 'Job [^ ]+ completed with result: [A-Za-z]+' "$STORE/logs/$id-serial.log" | tail -1)$(grep -a -oE 'runner exited rc=[0-9]+' "$STORE/logs/$id-serial.log" | tail -1); VM wall ${VM_WALL:-?} s; layer deleted"
+            log "job $done/$JOBS done: $(grep -a -oE 'Job [^ ]+ completed with result: [A-Za-z]+' "$STORE/logs/$id-serial.log" | tail -1)$(grep -a -oE 'runner exited rc=[0-9]+' "$STORE/logs/$id-serial.log" | tail -1); VM wall ${VM_WALL:-?} s; layer deleted; $diag_note"
         else
-            log "VM $id ended without running a job (wall ${VM_WALL:-?} s); layer deleted"
+            log "VM $id ended without running a job (wall ${VM_WALL:-?} s); layer deleted; $diag_note"
         fi
         deregister "$REPO_SLUG" "$id"
         # A VM removed at the end of the factory's lifetime, or one that was
@@ -913,6 +1169,7 @@ cmd_status() {
     reg_gh api "repos/$REPO_SLUG/actions/runners?per_page=100" \
         --jq ".runners[] | select(.name | startswith(\"$LABEL-\")) | \"\(.name)  \(.status)  busy=\(.busy)  ephemeral=\(.ephemeral)\""
     log "layers in $RAM: $(find "$RAM" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l); job VMs running: $(vm_count)"
+    diag_status
 }
 
 cmd_clean() {
@@ -939,10 +1196,16 @@ guest_script_rehearsal() {
     # stray absolute path fails here instead of in a VM that then never shuts
     # down. (& in a sed replacement is the match itself: escape the ampersand.)
     local run=$1.rehearsal box=$1.box
-    mkdir -p "$box/ci-run" "$box/runner"
+    mkdir -p "$box/ci-run" "$box/runner/_diag"
+    # what a job VM has when its runner has exited: a _diag with a log, and
+    # the serial port the script hands it out through (a plain file here)
+    printf 'runner log line\n' > "$box/runner/_diag/Runner_t.log"
+    : > "$box/ci-jobvm-diag"
     sed -e "s#exec >/dev/console 2>&1#exec >$1.out 2>\&1#" \
         -e "s#/run/ci-jobvm#$box/ci-run#g" -e "s#/opt/actions-runner#$box/runner#g" \
-        -e "s#/tmp/ci-jobvm-packages#$box/ci-jobvm-packages#g" "$1" > "$run"
+        -e "s#/tmp/ci-jobvm-packages#$box/ci-jobvm-packages#g" \
+        -e "s#/dev/serial/by-id/virtio-ports/$DIAG_PORT#$box/ci-jobvm-diag#g" \
+        -e "s#/tmp/ci-jobvm-diag#$box/ci-jobvm-diag#g" "$1" > "$run"
     PATH="$2:$PATH" sh "$run" || true      # its exit status is reported below, with the output
     grep -q 'STUB systemctl poweroff' "$1.out" || { echo "ci-jobvm: self-test: $(basename "$1") never reached poweroff:"; cat "$1.out"; return 1; }
     ! grep -qiE 'Bad substitution|not found|No such file|nonexistent' "$1.out" || { echo "ci-jobvm: self-test: $(basename "$1") hit a shell error:"; cat "$1.out"; return 1; }
@@ -951,7 +1214,7 @@ guest_script_rehearsal() {
 cmd_self_test() {
     # tmp is global on purpose: the EXIT trap removes it after this function
     # has returned (a local would be unbound by then).
-    local stub c sl rc out pk_sha commit old_ino
+    local stub c sl rc out pk_sha commit old_ino rest
     need_cmds python3 sh
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
@@ -979,7 +1242,8 @@ print("ci-jobvm: self-test: allowlist %s ok (%d entries)" % (sys.argv[2].split("
 PY
     stub=$tmp/stubs
     mkdir -p "$stub"
-    for c in curl ip systemctl runuser install dmesg; do
+    # (chown: start_vm gives the runner-log file to the VM user — root's to do)
+    for c in curl ip systemctl runuser install dmesg chown; do
         printf '#!/bin/sh\necho "STUB %s $*"\nexit 0\n' "$c" > "$stub/$c"
         chmod +x "$stub/$c"
     done
@@ -1003,6 +1267,167 @@ STUB
     grep -q '^Zm9vYmFy$' "$tmp/run" && echo "ci-jobvm: self-test: the one-time configuration lands in the guest script"
     grep -q -- '--jitconfig "$(cat /run/ci-jobvm/jit)"' "$tmp/run" \
         && echo "ci-jobvm: self-test: the configuration is passed to the runner from a file, not an argument"
+    body_of() {
+        # --self-test only. $1 = a function of this tool: its own lines.
+        sed -n "/^$1() {/,/^}/p" "$0"
+    }
+    # The runner's own logs leave a job VM as data, through its serial port:
+    # after the runner has exited and the configuration file is gone, before
+    # the VM powers off — and the guest's own lines, run here, produce an
+    # archive the host's check takes (below); none when _diag is over 64 MB.
+    diag_order() {
+        # $1 = the rendered job script. Four line numbers: the runner starts,
+        # the configuration file is removed, the logs are sent, poweroff.
+        printf '%s %s %s %s\n' \
+            "$(grep -n -- '--jitconfig' "$1" | cut -d: -f1)" \
+            "$(grep -n '^rm -f /run/ci-jobvm/jit$' "$1" | cut -d: -f1)" \
+            "$(grep -nF 'cat /tmp/ci-jobvm-diag.tgz > "$diag_port"' "$1" | cut -d: -f1)" \
+            "$(grep -n '^systemctl poweroff$' "$1" | cut -d: -f1)"
+    }
+    read -r l_runner l_rm l_send l_off <<< "$(diag_order "$tmp/run")"
+    { [ -n "$l_runner" ] && [ -n "$l_rm" ] && [ -n "$l_send" ] && [ -n "$l_off" ] \
+        && [ "$l_runner" -lt "$l_send" ] && [ "$l_rm" -lt "$l_send" ] && [ "$l_send" -lt "$l_off" ]; } \
+        || die "self-test: the job script does not send the runner's logs after the runner has exited and the configuration file is removed, and before it powers off (lines: runner $l_runner, rm $l_rm, send $l_send, poweroff $l_off)"
+    grep -q "^diag_port=/dev/serial/by-id/virtio-ports/$DIAG_PORT\$" "$tmp/run" \
+        || die "self-test: the job script does not address the serial port by the name QEMU gives it ($DIAG_PORT)"
+    echo "ci-jobvm: self-test: the job script sends the runner's logs through the serial port after the one-time configuration is gone, and before the VM powers off"
+    grep -q '^CI_JOBVM: runner logs sent: [0-9][0-9]* bytes of _diag ([0-9][0-9]* MB) to ' "$tmp/run.out" \
+        || { echo "ci-jobvm: self-test: the job script's rehearsal did not send the runner's logs:"; cat "$tmp/run.out"; exit 1; }
+    out=$(diag_check "$tmp/run.box/ci-jobvm-diag" "$DIAG_LIMIT" "$DIAG_INFLATE" 2>&1) \
+        && [ "$out" = '1 file(s), 16 bytes unpacked' ] \
+        || die "self-test: what the job script sent through its port is not an archive the host's check takes (rc=$?: $out)"
+    # ... and none when _diag is over 64 MB: said on the console, with the size
+    head -c 67108864 /dev/zero > "$tmp/run.box/runner/_diag/big.log"
+    guest_script_rehearsal "$tmp/run" "$stub"
+    rm -f "$tmp/run.box/runner/_diag/big.log"
+    { grep -qE '^CI_JOBVM: runner logs not sent: [0-9]+ MB in _diag, over 64 MB$' "$tmp/run.out" && [ ! -s "$tmp/run.box/ci-jobvm-diag" ]; } \
+        || die "self-test: a _diag over 64 MB is sent, or its size is not said (got: $(grep 'runner logs' "$tmp/run.out"))"
+    echo "ci-jobvm: self-test: the job script hands its runner's logs to the serial port as one archive — and none when _diag is over 64 MB"
+    # What the host keeps of it: a runner-log archive — gzip and tar, every
+    # entry under _diag/, at most DIAG_LIMIT bytes on disk and DIAG_INFLATE
+    # inflated, without the one-time configuration — and nothing else, each
+    # refusal saying why. Archives made here; some by hand, where tar itself
+    # would not write such an entry.
+    dg=$tmp/diag
+    rm -rf "$dg"; mkdir -p "$dg/src/_diag/pages" "$dg/src/etc"
+    printf 'Runner log: a step failed\n' > "$dg/src/_diag/Runner_20260101-000000-utc.log"
+    printf 'page\n' > "$dg/src/_diag/pages/page_0.txt"
+    printf 'x\n' > "$dg/src/etc/passwd"
+    tar -C "$dg/src" -czf "$dg/good.tgz" _diag
+    dgn=$(( $(printf 'Runner log: a step failed\npage\n' | wc -c) ))
+    diag_refuse() {
+        # $1 = an archive (dg/<name>), $2 = what the refusal must say, $3 =
+        # the limit on disk and $4 = the limit inflated (the tool's own by
+        # default), $5 = what must not be in it.
+        local rc=0
+        out=$(diag_check "$dg/$1" "${3:-$DIAG_LIMIT}" "${4:-$DIAG_INFLATE}" "${5:-}" 2>&1) || rc=$?
+        { [ "$rc" = 1 ] && case "$out" in *"the runner logs the VM sent are not kept: $2"*) true;; *) false;; esac; } \
+            || die "self-test: the host did not refuse a runner-log archive that is '$1', saying '$2' (rc=$rc: $(printf '%s' "$out" | tail -1 | cut -c1-200))"
+    }
+    out=$(diag_check "$dg/good.tgz" "$DIAG_LIMIT" "$DIAG_INFLATE" no-such-value 2>&1) && [ "$out" = "2 file(s), $dgn bytes unpacked" ] \
+        || die "self-test: the host refuses a small, valid runner-log archive made here, or does not say what it holds (rc=$?: $out)"
+    # truncated three ways: the gzip stream, the tar's end blocks, a member's data
+    head -c 200 "$dg/good.tgz" > "$dg/cut.tgz"
+    diag_refuse cut.tgz 'truncated — its gzip stream does not end'
+    python3 - "$dg/good.tgz" <<'PY'
+import gzip, io, sys, tarfile
+raw = gzip.decompress(open(sys.argv[1], "rb").read())
+with tarfile.open(fileobj=io.BytesIO(raw)) as tf:
+    cut = tf.getmembers()[-1].offset_data    # to the last member's header: none of its data
+end = len(raw.rstrip(b"\0"))                  # the last data byte, padded to its block's end
+for name, body in (("noend.tgz", raw[:-(-end // 512 * 512)]), ("halfdata.tgz", raw[:cut])):
+    with open(sys.argv[1].rsplit("/", 1)[0] + "/" + name, "wb") as f:
+        f.write(gzip.compress(body))
+PY
+    diag_refuse noend.tgz 'truncated — the archive has no end'
+    diag_refuse halfdata.tgz "it is not a tar archive (unexpected end of data)"     # tarfile's own refusal
+    tar -C "$dg/src" -czf "$dg/outside.tgz" _diag etc
+    diag_refuse outside.tgz "'etc' is not under _diag/"
+    diag_refuse good.tgz "$(stat -c %s "$dg/good.tgz") bytes, over the 10 bytes kept at most" 10
+    printf 'the configuration: MARKER-0123456789\n' > "$dg/src/_diag/Runner_m.log"
+    tar -C "$dg/src" -czf "$dg/marker.tgz" _diag
+    rm -f "$dg/src/_diag/Runner_m.log"
+    diag_refuse marker.tgz 'it holds the one-time configuration the VM ran with' "$DIAG_LIMIT" "$DIAG_INFLATE" MARKER-0123456789
+    python3 - "$dg" <<'PY'
+import io, sys, tarfile
+
+
+def hand(name, *members):
+    with tarfile.open(sys.argv[1] + "/" + name, "w:gz") as tf:
+        for m in members:
+            if isinstance(m, tuple):
+                ti = tarfile.TarInfo(m[0])
+                ti.type, ti.linkname = m[1], m[2]
+                tf.addfile(ti)
+            else:
+                data = b"x\n"
+                ti = tarfile.TarInfo(m)
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+
+
+hand("dotdot.tgz", "_diag/Runner_t.log", "_diag/../evil")
+hand("absolute.tgz", "_diag/Runner_t.log", "/etc/passwd")
+hand("link.tgz", "_diag/Runner_t.log", ("_diag/link", tarfile.SYMTYPE, "/etc/passwd"))
+PY
+    diag_refuse dotdot.tgz "'_diag/../evil' is not under _diag/"
+    diag_refuse absolute.tgz "'/etc/passwd' is not under _diag/"
+    diag_refuse link.tgz "'_diag/link' is not a plain file or a directory"
+    head -c 2000000 /dev/zero | gzip > "$dg/bomb.tgz"
+    diag_refuse bomb.tgz 'it inflates to more than 1000 bytes' "$DIAG_LIMIT" 1000
+    printf 'not gzip at all\n' > "$dg/plain.tgz"
+    diag_refuse plain.tgz 'it is not gzip data'
+    : > "$dg/empty.tgz"
+    diag_refuse empty.tgz 'truncated'
+    # ... and what the configuration holds is searched for as well: it is
+    # base64 of JSON, and the runner would log the credential inside it.
+    inner=inner_value_0123456789abcdef
+    printf 'session %s\n' "$inner" > "$dg/src/_diag/Runner_i.log"
+    tar -C "$dg/src" -czf "$dg/inner.tgz" _diag
+    rm -f "$dg/src/_diag/Runner_i.log"
+    blob=$(python3 -c 'import base64, json, sys; print(base64.b64encode(json.dumps({"agentName": "x", "credential": sys.argv[1]}).encode()).decode())' "$inner")
+    out=$(diag_check "$dg/good.tgz" "$DIAG_LIMIT" "$DIAG_INFLATE" "$blob" 2>&1) \
+        || die "self-test: the host refuses a runner-log archive over a configuration that is not in it (rc=$?: $out)"
+    diag_refuse inner.tgz 'it holds the one-time configuration the VM ran with' "$DIAG_LIMIT" "$DIAG_INFLATE" "$blob"
+    cp "$dg/good.tgz" "$dg/keep.tgz"
+    out=$(diag_keep "$dg/keep.tgz" "$inner")
+    rest=${out#"runner logs kept: $dg/keep.tgz ("}
+    { [ "$rest" != "$out" ] && [ -n "${rest%% bytes; *}" ] && [ "${rest#* bytes; }" = "2 file(s), $dgn bytes unpacked)" ]; } \
+        || die "self-test: the host does not keep a runner-log archive that passed its check, or does not say so (got: $out)"
+    { [ -f "$dg/keep.tgz" ] && [ "$(stat -c %a "$dg/keep.tgz")" = 600 ] && { [ "$(id -u)" != 0 ] || [ "$(stat -c %U "$dg/keep.tgz")" = root ]; }; } \
+        || die "self-test: a kept runner-log archive is not there, mode 600 and root's"
+    cp "$dg/marker.tgz" "$dg/gone.tgz"
+    out=$(diag_keep "$dg/gone.tgz" MARKER-0123456789)
+    [ "$out" = 'runner logs not kept — it holds the one-time configuration the VM ran with' ] \
+        || die "self-test: a runner-log archive holding the configuration is kept, or its refusal is not said (got: $out)"
+    [ ! -e "$dg/gone.tgz" ] || die "self-test: a runner-log archive that was refused is left on the disk"
+    : > "$dg/none.tgz"
+    out=$(diag_keep "$dg/none.tgz" x)
+    [ "$out" = 'runner logs: none sent (the VM wrote nothing to the port)' ] && [ ! -e "$dg/none.tgz" ] \
+        || die "self-test: an empty runner-log file is kept, or not called none sent (got: $out)"
+    out=$(diag_keep "$dg/absent.tgz" x)
+    [ "$out" = 'runner logs: none (no file was made for this VM)' ] || die "self-test: a VM without a runner-log file is reported otherwise (got: $out)"
+    echo "ci-jobvm: self-test: the host keeps a runner-log archive that is whole, under _diag/, within the limit and without the configuration — mode 600, root's — and deletes every other, saying why"
+    # What the factory does with it needs a tunnel, so this is read from the
+    # source: a job VM alone gets the file, its logs are judged once the VM is
+    # gone, and the end-of-job lines say what became of them.
+    body_of cmd_run | grep -F 'start_vm "$dir" "$port" "$STORE/logs/$id-diag.tgz"' >/dev/null \
+        || die "self-test: the factory no longer gives a job VM a file on disk for its runner logs"
+    body_of cmd_run | grep -F 'diag_note=$(diag_keep "$STORE/logs/$id-diag.tgz" "$jit")' >/dev/null \
+        || die "self-test: the factory no longer judges a job VM's runner logs once the VM is gone"
+    [ "$(body_of cmd_run | grep -Fc 'layer deleted; $diag_note"')" = 2 ] \
+        || die "self-test: the factory's end-of-job lines no longer say what became of the runner logs"
+    body_of cleanup | grep -F 'log "$(diag_keep "$STORE/logs/$had-diag.tgz" "${jit:-}")"' >/dev/null \
+        || die "self-test: a VM ended by a signal or a failure leaves its runner logs unjudged"
+    while read -r fn call; do
+        body_of "$fn" | sed 's/^[[:space:]]*//' | grep -xF -- "$call" >/dev/null \
+            || die "self-test: $fn starts its VM with a file for runner logs, or no longer as written ($call)"
+    done <<'CALLS'
+cmd_image_build start_vm "$bdir" "$port"
+cmd_dry_run start_vm "$dir" "$port"
+cmd_image_verify start_vm "$dir" ""
+CALLS
+    echo "ci-jobvm: self-test: the factory gives the file to a job VM alone, judges the logs once the VM is gone and says what became of them (read from the source — the factory itself is not run here)"
     # The package list: what the guest prints (guest_package_export, at the end
     # of every build script) and what the host reads back (packages_from_log),
     # run here end to end — the guest lines under /bin/sh with the stand-in
@@ -1081,10 +1506,6 @@ STUB
     # read from the source — the function's own lines, nowhere else: the list
     # is read back before anything is captured (a build that cannot be
     # recorded is not kept), then kept beside the manifest.
-    body_of() {
-        # --self-test only. $1 = a function of this tool: its own lines.
-        sed -n "/^$1() {/,/^}/p" "$0"
-    }
     body_of cmd_image_build | grep -F 'packages_from_log "$bdir/serial.log" > "$pk_staged"' >/dev/null \
         || die "self-test: image build no longer reads the package list back from the build VM's serial log"
     body_of cmd_image_build | grep -F 'mv -f "$pk_staged" "$STORE/golden-$PROFILE.packages"' >/dev/null \
@@ -1565,6 +1986,22 @@ VLOG
     rc=0; out=$(env GH_STUB_AUTH=1 CI_JOBVM_GH_TOKEN=refused-placeholder PATH="$stub:$PATH" "$0" status --repo Amperstrand/x 2>/dev/null) || rc=$?
     { [ "$rc" = 3 ] && [ -z "$out" ]; } || die "self-test: a refused registration credential falls back to the broader login (rc=$rc)"
     echo "ci-jobvm: self-test: status and clean hand the credential to gh alone — as a variable, a file, a file descriptor; a refused one is fatal"
+    # ... and what status says about runner-log archives on disk: one kept
+    # (root's, mode 600), one a VM never finished with (the VM user's).
+    mkdir -p "$tmp/dstore/logs"
+    cp "$dg/good.tgz" "$tmp/dstore/logs/ci-jobvm-20260101T000000Z-1-diag.tgz"
+    cp "$dg/good.tgz" "$tmp/dstore/logs/ci-jobvm-20260101T000001Z-2-diag.tgz"
+    chmod 600 "$tmp/dstore/logs/ci-jobvm-20260101T000000Z-1-diag.tgz"
+    [ "$(id -u)" != 0 ] || chown root:root "$tmp/dstore/logs/ci-jobvm-20260101T000000Z-1-diag.tgz"
+    out=$(env CI_JOBVM_STORE=$tmp/dstore "CI_JOBVM_RAM=$tmp/ram" PATH="$stub:$PATH" "$0" status --repo Amperstrand/x 2>/dev/null)
+    ok=''
+    if [ "$(id -u)" = 0 ]; then
+        case "$out" in *"runner logs kept in $tmp/dstore/logs (checked, root's, mode 600): 1 — newest ci-jobvm-20260101T000000Z-1-diag.tgz"*"unchecked (a VM still writing, or a factory that died): 1"*) ok=1 ;; esac
+    else
+        # not root: the kept file could not be made root's here
+        case "$out" in *"runner logs kept in $tmp/dstore/logs (checked, root's, mode 600): 0; unchecked (a VM still writing, or a factory that died): 2"*) ok=1 ;; esac
+    fi
+    [ -n "$ok" ] || die "self-test: status does not say which runner-log archives are kept (got: $(printf '%s\n' "$out" | grep 'runner logs' | tail -1 | cut -c1-300))"
     # 3. The launch chains. Stubs take the place of setpriv, the proxy,
     #    qemu-img and QEMU; the shell that runs the chains is given
     #    credentials, and what the stubs found in their environment is read
@@ -1576,13 +2013,20 @@ VLOG
         local p q
         case "$VM_PATH" in "$stub":*) true;; *) die "self-test: the stubs are not first on the chains' PATH";; esac
         [ -x "$stub/setpriv" ] && [ -x "$stub/python3" ] && [ -x "$stub/qemu-system-x86_64" ] || die "self-test: a stub is missing"
+        # a VM that is not a job VM (a build, the dry run, a verification
+        # boot): no runner logs, so no file for them and no serial port
+        start_vm "$1/build" 3128; q=$QEMU_PID
+        sleep 0.3
+        kill "$q" 2>/dev/null
+        wait "$q" 2>/dev/null || true
+        mv "$1/qemu.args" "$1/qemu.args.plain"
         start_proxy 3128 "$1/egress.log"; p=$PROXY_PID
-        start_vm "$1/job" 3128; q=$QEMU_PID
+        start_vm "$1/job" 3128 "$1/job-diag.tgz"; q=$QEMU_PID
         sleep 0.3
         kill "$q" "$p" 2>/dev/null
         wait "$q" "$p" 2>/dev/null || true      # they were killed: 143 is the status of a stub well stopped
     }
-    mkdir -p "$tmp/chain/job"
+    mkdir -p "$tmp/chain/job" "$tmp/chain/build"
     for c in setpriv python3 qemu-img qemu-system-x86_64; do
         case "$c" in
             setpriv) body='while [ $# -gt 0 ]; do case "$1" in -*) shift;; *) break;; esac; done; exec "$@"';;
@@ -1593,7 +2037,8 @@ VLOG
         printf '#!/bin/sh\n%s\n' "$body" > "$stub/$c"
         chmod +x "$stub/$c"
     done
-    LIB=$HERE VM_PATH="$stub:$VM_PATH" GH_TOKEN=wide-login-placeholder CI_JOBVM_GH_TOKEN=dedicated-placeholder chain_check "$tmp/chain"
+    # (PATH: chown is a stub for the chains — start_vm gives the runner-log file to the VM user, root's to do)
+    PATH="$stub:$PATH" LIB=$HERE VM_PATH="$stub:$VM_PATH" GH_TOKEN=wide-login-placeholder CI_JOBVM_GH_TOKEN=dedicated-placeholder chain_check "$tmp/chain"
     names() { cut -d= -f1 "$1" | sort | tr '\n' ' '; }
     for stage in python3 qemu-img qemu; do
         [ -s "$tmp/chain/$stage.env" ] || die "self-test: the launch chain did not reach $stage with its stubs"
@@ -1604,11 +2049,21 @@ VLOG
     case " $(names "$tmp/chain/python3.env") " in *" PATH "*) true;; *) die "self-test: the proxy is started without a PATH";; esac
     extra=$(names "$tmp/chain/python3.env" | tr ' ' '\n' | awk '$0 != "" && $0 != "PATH" && $0 != "PWD"' | tr '\n' ' ')
     [ -z "$extra" ] || die "self-test: the proxy inherits more than a PATH: $extra"
-    for v in IMAGE DISK_GB SMP MEM nic PATH; do
+    for v in IMAGE DISK_GB SMP MEM nic diag diag_name PATH; do
         grep -q "^$v=" "$tmp/chain/qemu.env" || die "self-test: QEMU is not handed $v explicitly"
     done
-    extra=$(names "$tmp/chain/qemu.env" | tr ' ' '\n' | awk '$0 != "" && $0 !~ /^(PATH|PWD|IMAGE|DISK_GB|SMP|MEM|nic)$/' | tr '\n' ' ')
+    grep -qx "diag=$tmp/chain/job-diag.tgz" "$tmp/chain/qemu.env" || die "self-test: a job VM's QEMU is not told which file on disk its runner logs go to"
+    grep -qx "diag_name=$DIAG_PORT" "$tmp/chain/qemu.env" || die "self-test: a job VM's QEMU is not told the name of its runner-log port"
+    extra=$(names "$tmp/chain/qemu.env" | tr ' ' '\n' | awk '$0 != "" && $0 !~ /^(PATH|PWD|IMAGE|DISK_GB|SMP|MEM|nic|diag|diag_name)$/' | tr '\n' ' ')
     [ -z "$extra" ] || die "self-test: QEMU inherits more than what is passed to it: $extra"
+    # A job VM's QEMU: a second serial port, whose chardev is the file on disk,
+    # by the name the guest addresses it by. A VM that is not a job VM: none.
+    want=$'-device\nvirtio-serial-pci\n-chardev\nfile,id=diag,path='"$tmp/chain/job-diag.tgz"$'\n-device\nvirtserialport,chardev=diag,name='"$DIAG_PORT"
+    got=$(grep -B6 -x -- '-sandbox' "$tmp/chain/qemu.args" | grep -v -x -- '-sandbox' | sed -n '1,6p')
+    [ "$got" = "$want" ] || die "self-test: a job VM is not given the serial device, the chardev to the file on disk and the port named $DIAG_PORT (got: $(printf '%s' "$got" | tr '\n' ' ' | cut -c1-300))"
+    [ "$(stat -c %a "$tmp/chain/job-diag.tgz")" = 600 ] || die "self-test: the file a job VM writes its runner logs to is not mode 600 while the VM runs"
+    ! grep -qE 'virtio-serial|virtserialport|diag' "$tmp/chain/qemu.args.plain" || die "self-test: a VM that is not a job VM is given the port for runner logs"
+    echo "ci-jobvm: self-test: a job VM's QEMU has a second serial port writing to the file on disk, by name ($DIAG_PORT); a VM that is not a job VM has none"
     echo "ci-jobvm: self-test: the launch chains pass an explicit environment and no credential — the proxy [$(names "$tmp/chain/python3.env")], QEMU [$(names "$tmp/chain/qemu.env")]"
     # The command itself. A namespace that does not exist: should the refusal
     # ever be gone, nothing can start (no tunnel, no VM) — the check fails.

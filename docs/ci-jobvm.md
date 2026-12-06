@@ -32,6 +32,7 @@ What a job cannot do, by construction:
 | reach anything not on the allowlist | the only way out is `tools/ci-jobvm-egress.py` (QEMU `guestfwd`): HTTP CONNECT / absolute-URI proxy, host-name allowlist, every decision logged | `https://example.com` through the proxy: refused (403 over http, failed tunnel over https); `metadata.ftp-master.debian.org`: refused 44 times inside a build |
 | become root in the VM | the runner user is in no privileged group | `image verify`: `runner groups runner`, `sudo group 0` |
 | leave anything behind for the next job | layer and seed live in tmpfs and are deleted at exit; the one-time registration deregisters itself | after every job: 0 layers, 0 VMs, GitHub lists 0 runners |
+| carry the runner's own logs off the VM unchecked | a job VM's `_diag` leaves as **data**, through a second serial port, into a file the factory owns — after the one-time configuration is gone; kept only if it is gzip and tar, every entry under `_diag/`, at most 64 MB, without the configuration; never extracted | `--self-test`: the guest's own lines, rehearsed, send one archive the check takes and none over 64 MB; thirteen hand-made archives refused, each with its reason |
 | use IPv6 | `ipv6=off` on the NIC | `ipv6 global addresses: 0` |
 | get a name on the allowlist to mean an address on the site network | the proxy resolves first, keeps public addresses only, and connects to an address it checked | `localhost` / `127.0.0.1` deliberately allowlisted: refused, "resolves to no public address" |
 | leave the VM host by any way but the hub | the proxy, the VM and the factory's own GitHub calls run in a network namespace whose only route is a WireGuard tunnel to the hub; the tool refuses to start unless, from inside, the internet reports the hub's address | from the namespace: the internet reports the hub; the site LAN, the hub itself, and every other tunnel on it are unreachable; with a wrong expected address the tool refuses to run |
@@ -272,6 +273,35 @@ factory run only: `CI_JOBVM_ALLOWLIST=<file>`, a copy of the default list
 with the additions. The factory refuses a list that drops a default entry
 (an override may add, never remove), logs what was added, and uses the list
 for that run only.
+
+### A failed job: the runner's own logs
+
+A job VM's runner writes `_diag` logs under `/opt/actions-runner`. They do
+not die with the VM: after the runner has exited and the one-time
+configuration is gone, the guest tars `_diag`, writes it to a second serial
+port, and powers off. On the host it lands in
+
+    $CI_JOBVM_STORE/logs/<vm id>-diag.tgz     # /var/lib/ci-jobvm/store/logs by default
+
+and the factory's end-of-job line says what became of it (`runner logs kept`
+or `runner logs not kept — <why>`); `status` counts the kept against the
+unchecked (`tools/ci-jobvm.sh status --repo OWNER/REPO`).
+
+What is kept is checked first, and stays untrusted data:
+
+- gzip and tar, whole (stream, end blocks, every member), every entry under
+  `_diag/` and a plain file or a directory. The tool never extracts one:
+  `tar -tzf FILE` lists it before you extract it anywhere.
+- at most 64 MB on disk and 128 MB inflated. A `_diag` over 64 MB is **not
+  sent** (the console says its size). Nothing prunes old archives.
+- not one byte of the one-time configuration the VM ran with: refused when
+  it holds the registration value, or a credential decoded from it. A log
+  that echoes it re-encoded or split across lines is not recognised — read
+  an archive before pasting it into a ticket.
+
+A kept archive is `root:root`, mode 600. An unchecked one (`status`) is a VM
+still writing, or a factory that died before it judged the file: treat it
+with the same care, then delete it.
 
 ## 4. The hub end
 
@@ -525,8 +555,10 @@ registration, deny-by-default egress with a log.
   crates; and images built before 2026-12-06 have no
   package list and an unversioned `cargo_tools=` — `image verify` refuses
   those until they are rebuilt.
-- The runner's own `_diag` logs die with the VM; the serial console and
-  GitHub's job log are all that remains of a failed job.
+- A kept runner-log archive is read by nobody before it is kept (section 3,
+  "A failed job"): the search for the one-time configuration is a byte search
+  for the registration value and the credentials decoded from it — not for
+  one re-encoded or split across lines; and nothing prunes old archives.
 - Proxy log lines carry no VM identity (one proxy per factory run).
 - The allowlist entry `productionresultssa*.blob.core.windows.net` names a
   namespace anyone may create a storage account in (review; not verified).
