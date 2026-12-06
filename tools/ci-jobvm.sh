@@ -246,7 +246,9 @@ SHELL_RUNS=$STORE/run     # `shell`: where a local-mode VM's layer lives — on 
 SHELL_TARBALL=checkout.tar # `shell`: the checkout, as one file on the seed disc
 BOOT_TIMEOUT=120          # `shell`: a VM that has not reached its start-up script by then is ended
 CONSOLE_SEEN=0            # `shell`: console lines already streamed
-CONSOLE_ON=               # `shell`: set once the guest's first CI_JOBVM: line was seen
+CONSOLE_ON=''             # `shell`: set once the guest's first CI_JOBVM: line was seen
+CONSOLE_STOP=''           # `shell`: a command's exit line — the console is shown up to it
+CONSOLE_DONE=''           # `shell`: set once that line was shown
 
 VM_PATH=${CI_JOBVM_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
 
@@ -613,11 +615,16 @@ cd "$work"
 # the kernel's own messages would land between the command's lines
 dmesg -n 1 2>/dev/null || true
 echo "CI_JOBVM: command starts — as runner, in $work, through the egress proxy"
-runuser -u runner -- env HOME=/home/runner USER=runner LOGNAME=runner PWD="$work" \
+# stdout and stderr through a pipe: the command sees what a job's step sees,
+# not the console terminal (no colour, no progress lines rolled back on it)
+( runuser -u runner -- env HOME=/home/runner USER=runner LOGNAME=runner PWD="$work" TERM=dumb \
     PATH="/home/runner/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     https_proxy="$https_proxy" http_proxy="$http_proxy" HTTPS_PROXY="$HTTPS_PROXY" HTTP_PROXY="$HTTP_PROXY" no_proxy="$no_proxy" NO_PROXY="$NO_PROXY" \
     "$@"
-rc=$?
+  echo $? >/run/ci-jobvm-shell.rc ) 2>&1 | cat
+rc=$(cat /run/ci-jobvm-shell.rc 2>/dev/null) || rc=125
+case "$rc" in ''|*[!0-9]*) rc=125 ;; esac
+rm -f /run/ci-jobvm-shell.rc
 echo
 echo "CI_JOBVM_SHELL: exit $rc"
 systemctl poweroff
@@ -1355,6 +1362,7 @@ shell_console() {
     # every command's output (a VM that never got there: cmd_shell prints the
     # last lines of its console).
     local total from was_on=${CONSOLE_ON:-0}
+    [ -z "${CONSOLE_DONE:-}" ] || return 0
     [ -f "$1/serial.log" ] || return 0
     total=$(wc -l < "$1/serial.log")
     [ "$total" -gt "$CONSOLE_SEEN" ] || return 0
@@ -1364,7 +1372,11 @@ shell_console() {
         { sed -n "1,${total}p" "$1/serial.log" | grep -a 'CI_JOBVM' >/dev/null; } && CONSOLE_ON=1
         [ -n "$CONSOLE_ON" ] || return 0
     fi
-    sed -n "${from},${total}p" "$1/serial.log" | sed 's/\r$//' | awk -v on="$was_on" '!on && /CI_JOBVM/ { on = 1 } on' || true
+    sed -n "${from},${total}p" "$1/serial.log" | sed 's/\r$//' \
+        | awk -v on="$was_on" -v stop="${CONSOLE_STOP:-}" '!on && /CI_JOBVM/ { on = 1 } on { print } stop != "" && index($0, stop) == 1 { exit }' || true
+    # CONSOLE_STOP (the command's exit line): what the VM prints after it is
+    # its own shutting down — not shown, but still waited for.
+    if [ -n "${CONSOLE_STOP:-}" ] && { sed -n "1,${total}p" "$1/serial.log" | grep -a -c -E "$CONSOLE_STOP" >/dev/null; }; then CONSOLE_DONE=1; fi
 }
 
 wait_shell_vm() {
@@ -1375,7 +1387,7 @@ wait_shell_vm() {
     # has not exited 30 s later (SHELL_ENDED says why).
     local dir=$1 pid=$QEMU_PID start now stop_at=0 reason=
     start=$(date +%s)
-    CONSOLE_SEEN=0 CONSOLE_ON=
+    CONSOLE_SEEN=0 CONSOLE_ON='' CONSOLE_DONE=''
     while kill -0 "$pid" 2>/dev/null; do
         [ -n "${2:-}" ] || shell_console "$dir"
         now=$(date +%s)
@@ -1450,6 +1462,8 @@ cmd_shell() {
     note "local mode, the $PROFILE image (built $(man_get "${img%.qcow2}.manifest" built | sed 's/^$/unknown/')), ${SMP} vCPU / ${MEM} MB; $n entries of $dir_abs copied in — nothing comes back; layer on disk: $dir"
     note "egress: the job's boundary ($ALLOWLIST); the VM ends after ${MAX_LIFETIME} s at most$( [ "$mode" = shell ] && printf ' — or earlier: Ctrl-C ends it, and leaving the shell makes it power off')"
     start_vm "$dir" "$port" "" "$tty"
+    # the console up to the command's exit line; the VM's own shutting down is not shown
+    CONSOLE_STOP=''; [ "$mode" != command ] || CONSOLE_STOP='CI_JOBVM_SHELL: exit '
     wait_shell_vm "$dir" "$tty"
     code=125
     if [ "$mode" = command ]; then
@@ -2518,13 +2532,16 @@ VLOG
             || die "self-test: the local-mode guest script ($f) speaks of the runner or of a one-time configuration: $(grep -iE 'jit|run[.]sh|actions-runner|Runner[.]Listener|registration' "$sl/$f" | sed -n '1{=;p;}' | tr '\n' ' ' | cut -c1-140)"
     done
     l_of() { grep -n -- "$2" "$sl/$1" | sed -n '1{s/:.*//;p;}' || true; }      # --self-test only: the line a pattern is on
-    l_tar=$(l_of cmd 'tar --no-same-owner -xf'); l_set=$(l_of cmd '^set --'); l_run=$(l_of cmd '^runuser -u runner --')
+    l_tar=$(l_of cmd 'tar --no-same-owner -xf'); l_set=$(l_of cmd '^set --'); l_run=$(l_of cmd 'runuser -u runner --')
     l_rc=$(l_of cmd '^echo "CI_JOBVM_SHELL: exit'); l_off=$(l_of cmd '^systemctl poweroff')
     { [ -n "$l_tar" ] && [ -n "$l_set" ] && [ -n "$l_run" ] && [ -n "$l_rc" ] && [ -n "$l_off" ] \
         && [ "$l_set" -lt "$l_run" ] && [ "$l_tar" -lt "$l_run" ] && [ "$l_run" -lt "$l_rc" ] && [ "$l_rc" -lt "$l_off" ]; } \
         || die "self-test: the command's guest script does not unpack the checkout before the command, run it as runner, say its status, and power off — in that order (lines: tar $l_tar, set $l_set, run $l_run, exit $l_rc, poweroff $l_off)"
     grep -qxF "set -- 'cargo' 'test'" "$sl/cmd" || die "self-test: the command's words are not in the guest script as they were given"
     grep -qF 'runuser -u runner -- env HOME=/home/runner USER=runner LOGNAME=runner PWD="$work"' "$sl/cmd" || die "self-test: the command does not run as runner, in the work directory"
+    grep -qF ') 2>&1 | cat' "$sl/cmd" || die "self-test: the command's output does not go through a pipe — it would be given the console terminal to write to"
+    l_rcw=$(l_of cmd '^  echo \$? >/run/ci-jobvm-shell[.]rc')
+    { [ -n "$l_rcw" ] && [ "$l_run" -lt "$l_rcw" ] && [ "$l_rcw" -lt "$l_rc" ]; } || die "self-test: the status the guest reports is not taken from the command itself (lines: run $l_run, rc $l_rcw, exit $l_rc)"
     for v in https_proxy http_proxy HTTPS_PROXY HTTP_PROXY no_proxy NO_PROXY; do
         grep -qF "$v=\"\$$v\"" "$sl/cmd" || die "self-test: the command's guest script does not hand $v to the command"
     done
@@ -2551,7 +2568,7 @@ VLOG
         rm -rf "$2"; mkdir -p "$2/seed" "$2/work"
         cp "$sl/checkout.tar" "$2/seed/$SHELL_TARBALL"
         sed -e "s#exec >/dev/console 2>&1#exec >$2/out 2>\&1#" -e "s#/home/runner/work#$2/work#g" -e "s#/run/ci-jobvm-seed#$2/seed#g" \
-            -e "s#/etc/systemd#$2/etc/systemd#g" -e "s#/etc/profile.d#$2/etc/profile.d#g" "$1" > "$2/run"
+            -e "s#/etc/systemd#$2/etc/systemd#g" -e "s#/etc/profile.d#$2/etc/profile.d#g" -e "s#/run/ci-jobvm-shell[.]rc#$2/rc#g" "$1" > "$2/run"
         PATH="$stubl:$PATH" sh "$2/run" </dev/null || true
     }
     guest_script_shell 3128 command sh -c 'cat modified.txt; pwd; echo "proxy $https_proxy"; test ! -e ignored.txt && test ! -e target/out.o && echo no-ignored; exit 3' 'arg with space' > "$sl/cmd.run"
@@ -2586,6 +2603,33 @@ VLOG
     rc=0; out=$(shell_exit_code "$sl/c3" 2>"$sl/c3.err") || rc=$?
     { [ "$rc" = 1 ] && [ -z "$out" ]; } || die "self-test: an empty console gives a status (rc=$rc: $out)"
     echo "ci-jobvm: self-test: the host exits with the status the console reports — and refuses an absent, malformed or impossible one"
+    # The console on the host's stdout: whole lines, without the CR, each
+    # once, from the guest's first line on — and, for a command, nothing
+    # after its exit line.
+    mkdir -p "$sl/cons" "$sl/cons2"
+    printf 'kernel line\r\nkernel line 2\r\nCI_JOBVM: boot complete\r\nout 1\r\nCI_JOBVM_SHELL: exit 4\r\nshutting down\r\n' > "$sl/cons/serial.log"
+    CONSOLE_SEEN=0 CONSOLE_ON='' CONSOLE_DONE='' CONSOLE_STOP='CI_JOBVM_SHELL: exit '
+    # (called in this shell, its output to a file: what it remembers it keeps in CONSOLE_*, and a $(…) would be another shell)
+    shell_console "$sl/cons" > "$sl/cons.out1"
+    printf 'later\r\n' >> "$sl/cons/serial.log"
+    shell_console "$sl/cons" > "$sl/cons.out2"
+    { [ "$(cat "$sl/cons.out1")" = "$(printf 'CI_JOBVM: boot complete\nout 1\nCI_JOBVM_SHELL: exit 4')" ] && [ ! -s "$sl/cons.out2" ]; } \
+        || die "self-test: the console is not shown from the guest's first line to the command's exit line, and not past it (got: $(cat "$sl/cons.out1" "$sl/cons.out2" | tr '\n' '|'))"
+    : > "$sl/cons2/serial.log"
+    CONSOLE_SEEN=0 CONSOLE_ON='' CONSOLE_DONE='' CONSOLE_STOP=''
+    take() { shell_console "$sl/cons2" > "$sl/cons2.out"; a=$(cat "$sl/cons2.out"); }     # in this shell, likewise
+    take
+    [ -z "$a" ] || die "self-test: an empty console prints something"
+    printf 'kernel\r\n' >> "$sl/cons2/serial.log"
+    take
+    [ -z "$a" ] || die "self-test: the kernel's boot log is shown"
+    printf 'CI_JOBVM: one\r\npartial' >> "$sl/cons2/serial.log"
+    take
+    [ "$a" = 'CI_JOBVM: one' ] || die "self-test: a line the guest has not finished is shown (got: $(printf '%s' "$a" | tr '\n' '|'))"
+    printf ' line\r\nCI_JOBVM: two\r\n' >> "$sl/cons2/serial.log"
+    take
+    [ "$a" = "$(printf 'partial line\nCI_JOBVM: two')" ] || die "self-test: a finished line is not shown once, whole, without its CR (got: $(printf '%s' "$a" | tr '\n' '|'))"
+    echo "ci-jobvm: self-test: the console is shown whole-line by whole-line, without the serial CR, each line once, from the guest's first line — and a command's up to its exit line"
     # The layer is on the disk, under the store, and goes with the VM; nothing
     # in local mode talks to GitHub; the namespace and the tunnel gate it like
     # every other command that boots a VM. (Read from the source: running it
