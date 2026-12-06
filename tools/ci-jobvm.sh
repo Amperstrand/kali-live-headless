@@ -38,6 +38,7 @@
 #                      [--disk-gb N] [--idle-timeout S] [--job-timeout S]
 #   tools/ci-jobvm.sh status --repo OWNER/NAME
 #   tools/ci-jobvm.sh clean [--repo OWNER/NAME]
+#   tools/ci-jobvm.sh fuzz [SECONDS] [--seed N] [--min-cases N]
 #   tools/ci-jobvm.sh --self-test
 #
 #   install        once, as root: the system user that runs the proxy and the
@@ -84,9 +85,17 @@
 #   status    job-VM runners GitHub still knows for the repository.
 #   clean     delete leftover layers (none may be running) and deregister
 #             job-VM runners GitHub still lists.
-#   --self-test  no root, no VM: the egress proxy's own self-test, the guest
-#             scripts parse, a seed ISO is built and listed, a layer carries
-#             its backing file.
+#   fuzz      the egress proxy's randomised test, on this tree's proxy: no
+#             root, no network, no VM. Random requests, in random fragments,
+#             through the real proxy with a stub origin and a stub resolver;
+#             eight invariants against a reference parser and a tripwire on
+#             every socket. SECONDS (default 20) and at least --min-cases
+#             cases (default 200000), whichever is longer. One line, 0 when
+#             every case kept every invariant; the first case that breaks one
+#             is printed with its seed and number, 1.
+#   --self-test  no root, no VM: the egress proxy's own self-test and a short
+#             fuzz, the guest scripts parse, a seed ISO is built and listed,
+#             a layer carries its backing file.
 #
 #   --image   golden image; default $CI_JOBVM_STORE/golden.qcow2 (the newest
 #               build). dry-run also accepts the bare Debian cloud base.
@@ -97,6 +106,8 @@
 #   --session-label L   the run's session label: ci- and 8 lower-case hex
 #               digits, anything else is refused. (run only.)
 #   --smp/--mem/--disk-gb   VM size; defaults 4 vCPU / 4096 MB / 24 GB.
+#   --seed N, --min-cases N   the fuzz's seed (default 1) and fewest cases
+#               (default 200000). (fuzz only.)
 #
 # Environment (defaults):
 #   CI_JOBVM_STORE    /var/lib/ci-jobvm/store   base/, golden*.qcow2, logs/
@@ -164,6 +175,9 @@ MEM=4096
 DISK_GB=24
 JOBS=1
 IDLE_TIMEOUT=1800
+FUZZ_SECS=20
+FUZZ_SEED=1
+FUZZ_MIN=200000
 JOB_TIMEOUT=10800
 REPO_SLUG=
 EXTRA_LABELS=()
@@ -859,6 +873,7 @@ cmd_self_test() {
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
     python3 "$HERE/ci-jobvm-egress.py" --self-test
+    python3 "$HERE/ci-jobvm-egress.py" --fuzz 0.2 --seed 7 --min-cases 5000
     python3 - "$HERE/ci-jobvm-egress.py" "$ALLOWLIST" <<'PY'
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("egress", sys.argv[1])
@@ -1770,6 +1785,13 @@ cmd_image_info() {
     fi
 }
 
+cmd_fuzz() {
+    # The proxy's randomised test, on this tree's proxy: the line and the exit
+    # code are the proxy's own.
+    need_cmds python3
+    exec python3 "$HERE/ci-jobvm-egress.py" --fuzz "$FUZZ_SECS" --seed "$FUZZ_SEED" --min-cases "$FUZZ_MIN"
+}
+
 # --- argument parsing ----------------------------------------------------------
 
 cmd=${1:-}
@@ -1778,7 +1800,7 @@ shift
 case "$cmd" in
     -h|--help) usage ;;
     --self-test) cmd_self_test; exit $? ;;
-    dry-run|run|status|clean|install|net-up|net-down|net-status|net-pin) ;;
+    dry-run|run|status|clean|install|net-up|net-down|net-status|net-pin|fuzz) ;;
     image)
         IMAGE_CMD=${1:-}
         [ -n "$IMAGE_CMD" ] || usage
@@ -1804,6 +1826,11 @@ while [ $# -gt 0 ]; do
         --idle-timeout) IDLE_TIMEOUT=${2:?}; shift 2 ;;
         --job-timeout) JOB_TIMEOUT=${2:?}; shift 2 ;;
         --profile) PROFILE_FILE=${2:?}; shift 2 ;;
+        --seed) FUZZ_SEED=${2:?}; shift 2 ;;
+        --min-cases) FUZZ_MIN=${2:?}; shift 2 ;;
+        [0-9]*)
+            [ "$cmd" = fuzz ] || { printf 'ci-jobvm: unknown option for %s: %s\n\n' "$cmd" "$1" >&2; usage; }
+            FUZZ_SECS=$1; shift ;;
         *) printf 'ci-jobvm: unknown option for %s: %s\n\n' "$cmd" "$1" >&2; usage ;;
     esac
 done
@@ -1841,6 +1868,7 @@ case "$cmd" in
     run) cmd_run ;;
     status) cmd_status ;;
     clean) cmd_clean ;;
+    fuzz) cmd_fuzz ;;
     image-base)
         need_cmds curl sha512sum
         ensure_base ;;

@@ -46,7 +46,7 @@ factory's registration token is whatever `gh` is logged in as.
 
 | File | Role |
 |---|---|
-| `tools/ci-jobvm.sh` | the factory: `image base`, `image build`, `image verify`, `image info`, `image script`, `dry-run`, `run`, `status`, `clean`, `net-*`, `--self-test` |
+| `tools/ci-jobvm.sh` | the factory: `image base`, `image build`, `image verify`, `image info`, `image script`, `dry-run`, `run`, `status`, `clean`, `net-*`, `fuzz`, `--self-test` |
 | `tools/ci-jobvm-egress.py` | the egress proxy (Python 3, standard library only) |
 | `tools/ci-jobvm-allow.list` | the default allowlist: GitHub's documented hosts, Debian, Rust |
 | `tools/ci-jobvm-profiles/<project>.sh` | what a project's job VM needs: feature flags and the dependencies it adds. `core.sh` is the shared core; every other is a layer on it |
@@ -143,6 +143,7 @@ tools/ci-jobvm.sh install                                  # once: VM user, prox
 tools/ci-jobvm.sh net-up                                   # per boot, BY HAND: the CI tunnel
 tools/ci-jobvm.sh net-status                               # handshake + the address the internet sees
 tools/ci-jobvm.sh --self-test                              # no root, no VM
+tools/ci-jobvm.sh fuzz                                     # the proxy, randomised: no root, no VM
 tools/ci-jobvm.sh image base                               # once: download + verify the base
 tools/ci-jobvm.sh image build --profile tools/ci-jobvm-profiles/core.sh        # once: the core
 tools/ci-jobvm.sh image build --profile tools/ci-jobvm-profiles/micronuts.sh    # per project: a layer on it
@@ -286,6 +287,35 @@ addresses — was already refused by the allowlist's label-boundary match,
 and is now part of `--self-test`. One gap it exposed: the standard library
 calls the NAT64 translation prefixes globally reachable; they are excluded
 from candidates explicitly now.
+
+**A request line is three fields, and nothing else** (2026-12-06). A host
+written `evil.example\x00.github.com` passed the allowlist as a subdomain of
+github.com while the resolver, reading a C string, saw only evil.example: a
+host is now only a strict name or a strict address, refused by the parser
+before anyone is asked. The same parser took NUL, VT, NBSP and a bare CR for
+separators (`str.split()`) and served whatever they separated, and a request
+line ended by a bare LF lost its first header — the `Host`. A request is now
+exactly what RFC 9110 says: a method that is a token, a target, a version,
+one space between them and no control character anywhere. Real clients send
+that (the dry run's curl, through the stricter parser: VERDICT PASS); a
+client that sends anything else is refused with a 400.
+
+**`tools/ci-jobvm.sh fuzz`** is the proxy's randomised test: random requests,
+in random fragments, through the real proxy with a stub origin and a stub
+resolver, checked against eight invariants and a reference parser written
+independently of the code under test — the parser serves only what the
+reference serves; the head ends at the first blank line and loses nothing;
+the handler never raises; the origin receives bytes only after an ALLOW, and
+exactly what the reference says; ALLOW and the resolver are only for
+destinations the allowlist accepts; the log carries no control character;
+nothing is connected to but the stub (a tripwire on every socket call); a
+well-formed allowlisted request is served. Seeded (`--seed`), so a failure
+replays case for case; `--self-test` runs a short one on every change. It
+found the separator defect at case 11. It is checked like the code: eight
+scratch copies of the proxy, one invariant broken in each, are each caught by
+that invariant (and one thing it cannot catch: `printable()` made the
+identity — since the strict parser no control character can reach a log
+field, so that filter is defence in depth without a reachable input).
 
 QEMU runs with a seccomp filter on its system calls, with memory merging
 switched off and guest memory kept out of core dumps (2026-12-05; the
