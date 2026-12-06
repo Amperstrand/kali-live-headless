@@ -60,13 +60,17 @@ A **profile** is what a project declares about its job VM — nothing more:
 PROFILE_NAME=tollgate-s3-rs
 PROFILE_LAYER=project
 PROFILE_FEATURES="rust pcsclite cargo-tools"      # feature flags
-PROFILE_CARGO_INSTALL="cargo-deny cargo-audit"    # a dependency the project adds
-```
+ PROFILE_CARGO_INSTALL="cargo-deny@0.22.3 cargo-audit@0.23.0"    # a dependency the project adds, at an exact version
+ ```
 
-Features are defined once, in the tool (`rust`, `cargo-tools`, `pcsclite`,
-`crates-cache`); an unknown name is refused. Versions are declared only
-where a project differs from the fleet: an empty `PROFILE_RUST_TOOLCHAIN`
-means the core's; an exact version means this project's own, installed in
+ Features are defined once, in the tool (`rust`, `cargo-tools`, `pcsclite`,
+ `crates-cache`); an unknown name is refused. A cargo tool is `name@X.Y.Z` —
+ the crate, and the exact version built into the image — and nothing else: a
+ bare name, `@latest` or `@1.2` is refused when the profile is loaded. The
+ build runs `cargo install --locked --version X.Y.Z name`, and `image verify`
+ holds the image to that version, exactly. Versions are declared only
+ where a project differs from the fleet: an empty `PROFILE_RUST_TOOLCHAIN`
+ means the core's; an exact version means this project's own, installed in
 its layer beside the core's and made the default — so a job needs no
 network for it. `PROFILE_RUST_EXTRA_TOOLCHAINS` adds more;
 `PROFILE_RUST_COMPONENTS` and `_TARGETS` add to the core's.
@@ -98,13 +102,29 @@ Builds run in a build VM with the same restricted network as a job VM.
 guest runs — for reading and for `sh -n`. `--self-test` parses every
 shipped profile's script under dash, and checks that a project layer
 holds only its difference from the core and runs only on the core it was
-built on. A manifest next to each image records every input and the
-image's own SHA-256.
+built on. A manifest next to each image records every input, the
+image's own SHA-256, and what the image contains — as the build VM itself
+reported it:
+
+| field | what it says |
+|---|---|
+| `packages_file`, `packages_sha256` | the installed set as the build VM printed it before its cleanup: every installed package `name=version`, sorted; the file lies beside the image as `golden-<profile>.packages` |
+| `cargo_tools` | each cargo tool as `name@X.Y.Z` — the version `image verify` holds the image to |
+| `project_cache_commit` | the commit the crates-cache clone resolved to (a branch name moves; a commit does not); empty when there is no cache or it was not filled |
+
+The build VM prints its package list on the serial console (gzipped and
+base64, lines of at most 200 characters, preceded by the list's sha256 and
+line count). The host reads it back from the build log and refuses a list
+that is empty, truncated, or does not hash and count to what the VM said it
+sent — such a build yields no image and no manifest. The manifest is written
+whole or not at all: every value is read first, and the file appears by one
+rename, so `run` never finds half of one.
 
 Every build ends with `image verify`: the captured image is booted the way
 a job boots it (layer in tmpfs, no network at all) and checked against
 its own manifest — the runner's listener starts; the toolchain,
-components, targets and tools are there; the runner user has no sudo.
+components, targets and tools are there, each cargo tool at exactly the
+version the manifest names; the runner user has no sudo.
 That check is the gate, and it has earned it: the first core built this
 way was refused for lacking the components and target it claimed (a
 quoting slip that installed a bare toolchain).
@@ -143,8 +163,10 @@ stay on the allowlist on purpose: some jobs install a nightly themselves —
 `cdk-walletd`'s mipsel leg builds `std` from source with one. The check is a
 step a workflow calls, not a wall: a workflow that omits it has no guard.
 
-The listener check *inside the build VM* is informational. It aborted in
-the five builds made with the old script; with the current one it
+The listener check *inside the build VM* is informational, and only the
+core's build script makes it — so the note is a core build's; a project
+layer's build has no such line to be noted for. It aborted in the
+five builds made with the old script; with the current one it
 answers — and the old form also answers on every fresh boot since. So the
 cause was never the command, but something about those build VMs; it has
 not been identified.
@@ -196,7 +218,7 @@ tools/ci-jobvm.sh image build --profile tools/ci-jobvm-profiles/core.sh        #
 tools/ci-jobvm.sh image build --profile tools/ci-jobvm-profiles/micronuts.sh    # per project: a layer on it
 tools/ci-jobvm.sh image script --profile tools/ci-jobvm-profiles/micronuts.sh   # what its build VM runs
 tools/ci-jobvm.sh image verify                              # boot the captured image and check it
-tools/ci-jobvm.sh dry-run                                   # probe a job VM's isolation, no GitHub
+tools/ci-jobvm.sh dry-run                                   # probe a job VM's isolation, no GitHub; rehearse the package export
 tools/ci-jobvm.sh run --repo Amperstrand/micronuts --jobs 1  # BY HAND: starts a session, prints its label
 tools/ci-jobvm.sh status --repo Amperstrand/micronuts
 tools/ci-jobvm.sh clean --repo Amperstrand/micronuts        # after a crash
@@ -223,6 +245,20 @@ not match these VMs: its jobs wait. Every VM of the run carries the same
 label; when the factory is stopped the label names no runner. There is no
 option to run without one, and a malformed `--session-label` is refused
 before anything else happens.
+
+The factory stops by itself: `--max-lifetime S` (default 14400 = 4
+hours) is a whole number of seconds, at least 60 — anything else is refused
+before anything else happens. Once it has elapsed no new VM is started and
+no one-time configuration is minted; an idle VM is removed at once, a VM
+that is running a job may finish it; then the factory tears down,
+deregisters and exits 0, saying why — the same teardown a SIGTERM starts.
+Without it a run nobody dispatches to would replace its idle VM — and mint
+a configuration — for as long as the terminal stays open.
+
+`dry-run` also rehearses what an image build does with the package list:
+the guest prints it on the serial console, the host reads it back whole,
+and the verdict fails if it does not. Every dry run so proves the path an
+image build depends on, without a build.
 
 `dry-run`, `run` and `image build` re-execute themselves inside the
 namespace and refuse to start without it — and refuse again unless, from
@@ -477,8 +513,18 @@ registration, deny-by-default egress with a log.
   before 2026-12-06 have neither the record nor the script — on them it
   exits 1 ("does not record the toolchain"), so rebuild the core and its
   layers before a lane workflow gains that step.
-- The manifest is not yet every input: `cargo install` pins no `--version`,
-  apt versions are not recorded, and the crates cache follows a branch name.
+- Built 2026-12-06: the manifest records what the image contains — the
+  installed package list (`golden-<profile>.packages`, by sha256), each
+  cargo tool by exact version, the commit the crates cache was filled from
+  (section 2); `run` stops by itself after `--max-lifetime`. Still open:
+  `image verify` does not compare the booted image's package set with the
+  recorded list (the list is what the build VM printed before its cleanup,
+  not a measurement of the captured image) and `image info` does not show
+  it; what a cache holds follows from the repository's lock file, and
+  `project_cache_commit` names the commit the cache was filled at, not the
+  crates; and images built before 2026-12-06 have no
+  package list and an unversioned `cargo_tools=` — `image verify` refuses
+  those until they are rebuilt.
 - The runner's own `_diag` logs die with the VM; the serial console and
   GitHub's job log are all that remains of a failed job.
 - Proxy log lines carry no VM identity (one proxy per factory run).
