@@ -636,8 +636,17 @@ SHELL
     else
         # The login shell is started by the getty, not by this script: the
         # proxy is written into it as values, here and now.
-        local term=${3:-linux} proxy=http://$PROXY_IN_VM:$1
+        # $4 = the host terminal's size, "rows cols", if known: the serial
+        # line does not carry it over, and a shell on a 24x80 screen that is
+        # not there misdraws. A later resize of the host terminal does not
+        # reach the guest (stty inside it does).
+        local term=${3:-linux} proxy=http://$PROXY_IN_VM:$1 size='' stty_line=
         case "$term" in *[!A-Za-z0-9._-]*|'') term=linux ;; esac    # a plain terminfo name, or the console's own
+        size=${4:-}
+        case "$size" in
+            ''|*[!0-9\ ]*) ;;                                       # not known, or not a size: nothing to set
+            *) set -- $size; [ $# -eq 2 ] && [ $1 -gt 0 ] && [ $2 -gt 0 ] && stty_line="stty rows $1 cols $2 2>/dev/null" ;;
+        esac
         cat <<SHELL
 # the shell: runner logged in on the serial console, in the work directory.
 # The system's own getty is out of the way (masked, stopped); the login is a
@@ -656,6 +665,7 @@ cat > /etc/profile.d/ci-jobvm-shell.sh <<EOF
 export PATH="/home/runner/.cargo/bin:\$PATH"
 export https_proxy="$proxy" http_proxy="$proxy" HTTPS_PROXY="$proxy" HTTP_PROXY="$proxy" no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost
 cd /home/runner/work
+${stty_line}
 EOF
 systemctl mask serial-getty@ttyS0.service 2>/dev/null || true
 systemctl stop serial-getty@ttyS0.service 2>/dev/null || true
@@ -1473,7 +1483,7 @@ cmd_shell() {
     if [ "$mode" = command ]; then
         guest_script_shell "$port" command "${SHELL_CMD[@]}" > "$dir/user-data"
     else
-        guest_script_shell "$port" shell "${TERM:-linux}" > "$dir/user-data"
+        guest_script_shell "$port" shell "${TERM:-linux}" "$(stty size </dev/tty 2>/dev/null || true)" > "$dir/user-data"
     fi
     make_seed "$dir"
     prepare_allowlist
@@ -2579,6 +2589,13 @@ VLOG
         || die "self-test: the shell's guest script does not put the system's getty out of the way, offer the login, and power the VM off once it is left (lines: mask $l_mask, getty $l_g, poweroff $l_po)"
     ! grep -qE '^(ExecStart|ExecStopPost|Restart)=' "$sl/sh" || die "self-test: the shell's login is wired into the getty's unit — a drop-in there ended the VM before the shell came up, or kept agetty from its console (seen in real runs, 2026-12-06)"
     grep -qF 'cd /home/runner/work' "$sl/sh" || die "self-test: the shell does not start in the work directory"
+    ! grep -qE '^stty ' "$sl/sh" || die "self-test: the shell sets a terminal size it was not given"
+    guest_script_shell 3128 shell xterm-256color "40 120" > "$sl/sh40"
+    grep -qxF 'stty rows 40 cols 120 2>/dev/null' "$sl/sh40" || die "self-test: the shell is not given the host terminal's size"
+    for bad in "0 120" "40 0" "40" "40 120 9" "40;120" "a b" "40 -1"; do
+        guest_script_shell 3128 shell xterm-256color "$bad" > "$sl/shbad"
+        ! grep -qE '^stty ' "$sl/shbad" || die "self-test: a terminal size '$bad' was taken for one"
+    done
     grep -qF 'export https_proxy="http://10.0.2.100:3128"' "$sl/sh" || die "self-test: the shell's login does not get the job's proxy"
     { [ "$(l_of sh 'tar --no-same-owner -xf')" -lt "$(l_of sh '^agetty=/usr/sbin/agetty')" ]; } || die "self-test: the shell's guest script offers the shell before the checkout is unpacked"
     echo "ci-jobvm: self-test: the local-mode guest scripts parse under $(readlink -f /bin/sh), with no runner and no one-time configuration; the checkout is unpacked before the command runs, before its status is said, before the VM powers off"
