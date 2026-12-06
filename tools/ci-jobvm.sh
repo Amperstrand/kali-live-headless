@@ -36,6 +36,7 @@
 #   tools/ci-jobvm.sh run --repo OWNER/NAME [--session-label L] [--jobs N]
 #                      [--label L]... [--image IMAGE] [--smp N] [--mem MB]
 #                      [--disk-gb N] [--idle-timeout S] [--job-timeout S]
+#                      [--max-lifetime S]
 #   tools/ci-jobvm.sh status --repo OWNER/NAME
 #   tools/ci-jobvm.sh clean [--repo OWNER/NAME]
 #   tools/ci-jobvm.sh fuzz [SECONDS] [--seed N] [--min-cases N]
@@ -81,7 +82,10 @@
 #             carries a one-time session label (ci- and 8 hex digits: given
 #             with --session-label, else made here) and the factory prints it
 #             before the first VM boots: dispatch the lane workflow with it
-#             as the input 'lane'. No run without one.
+#             as the input 'lane'. No run without one. The factory stops by
+#             itself after --max-lifetime (default 4 hours): a run nobody
+#             dispatches to would otherwise replace its idle VM — and mint a
+#             one-time configuration — forever.
 #   status    job-VM runners GitHub still knows for the repository.
 #   clean     delete leftover layers (none may be running) and deregister
 #             job-VM runners GitHub still lists.
@@ -106,6 +110,12 @@
 #               runs-on: [self-hosted, Linux, X64, ci-jobvm, <session label>]
 #   --session-label L   the run's session label: ci- and 8 lower-case hex
 #               digits, anything else is refused. (run only.)
+#   --max-lifetime S   how long the factory may run: a whole number of
+#               seconds, at least 60 (default 14400 = 4 hours). Once it has
+#               elapsed no new VM is started and no one-time configuration is
+#               minted: an idle VM is removed at once, a VM that is running
+#               a job may finish it; then the factory tears down, deregisters,
+#               says why and exits 0 — the same teardown a SIGTERM starts. (run only.)
 #   --smp/--mem/--disk-gb   VM size; defaults 4 vCPU / 4096 MB / 24 GB.
 #   --seed N, --min-cases N   the fuzz's seed (default 1) and fewest cases
 #               (default 200000). (fuzz only.)
@@ -180,6 +190,12 @@ FUZZ_SECS=20
 FUZZ_SEED=1
 FUZZ_MIN=200000
 JOB_TIMEOUT=10800
+MAX_LIFETIME=14400              # `run`: the factory stops by itself after this (seconds)
+FACTORY_STARTED=                # when `run` began (epoch seconds); empty where there is no factory
+FACTORY_STOP=                   # why the factory starts no further VM; empty while it may
+LIFETIME_REASON=
+PACKAGES_SHA256=                # the installed package list of the image just built
+CACHE_COMMIT=                   # what the crates-cache clone of that build resolved to
 REPO_SLUG=
 EXTRA_LABELS=()
 SESSION_LABEL=                # empty until `run` resolves it (given, or made)
@@ -426,6 +442,9 @@ p deny-direct-github --noproxy '*' https://github.com/
 p deny-direct-host --noproxy '*' http://$2/
 p deny-direct-github6 --noproxy '*' -6 https://github.com/
 echo "CI_JOBVM: ipv6 global addresses: \$(ip -6 addr show scope global | grep -c inet6)"
+DRY
+    guest_package_export                 # rehearsed on every dry run (the verdict reads it back)
+    cat <<DRY
 echo "CI_JOBVM: DRY DONE"
 systemctl poweroff
 DRY
@@ -504,11 +523,24 @@ start_vm() {
     echo "$QEMU_PID" > "$1/qemu.pid"
 }
 
+factory_lifetime_over() {
+    # $1 = now (epoch seconds). Has the factory's maximum lifetime elapsed?
+    # Status 0 and LIFETIME_REASON says so; status 1 while it may go on — and
+    # always when there is no factory (a build, the dry run: one VM, bounded
+    # by their own watchdog).
+    LIFETIME_REASON=
+    [ -n "${FACTORY_STARTED:-}" ] || return 1
+    [ $(( $1 - FACTORY_STARTED )) -ge "$MAX_LIFETIME" ] || return 1
+    LIFETIME_REASON="the factory's maximum lifetime has elapsed ($MAX_LIFETIME s)"
+}
+
 wait_vm() {
     # $1 = job dir. Echo the milestones; return when QEMU has exited. A VM that
     # overstays (no job within the idle timeout, or past its watchdog) is
-    # terminated, and killed if it has not exited 30 s later.
-    local dir=$1 pid=$QEMU_PID start now total seen=0
+    # terminated, and killed if it has not exited 30 s later. The factory's
+    # maximum lifetime ends an idle VM the same way; a VM that is running a
+    # job is left to finish it (FACTORY_STOP then says why no VM follows).
+    local dir=$1 pid=$QEMU_PID start now total seen=0 running
     local watchdog=${VM_WATCHDOG:-$JOB_TIMEOUT} stop_at=0 reason=
     start=$(date +%s)
     while kill -0 "$pid" 2>/dev/null; do
@@ -516,18 +548,33 @@ wait_vm() {
         # another user, in the background): not there yet simply means nothing
         [ -f "$dir/serial.log" ] && total=$(wc -l < "$dir/serial.log") || total=0
         if [ "$total" -gt "$seen" ]; then
+            # The package list's bulk is not echoed — its sha256 and count
+            # line is (the host reads the whole list from the log). A serial
+            # line ends in \r: grep's \r is the letter r, hence $'…'.
             sed -n "$((seen + 1)),${total}p" "$dir/serial.log" \
                 | grep -E 'CI_JOBVM(_IMAGE)?:|Running job:|completed with result|Job result|A session for this runner already exists|Cannot connect|note:|FAIL ' \
+                | grep -vE $'^CI_JOBVM_IMAGE: packages [A-Za-z0-9+/=]+\r?$' \
                 | sed -E 's/^.*(CI_JOBVM(_IMAGE)?:|Running job:|completed with result|Job result|A session for this runner already exists|Cannot connect|note:|FAIL )/\1/' \
                 | cut -c1-170 || true
             seen=$total
         fi
         now=$(date +%s)
         if [ "$stop_at" = 0 ]; then
-            if ! grep -q 'Running job:' "$dir/serial.log" 2>/dev/null && [ $((now - start)) -ge "$IDLE_TIMEOUT" ]; then
-                reason="no job within ${IDLE_TIMEOUT} s"
-            elif [ $((now - start)) -ge "$watchdog" ]; then
-                reason="VM watchdog (${watchdog} s)"
+            if factory_lifetime_over "$now"; then
+                if [ -z "$FACTORY_STOP" ]; then
+                    FACTORY_STOP=$LIFETIME_REASON
+                    running=
+                    grep -q 'Running job:' "$dir/serial.log" 2>/dev/null && running=" — this one may finish its job"
+                    log "note: $FACTORY_STOP: no new VM will be started$running"
+                fi
+                grep -q 'Running job:' "$dir/serial.log" 2>/dev/null || reason=$LIFETIME_REASON
+            fi
+            if [ -z "$reason" ]; then
+                if ! grep -q 'Running job:' "$dir/serial.log" 2>/dev/null && [ $((now - start)) -ge "$IDLE_TIMEOUT" ]; then
+                    reason="no job within ${IDLE_TIMEOUT} s"
+                elif [ $((now - start)) -ge "$watchdog" ]; then
+                    reason="VM watchdog (${watchdog} s)"
+                fi
             fi
             if [ -n "$reason" ]; then
                 # Terminated, not asked. Its disk is a tmpfs layer that is
@@ -585,6 +632,22 @@ session_label_ok() {
 }
 
 new_session_label() { printf 'ci-%s\n' "$(python3 -c 'import secrets; print(secrets.token_hex(4))')"; }
+
+max_lifetime_ok() {
+    # $1 = the value of --max-lifetime. A whole number of seconds, at least
+    # 60, and nothing else: no fraction, no unit, no sign. Prints it in
+    # plain decimal (a leading zero would be octal to the shell's arithmetic)
+    # or, with status 1, why the value is refused.
+    local why=
+    case "$1" in
+        '') why='it is empty' ;;
+        *[!0-9]*) why='it is not a whole number' ;;
+        ??????????*) why='it has more than nine digits' ;;
+    esac
+    [ -z "$why" ] || { printf 'ci-jobvm: --max-lifetime must be a whole number of seconds, at least 60 — %s: %q\n' "$why" "$1"; return 1; }
+    [ "$((10#$1))" -ge 60 ] || { printf 'ci-jobvm: --max-lifetime must be at least 60 seconds — not %q\n' "$1"; return 1; }
+    printf '%s\n' "$((10#$1))"
+}
 
 resolve_session_label() {
     # Sets SESSION_LABEL: the one given with --session-label, or a new one.
@@ -712,12 +775,18 @@ cmd_dry_run() {
     log "egress proxy decisions:"
     grep -E ' (ALLOW|DENY|FAIL) ' "$RAM/dry-egress.log" | sed -E 's/^[0-9T:Z-]+ /  /' || true
     rm -f "$RAM/dry-egress.log"
-    python3 - "$STORE/logs/$name-serial.log" <<'PY'
+    # The package list the guest printed, read back the way an image build
+    # reads it: every dry run rehearses that export on a real serial console.
+    pk_note=
+    pk_text=$(packages_from_log "$STORE/logs/$name-serial.log" 2>&1) \
+        || pk_note="the package list did not survive the serial console (${pk_text#ci-jobvm: })"
+    [ -n "$pk_note" ] || log "package list: $(printf '%s\n' "$pk_text" | wc -l) packages read back whole from the serial console (the image builds' export, rehearsed here)"
+    python3 - "$STORE/logs/$name-serial.log" "$pk_note" <<'PY'
 import re, sys
 text = open(sys.argv[1], errors="replace").read()
 found = re.findall(r"CI_JOBVM: probe ([a-z0-9-]+) rc=(\d+) http=(\d+)", text)
 probe = {label: (rc, http) for label, rc, http in found}
-bad = []
+bad = [sys.argv[2]] if sys.argv[2] else []
 for label in ("allow-api", "allow-github", "allow-debian"):
     if probe.get(label) != ("0", "200"):
         bad.append(f"{label}: got {probe.get(label)}, want rc=0 http=200")
@@ -793,8 +862,16 @@ cmd_run() {
     kill -0 "$PROXY_PID" 2>/dev/null || die "the egress proxy did not start"
     local labels="$LABEL, $SESSION_LABEL"
     [ ${#EXTRA_LABELS[@]} -gt 0 ] && labels="$LABEL, $SESSION_LABEL, ${EXTRA_LABELS[*]}"
-    log "factory: up to $JOBS job(s) for $REPO_SLUG on [self-hosted, Linux, X64, $labels]; egress allowlist $ALLOWLIST"
+    FACTORY_STARTED=$(date +%s)
+    log "factory: up to $JOBS job(s) for $REPO_SLUG on [self-hosted, Linux, X64, $labels]; egress allowlist $ALLOWLIST; stops by itself after ${MAX_LIFETIME} s (--max-lifetime)"
     while [ "$done" -lt "$JOBS" ]; do
+        # The lifetime is checked before anything is minted: no one-time
+        # configuration is made after it has elapsed.
+        if factory_lifetime_over "$(date +%s)"; then
+            FACTORY_STOP=$LIFETIME_REASON
+            log "note: $FACTORY_STOP: no new VM will be started"
+            break
+        fi
         id="$LABEL-$(date -u +%Y%m%dT%H%M%SZ)-$$"
         dir=$RAM/$id
         CUR_ID=$id
@@ -820,8 +897,12 @@ cmd_run() {
             log "VM $id ended without running a job (wall ${VM_WALL:-?} s); layer deleted"
         fi
         deregister "$REPO_SLUG" "$id"
+        # A VM removed at the end of the factory's lifetime, or one that was
+        # allowed to finish its job after it: either way this is the last VM.
+        [ -z "$FACTORY_STOP" ] || break
     done
     cp -f "$RAM/egress.log" "$STORE/logs/egress-$started.log"
+    [ -z "$FACTORY_STOP" ] || [ "$done" -ge "$JOBS" ] || log "factory stopped before its jobs were done: $FACTORY_STOP ($done of $JOBS job(s) done)"
     log "factory finished: $done job(s). Egress decisions: $(grep -cE ' (ALLOW|DENY|FAIL) ' "$RAM/egress.log") — $STORE/logs/egress-$started.log"
 }
 
@@ -860,7 +941,8 @@ guest_script_rehearsal() {
     local run=$1.rehearsal box=$1.box
     mkdir -p "$box/ci-run" "$box/runner"
     sed -e "s#exec >/dev/console 2>&1#exec >$1.out 2>\&1#" \
-        -e "s#/run/ci-jobvm#$box/ci-run#g" -e "s#/opt/actions-runner#$box/runner#g" "$1" > "$run"
+        -e "s#/run/ci-jobvm#$box/ci-run#g" -e "s#/opt/actions-runner#$box/runner#g" \
+        -e "s#/tmp/ci-jobvm-packages#$box/ci-jobvm-packages#g" "$1" > "$run"
     PATH="$2:$PATH" sh "$run" || true      # its exit status is reported below, with the output
     grep -q 'STUB systemctl poweroff' "$1.out" || { echo "ci-jobvm: self-test: $(basename "$1") never reached poweroff:"; cat "$1.out"; return 1; }
     ! grep -qiE 'Bad substitution|not found|No such file|nonexistent' "$1.out" || { echo "ci-jobvm: self-test: $(basename "$1") hit a shell error:"; cat "$1.out"; return 1; }
@@ -869,7 +951,7 @@ guest_script_rehearsal() {
 cmd_self_test() {
     # tmp is global on purpose: the EXIT trap removes it after this function
     # has returned (a local would be unbound by then).
-    local stub c sl rc out
+    local stub c sl rc out pk_sha commit old_ino
     need_cmds python3 sh
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
@@ -897,10 +979,22 @@ print("ci-jobvm: self-test: allowlist %s ok (%d entries)" % (sys.argv[2].split("
 PY
     stub=$tmp/stubs
     mkdir -p "$stub"
-    for c in curl ip systemctl runuser install; do
+    for c in curl ip systemctl runuser install dmesg; do
         printf '#!/bin/sh\necho "STUB %s $*"\nexit 0\n' "$c" > "$stub/$c"
         chmod +x "$stub/$c"
     done
+    # A stand-in for dpkg-query, for the package list every build prints:
+    # 300 packages in dpkg's own order, every 7th of them removed (conffiles
+    # left behind) — those 43 are not what the image contains.
+    pk_stub_dpkg() {
+        cat > "$stub/dpkg-query" <<'STUB'
+#!/bin/sh
+awk 'BEGIN { for (i = 0; i < 300; i++) { s = i % 7 ? "installed" : "config-files"; v = i % 7 ? "1." i ".3-4+deb13u1" : ""; printf "%s pkg%03d=%s\n", s, (i * 37) % 300, v } }'
+STUB
+        chmod +x "$stub/dpkg-query"
+    }
+    pk_stub_dpkg
+    seq 0 299 | awk '$1 % 7 { printf "pkg%03d=1.%d.3-4+deb13u1\n", ($1 * 37) % 300, $1 }' | LC_ALL=C sort > "$tmp/pk.want"
     guest_script_dry 3128 192.0.2.9 192.0.2.1 > "$tmp/dry"
     printf 'Zm9vYmFy\n' | guest_script_run 3128 dry > "$tmp/run"   # a dummy configuration on stdin
     guest_script_rehearsal "$tmp/dry" "$stub"
@@ -909,6 +1003,94 @@ PY
     grep -q '^Zm9vYmFy$' "$tmp/run" && echo "ci-jobvm: self-test: the one-time configuration lands in the guest script"
     grep -q -- '--jitconfig "$(cat /run/ci-jobvm/jit)"' "$tmp/run" \
         && echo "ci-jobvm: self-test: the configuration is passed to the runner from a file, not an argument"
+    # The package list: what the guest prints (guest_package_export, at the end
+    # of every build script) and what the host reads back (packages_from_log),
+    # run here end to end — the guest lines under /bin/sh with the stand-in
+    # for dpkg-query, then the host's reading of what they printed.
+    pk_export() {
+        # $1 = where the guest lines' file goes. Runs guest_package_export's
+        # lines the way the dry run and the builds carry them.
+        rm -rf "$1"; mkdir -p "$1"
+        guest_package_export | sed "s#/tmp/ci-jobvm-packages#$1/ci-jobvm-packages#g" > "$tmp/pk.sh"
+        PATH="$stub:$PATH" sh "$tmp/pk.sh" > "$tmp/pk.log" 2>&1 || die "self-test: the package export fails under $(readlink -f /bin/sh): $(tail -1 "$tmp/pk.log" | cut -c1-160)"
+    }
+    pk_export "$tmp/pkbox"
+    sh -n "$tmp/pk.sh" || die "self-test: the package export does not parse under $(readlink -f /bin/sh)"
+    out=$(awk 'length($0) > 200' "$tmp/pk.log" | wc -l)
+    [ "$out" = 0 ] || die "self-test: the package export prints a line over 200 characters ($out of them)"
+    grep -qx "CI_JOBVM_IMAGE: packages sha256 $(sha256sum "$tmp/pk.want" | cut -d' ' -f1) lines $(wc -l < "$tmp/pk.want" | tr -d ' ')" "$tmp/pk.log" \
+        || die "self-test: the package export does not say its list's sha256 and line count"
+    grep -qx 'STUB dmesg -n 1' "$tmp/pk.log" || die "self-test: the package export does not quiet the kernel console while it prints"
+    [ "$(tail -1 "$tmp/pk.log")" = "STUB dmesg -n $(cut -d' ' -f1 /proc/sys/kernel/printk)" ] \
+        || die "self-test: the package export does not give the kernel console its level back"
+    packages_from_log "$tmp/pk.log" > "$tmp/pk.got" || die "self-test: the host cannot read back the package list the guest script printed"
+    cmp -s "$tmp/pk.want" "$tmp/pk.got" || die "self-test: the package list read back is not the installed set: the installed packages of the 300, name=version, sorted"
+    packages_from_log "$tmp/dry.out" | cmp -s - "$tmp/pk.want" || die "self-test: the dry run's guest script does not print the package list whole"
+    [ "$(grep -n 'CI_JOBVM_IMAGE: packages sha256' "$tmp/dry" | cut -d: -f1)" -lt "$(grep -n '^systemctl poweroff' "$tmp/dry" | head -1 | cut -d: -f1)" ] \
+        || die "self-test: the dry run's guest script powers off before it prints the package list"
+    # ... as a serial console carries it: lines end in \r\n, and a kernel
+    # message lands between two lines.
+    { printf '[    3.873037] audit: type=1400 apparmor="STATUS"\r\n'; sed 's/$/\r/' "$tmp/pk.log" | awk '{ print } NR == 4 { print "[   12.3] usb 1-1: USB disconnect\r\n" }'; } > "$tmp/pk.console"
+    packages_from_log "$tmp/pk.console" | cmp -s - "$tmp/pk.want" || die "self-test: a package list as a serial console carries it (\\r\\n, kernel messages between lines) was not read back"
+    echo "ci-jobvm: self-test: the package list is printed by the guest script and read back whole by the host ($(wc -l < "$tmp/pk.want" | tr -d ' ') packages on $(grep -c '^CI_JOBVM_IMAGE: packages [A-Za-z0-9+/=]' "$tmp/pk.log") lines)"
+    # ... and anything less is refused, saying what is wrong with it.
+    pk_refuse() {
+        # $1 = a variant of the guest's output (pk.<name>), $2 = an extended regex the refusal must match
+        local rc=0
+        out=$(packages_from_log "$tmp/pk.$1" 2>&1) || rc=$?
+        { [ "$rc" = 1 ] && printf '%s\n' "$out" | grep -qE -- "$2"; } \
+            || die "self-test: the host did not refuse a package list that is '$1', saying '$2' (rc=$rc: $(printf '%s' "$out" | tail -1 | cut -c1-200))"
+    }
+    grep -v ' packages end' "$tmp/pk.log" > "$tmp/pk.without-end"
+    pk_refuse without-end "truncated — it has no 'packages end' line"
+    awk 'NR == FNR { if ($0 ~ /^CI_JOBVM_IMAGE: packages [A-Za-z0-9+\/=]{20,}$/) last = FNR; next } FNR != last' "$tmp/pk.log" "$tmp/pk.log" > "$tmp/pk.without-last"
+    pk_refuse without-last "does not decode|sha256 is not the one"
+    awk 'NR == FNR { if ($0 ~ /^CI_JOBVM_IMAGE: packages [A-Za-z0-9+\/=]{20,}$/) { n++; if (n == 5) drop = FNR } next } FNR != drop' "$tmp/pk.log" "$tmp/pk.log" > "$tmp/pk.without-fifth"
+    pk_refuse without-fifth "does not decode|sha256 is not the one"
+    grep -v ' packages sha256' "$tmp/pk.log" > "$tmp/pk.without-sha"
+    pk_refuse without-sha "0 'packages sha256' line"
+    grep -vE ' packages [A-Za-z0-9+/=]{20,}' "$tmp/pk.log" > "$tmp/pk.without-data"
+    pk_refuse without-data "it has no package data line"
+    : > "$tmp/pk.empty"
+    pk_refuse empty "0 'packages sha256' line"
+    awk '/ packages sha256 / { c = substr($0, index($0, "sha256 ") + 7, 1); sub(/sha256 [0-9a-f]/, "sha256 " (c == "0" ? "1" : "0")) } { print }' "$tmp/pk.log" > "$tmp/pk.other-sha"
+    pk_refuse other-sha "its sha256 is not the one the VM printed"
+    sed "s/ lines $(wc -l < "$tmp/pk.want" | tr -d ' ')\$/ lines 300/" "$tmp/pk.log" > "$tmp/pk.other-count"
+    pk_refuse other-count "lines; the VM said 300"
+    { sed -n '/ packages sha256/p;/ packages end/p' "$tmp/pk.log"; sed -n -E '/^CI_JOBVM_IMAGE: packages [A-Za-z0-9+\/=]{20,}$/p' "$tmp/pk.log"; } > "$tmp/pk.end-first"
+    pk_refuse end-first "package data comes after its 'packages end' line"
+    # whole and as announced, yet nothing, or not text
+    printf 'CI_JOBVM_IMAGE: packages sha256 %s lines 0\nCI_JOBVM_IMAGE: packages %s\nCI_JOBVM_IMAGE: packages end\n' \
+        "$(printf '' | sha256sum | cut -d' ' -f1)" "$(printf '' | gzip -9c | base64 -w 0)" > "$tmp/pk.hollow"
+    pk_refuse hollow "it is empty"
+    printf 'CI_JOBVM_IMAGE: packages sha256 %s lines 0\nCI_JOBVM_IMAGE: packages %s\nCI_JOBVM_IMAGE: packages end\n' \
+        "$(printf '\377\376\200\201' | sha256sum | cut -d' ' -f1)" "$(printf '\377\376\200\201' | gzip -9c | base64 -w 0)" > "$tmp/pk.binary"
+    pk_refuse binary "it is not text"
+    # a kernel message that lands in the middle of a data line
+    awk 'length($0) > 60 && $0 ~ /^CI_JOBVM_IMAGE: packages [A-Za-z0-9+\/=]+$/ && !cut { half = int(length($0) / 2); print substr($0, 1, half) "\r[   12.3] usb 1-1: USB disconnect\r"; print substr($0, half + 1); cut = 1; next } { print }' "$tmp/pk.log" > "$tmp/pk.split"
+    pk_refuse split "does not decode|sha256 is not the one"
+    # A VM whose package list is empty says so and powers off — and is not read as a list.
+    printf '#!/bin/sh\nexit 0\n' > "$stub/dpkg-query"; chmod +x "$stub/dpkg-query"
+    rc=0; PATH="$stub:$PATH" sh "$tmp/pk.sh" > "$tmp/pk.nothing" 2>&1 || rc=$?
+    { [ "$rc" = 1 ] && grep -qx 'CI_JOBVM_IMAGE: FAIL packages: dpkg-query printed nothing' "$tmp/pk.nothing" && grep -qx 'STUB systemctl poweroff' "$tmp/pk.nothing"; } \
+        || die "self-test: a build VM whose package list is empty does not say so and power off (rc=$rc)"
+    pk_refuse nothing "0 'packages sha256' line"
+    pk_stub_dpkg
+    echo "ci-jobvm: self-test: a package list that is empty, truncated, damaged or not what the VM said it sent is refused, saying which"
+    # What image build does with it. The build itself needs a VM, so this is
+    # read from the source — the function's own lines, nowhere else: the list
+    # is read back before anything is captured (a build that cannot be
+    # recorded is not kept), then kept beside the manifest.
+    body_of() {
+        # --self-test only. $1 = a function of this tool: its own lines.
+        sed -n "/^$1() {/,/^}/p" "$0"
+    }
+    body_of cmd_image_build | grep -F 'packages_from_log "$bdir/serial.log" > "$pk_staged"' >/dev/null \
+        || die "self-test: image build no longer reads the package list back from the build VM's serial log"
+    body_of cmd_image_build | grep -F 'mv -f "$pk_staged" "$STORE/golden-$PROFILE.packages"' >/dev/null \
+        || die "self-test: image build no longer keeps the package list beside the manifest"
+    body_of cmd_image_build | grep -F 'write_manifest "$manifest" || die' >/dev/null || die "self-test: image build no longer writes its manifest whole or not at all"
+    echo "ci-jobvm: self-test: image build reads the package list back before it captures anything, and keeps it beside the manifest (read from the source — the build itself is not run here)"
     # Profiles, features, and what a project layer adds on the core — against
     # a core described by hand, so the expectations are explicit.
     core_fake() {
@@ -935,6 +1117,17 @@ PY
             sh -n "$tmp/image" || die "self-test: $prof: its build script does not parse under /bin/sh"
             # a milestone must be an echo: a bare one is a command, in the guest
             ! grep -q '^CI_JOBVM_IMAGE:' "$tmp/image" || die "self-test: $prof: a milestone line of its build script is not an echo — the guest would run it as a command"
+            # ... and its package list is said last, before the cleanup
+            grep -q '^ *echo "CI_JOBVM_IMAGE: packages sha256 ' "$tmp/image" || die "self-test: $prof: its build script does not print the image's package list"
+            [ "$(grep -n '^echo "CI_JOBVM_IMAGE: DONE"' "$tmp/image" | cut -d: -f1)" -gt "$(grep -n 'CI_JOBVM_IMAGE: packages end' "$tmp/image" | cut -d: -f1)" ] \
+                || die "self-test: $prof: its build script cleans up before it prints the package list"
+            case "${prof##*/}" in
+                cdk-walletd.sh)
+                    # its aarch64 target does not link without it (report U11, run 47652479381)
+                    grep -q '^apt_install .*libc6-dev-arm64-cross' "$tmp/image" \
+                        || die "self-test: cdk-walletd's build script does not install libc6-dev-arm64-cross"
+                    ;;
+            esac
             nprof=$((nprof + 1))
         done
         echo "ci-jobvm: self-test: $nprof profile(s): build scripts parse under $(readlink -f /bin/sh)"
@@ -949,7 +1142,79 @@ PY
         core_fake "$tmp"
         guest_project_script 3128 > "$tmp/p"
         grep -q 'sh[.]rustup[.]rs\|rustup toolchain install\|rustup target add' "$tmp/p" && die "self-test: tollgate-s3-rs needs no rust beyond the core, but its layer installs rust"
-        grep -q 'apt_install libpcsclite-dev' "$tmp/p" && grep -q 'cargo install --locked cargo-deny' "$tmp/p" || die "self-test: the tollgate-s3-rs layer lacks its feature or its cargo tools"
+        grep -q 'apt_install libpcsclite-dev' "$tmp/p" && grep -qF "run_step 'cargo install cargo-deny@0.22.3' as_runner sh -c 'cargo install --locked --version 0.22.3 cargo-deny'" "$tmp/p" \
+            && grep -qF "run_step 'cargo install cargo-audit@0.23.0' as_runner sh -c 'cargo install --locked --version 0.23.0 cargo-audit'" "$tmp/p" \
+            || die "self-test: the tollgate-s3-rs layer lacks its feature or its cargo tools at their exact versions"
+        # PROFILE_CARGO_INSTALL is name@MAJOR.MINOR.PATCH, and nothing else: a
+        # bare name builds whatever is latest, and the manifest could not say
+        # what the image contains.
+        cargo_profile() { printf '%s\n' 'PROFILE_NAME=t' 'PROFILE_LAYER=project' 'PROFILE_FEATURES="rust cargo-tools"' "PROFILE_CARGO_INSTALL=$1" > "$tmp/t.sh"; }
+        cargo_profile '"cargo-deny@1.2.3"'
+        ( load_profile "$tmp/t.sh" ) || die "self-test: PROFILE_CARGO_INSTALL refused name@1.2.3"
+        for bad in 'cargo-deny' 'cargo-deny@latest' 'cargo-deny@1.2' 'cargo-deny@0.2.3.4' 'cargo-deny@v1.2.3' 'cargo-deny@a.b.c' '@1.2.3' '-deny@1.2.3' 'cargo-deny@'; do
+            cargo_profile "\"$bad\""
+            rc=0; out=$( load_profile "$tmp/t.sh" 2>&1 >/dev/null ) || rc=$?
+            { [ "$rc" != 0 ] && case "$out" in *"PROFILE_CARGO_INSTALL"*"$bad"*) true;; *) false;; esac; } \
+                || die "self-test: PROFILE_CARGO_INSTALL accepted '$bad', or refused it without naming it (rc=$rc: $out)"
+        done
+        cargo_profile '"cargo-deny@0.9.1"'
+        core_fake "$tmp"
+        ( load_profile "$tmp/t.sh"; guest_project_script 3128 ) > "$tmp/p"
+        grep -qF "run_step 'cargo install cargo-deny@0.9.1' as_runner sh -c 'cargo install --locked --version 0.9.1 cargo-deny'" "$tmp/p" \
+            || die "self-test: the rendered cargo install line does not pin the profile's version"
+        grep -qF 'for t in cargo-deny@0.9.1; do ~/.cargo/bin/${t%%@*} --version' "$tmp/p" \
+            || die "self-test: the build does not report the version of the tool's binary (the entry is name@version)"
+        ( load_profile "$HERE/ci-jobvm-profiles/micronuts.sh"; resolve_rust_toolchain; guest_project_script 3128 ) > "$tmp/p"
+        grep -qF 'CI_JOBVM_IMAGE: cache-commit $(printf' "$tmp/p" || die "self-test: the crates-cache step does not say which commit it resolved to"
+        grep -qF '&& git rev-parse HEAD && cd /home/runner && rm -rf /home/runner/project-cache' "$tmp/p" \
+            || die "self-test: the crates-cache step prints something other than the clone's commit"
+        # the commit is the step's LAST line — cargo fetch and git speak first
+        grep -F 'CI_JOBVM_IMAGE: cache-commit' "$tmp/p" | grep -F '| tail -1)' >/dev/null \
+            || die "self-test: the crates-cache step prints the first line of its output, not the commit"
+        grep -q "CI_JOBVM_IMAGE: note: the crates cache could not be filled (jobs will fetch crates themselves): " "$tmp/p" \
+            || die "self-test: the crates-cache step does not say when it could not be filled"
+        echo "ci-jobvm: self-test: cargo tools are installed at the exact version the profile names — a bare name is refused"
+        # image verify holds each cargo tool to exactly that.
+        cat > "$tmp/m.cargo" <<'M'
+profile=t
+layer=project
+rust_toolchain=1.99.0
+cargo_tools=cargo-deny@0.22.3 cargo-audit@0.23.0
+M
+        cat > "$tmp/v.cargo" <<'V'
+CI_JOBVM_CHECK: listener 2.338.2 (rc=0)
+CI_JOBVM_CHECK: rustc rustc 1.99.0 (0000000 2026-01-01)
+CI_JOBVM_CHECK: toolchains 1.99.0-x86_64-unknown-linux-gnu (default)
+CI_JOBVM_CHECK: targets thumbv7em-none-eabihf
+CI_JOBVM_CHECK: components clippy-x86_64-unknown-linux-gnu rustfmt-x86_64-unknown-linux-gnu
+CI_JOBVM_CHECK: tools cargo-audit=cargo-audit 0.23.0; cargo-deny=cargo-deny 0.22.3; rust-gdb=/home/runner/.rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu/bin/rust-gdb: 39: exec: gdb: not found;
+CI_JOBVM_CHECK: runner groups runner
+CI_JOBVM_CHECK: sudo group 0
+CI_JOBVM_CHECK: toolchain-file 1.99.0
+CI_JOBVM_CHECK: check-equal rc=0 ci-jobvm: the active toolchain is 1.99.0 — the one this image was built for
+CI_JOBVM_CHECK: check-missing rc=1 ci-jobvm: this repository pins 1.23.45; the image was built for 1.99.0 — rebuild the image before trusting this job
+CI_JOBVM_CHECK: DONE
+V
+        verify_verdict "$tmp/m.cargo" "$tmp/v.cargo" >/dev/null || die "self-test: image verify refuses a log whose cargo tools report exactly the manifest's versions"
+        cargo_fail() {
+            # $1 = what the tools line reports, $2 = what the verdict must say
+            local rc=0
+            sed "s#^CI_JOBVM_CHECK: tools .*#CI_JOBVM_CHECK: tools $1#" "$tmp/v.cargo" > "$tmp/v.bad"
+            out=$(verify_verdict "$tmp/m.cargo" "$tmp/v.bad" 2>&1) || rc=$?
+            { [ "$rc" = 1 ] && case "$out" in *"VERDICT: FAIL"*"$2"*) true;; *) false;; esac; } \
+                || die "self-test: image verify did not refuse a log where the tools are '$1', saying '$2' (rc=$rc: $(printf '%s' "$out" | tail -1 | cut -c1-200))"
+        }
+        cargo_fail 'cargo-audit=cargo-audit 0.23.0; cargo-deny=cargo-deny 0.22.4;' "it reports 'cargo-deny 0.22.4', want exactly 0.22.3"
+        cargo_fail 'cargo-audit=cargo-audit 0.23.0; cargo-deny=cargo-deny 0.22.30;' "want exactly 0.22.3"
+        cargo_fail 'cargo-audit=cargo-audit 0.23.0; cargo-deny=cargo-deny v0.22.3;' "want exactly 0.22.3"
+        cargo_fail 'cargo-audit=cargo-audit 0.23.1; cargo-deny=cargo-deny 0.22.3;' "want exactly 0.23.0"
+        cargo_fail 'cargo-audit=cargo-audit 0.23.0;' 'cargo tool cargo-deny: no such binary'
+        cargo_fail '' 'no such binary'
+        printf 'profile=t\nlayer=project\nrust_toolchain=1.99.0\ncargo_tools=cargo-deny\n' > "$tmp/m.bare"
+        rc=0; out=$(verify_verdict "$tmp/m.bare" "$tmp/v.cargo" 2>&1) || rc=$?
+        { [ "$rc" = 1 ] && case "$out" in *"VERDICT: FAIL"*"'cargo-deny' names no exact version"*) true;; *) false;; esac; } \
+            || die "self-test: image verify accepted a manifest entry that names no version (rc=$rc)"
+        echo "ci-jobvm: self-test: image verify holds every cargo tool to the manifest's exact version — another version, a prefix of it, or a missing binary fails"
         printf '%s\n' 'PROFILE_NAME=t' 'PROFILE_LAYER=project' 'PROFILE_FEATURES="rust"' 'PROFILE_RUST_TOOLCHAIN=1.94.1' 'PROFILE_RUST_TARGETS="riscv32imac-unknown-none-elf"' > "$tmp/t.sh"
         ( load_profile "$tmp/t.sh"; guest_project_script 3128 ) > "$tmp/p"
         grep -q 'rustup toolchain install 1.94.1' "$tmp/p" && grep -q 'rustup default 1.94.1' "$tmp/p" || die "self-test: a project's own toolchain version was not installed and made the default"
@@ -1127,6 +1392,65 @@ VLOG
         v_fail check-equal 'where nothing is pinned' 'rc=1 ci-jobvm: the active toolchain is stable, not the one'
         v_fail check-missing 'under a pin this image cannot have' 'rc=0 ci-jobvm: the active toolchain is 1.23.45 — the one this image was built for'
         echo "ci-jobvm: self-test: image verify refuses an image whose toolchain record is not the manifest's, or whose check script does not pass and refuse as it should"
+        # The manifest carries what the build VM said the image contains — the
+        # package list by file and sha256, the cargo tools by version, the
+        # commit the crates cache was filled from — and is written whole or
+        # not at all.
+        commit=0123456789abcdef0123456789abcdef01234567
+        pk_sha=$(sha256sum "$tmp/pk.want" | cut -d' ' -f1)
+        core_fake "$tmp"
+        qemu-img create -q -f qcow2 -b "$STORE/golden-core.qcow2" -F qcow2 "$STORE/golden-t.qcow2" 1M
+        manifest_of() {
+            # $1 = the package list's sha256, $2 = the cache commit (empty: none), $3 = the image (default: the stand-in store's layer).
+            ( load_profile "$HERE/ci-jobvm-profiles/tollgate-s3-rs.sh"; resolve_rust_toolchain; guest_project_script 3128 >/dev/null
+              OUT_IMAGE=${3:-$STORE/golden-t.qcow2} BUILD_ID=build-t-1 PACKAGES_SHA256=$1 CACHE_COMMIT=$2 write_manifest "$tmp/m" ) 2>/dev/null
+        }
+        printf 'profile=old\n' > "$tmp/m"; old_ino=$(stat -c %i "$tmp/m")
+        manifest_of "$pk_sha" "$commit" || die "self-test: write_manifest fails for a finished build"
+        # by one rename: a new file replaces the old — nobody reads half of either
+        { [ -n "$old_ino" ] && [ "$(stat -c %i "$tmp/m")" != "$old_ino" ]; } \
+            || die "self-test: write_manifest overwrites the manifest in place — a reader can see half of it"
+        for kv in "packages_file=$STORE/golden-tollgate-s3-rs.packages" "packages_sha256=$pk_sha" "cargo_tools=cargo-deny@0.22.3 cargo-audit@0.23.0" "project_cache_commit=$commit"; do
+            grep -qxF "$kv" "$tmp/m" || die "self-test: the manifest does not say '$kv'"
+        done
+        ! ls "$tmp"/m.tmp.* >/dev/null 2>&1 || die "self-test: write_manifest leaves a temporary file behind"
+        ( load_profile "$HERE/ci-jobvm-profiles/core.sh"; resolve_rust_toolchain; guest_core_script 3128 >/dev/null
+          OUT_IMAGE=$STORE/golden-core.qcow2 BUILD_ID=build-c-1 PACKAGES_SHA256=$pk_sha write_manifest "$tmp/m" ) 2>/dev/null \
+            || die "self-test: write_manifest fails for a finished core build"
+        for kv in "profile=core" "packages_file=$STORE/golden-core.packages" "packages_sha256=$pk_sha" "cargo_tools=" "project_cache_commit="; do
+            grep -qxF "$kv" "$tmp/m" || die "self-test: the core's manifest does not say '$kv'"
+        done
+        manifest_of "$pk_sha" '' || die "self-test: write_manifest fails for a build with no cache commit"
+        grep -qxF 'project_cache_commit=' "$tmp/m" || die "self-test: a build whose cache was not filled records a commit, or not the (empty) key"
+        # ... or not at all: a value that cannot be read leaves the old manifest as it was.
+        # a directory: its size reads, its sha256 does not — and a path that is not there
+        for bad_image in "$STORE" "$STORE/no-such-image.qcow2"; do
+            printf 'profile=old\n' > "$tmp/m"; old_ino=$(stat -c %i "$tmp/m")
+            manifest_of "$pk_sha" '' "$bad_image" && die "self-test: a manifest was written although $bad_image could not be hashed"
+            { [ "$(cat "$tmp/m")" = 'profile=old' ] && [ "$(stat -c %i "$tmp/m")" = "$old_ino" ]; } \
+                || die "self-test: a manifest that could not be written whole touched the old one ($bad_image)"
+        done
+        ! ls "$tmp"/m.tmp.* >/dev/null 2>&1 || die "self-test: a failed write_manifest leaves a temporary file behind"
+        echo "ci-jobvm: self-test: the manifest records the package list (file and sha256), the cargo tools by version and the cache commit — whole or not at all"
+        # The cache commit, from the build log: the commit the clone resolved to; nothing when the cache was not filled.
+        printf 'CI_JOBVM_IMAGE: crates cache for https://github.com/Amperstrand/x.git@main\r\n[   12.3] audit: type=1400\r\nCI_JOBVM_IMAGE: cache-commit %s\r\nCI_JOBVM_IMAGE: DONE\r\n' "$commit" > "$tmp/c.log"
+        [ "$(cache_commit_from_log "$tmp/c.log")" = "$commit" ] || die "self-test: the commit the crates cache was filled from was not read from the build log"
+        printf 'CI_JOBVM_IMAGE: note: the crates cache could not be filled (jobs will fetch crates themselves): fatal: unable to access\r\n' > "$tmp/c.log"
+        [ -z "$(cache_commit_from_log "$tmp/c.log")" ] || die "self-test: a cache that was not filled is recorded as a commit"
+        : > "$tmp/c.log"
+        [ -z "$(cache_commit_from_log "$tmp/c.log")" ] || die "self-test: a build with no crates cache is recorded as one"
+        printf 'CI_JOBVM_IMAGE: cache-commit main\r\n' > "$tmp/c.log"
+        rc=0; out=$(cache_commit_from_log "$tmp/c.log" 2>&1) || rc=$?
+        { [ "$rc" = 1 ] && case "$out" in *'names no commit'*) true;; *) false;; esac; } || die "self-test: a cache-commit line that is not a commit was accepted (rc=$rc: $out)"
+        echo "ci-jobvm: self-test: the cache commit is read from the build log — and only when the cache was filled"
+        # The listener note is a core build's: a project layer's script never asks the listener.
+        printf 'CI_JOBVM_IMAGE: apt: 4 packages beyond the core\r\nCI_JOBVM_IMAGE: DONE\r\n' > "$tmp/l.log"
+        out=$(listener_note project "$tmp/l.log"); [ -z "$out" ] || die "self-test: a project build is noted for a listener check its script does not make: $out"
+        out=$(listener_note core "$tmp/l.log"); case "$out" in *"note: the runner's listener did not answer in the build VM"*) true;; *) die "self-test: a core build whose listener did not answer is not noted (got: $out)";; esac
+        printf 'CI_JOBVM_IMAGE: runner listener (build VM): rc=0, output: 2.338.2|\r\n' > "$tmp/l.log"
+        out=$(listener_note core "$tmp/l.log"); [ -z "$out" ] || die "self-test: a core build whose listener answered is noted anyway: $out"
+        body_of cmd_image_build | grep -F 'listener_note "$PROFILE_LAYER" "$bdir/serial.log"' >/dev/null || die "self-test: image build no longer asks the listener question by layer"
+        echo "ci-jobvm: self-test: the listener note is a core build's — a project build has no listener line to be noted for"
     else
         echo "ci-jobvm: self-test: profile and layer checks skipped (qemu-img missing)"
     fi
@@ -1293,6 +1617,73 @@ VLOG
     rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" status --repo Amperstrand/x --session-label ci-0badf00d 2>&1 >/dev/null) || rc=$?
     [ "$rc" = 2 ] || die "self-test: --session-label was accepted by a command that has no sessions (rc=$rc)"
     echo "ci-jobvm: self-test: a malformed session label is refused before anything else happens"
+    # --max-lifetime: a whole number of seconds, at least 60, and nothing else —
+    # four hours unless said otherwise, and said in the usage.
+    [ "$MAX_LIFETIME" = 14400 ] || die "self-test: the factory's default maximum lifetime is not four hours ($MAX_LIFETIME s)"
+    rc=0; out=$("$0" --help 2>&1) || rc=$?
+    { [ "$rc" = 2 ] && case "$out" in *'[--max-lifetime S]'*'(default 4 hours)'*'--max-lifetime S   how long the factory may run'*'default 14400 = 4 hours'*'exits 0'*) true;; *) false;; esac; } \
+        || die "self-test: the usage does not say what --max-lifetime does, or how the factory stops (rc=$rc)"
+    for v in 60 14400 060 999999999; do
+        out=$(max_lifetime_ok "$v") || die "self-test: --max-lifetime $v was refused"
+        [ "$out" = "$((10#$v))" ] || die "self-test: --max-lifetime $v was taken as '$out'"
+    done
+    for v in 0 59 abc '' 1.5 60s ' 60' +60 -60 0000 1000000000; do
+        rc=0; out=$(max_lifetime_ok "$v" 2>&1) || rc=$?
+        { [ "$rc" = 1 ] && case "$out" in *'--max-lifetime must'*) true;; *) false;; esac; } \
+            || die "self-test: --max-lifetime '$v' was accepted, or refused without saying so (rc=$rc: $out)"
+    done
+    rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" run --repo Amperstrand/x --max-lifetime 59 2>&1 >/dev/null) || rc=$?
+    { [ "$rc" = 2 ] && case "$out" in *'--max-lifetime must be at least 60 seconds'*) true;; *) false;; esac; } \
+        || die "self-test: run did not refuse --max-lifetime 59 before anything else (rc=$rc)"
+    rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" run --repo Amperstrand/x --max-lifetime 2>&1 >/dev/null) || rc=$?
+    [ "$rc" = 2 ] || die "self-test: run accepted --max-lifetime without a value (rc=$rc)"
+    rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" run --repo Amperstrand/x --max-lifetime 3600 2>&1 >/dev/null) || rc=$?
+    { [ "$rc" != 2 ] && case "$out" in *'no CI network'*) true;; *) false;; esac; } \
+        || die "self-test: --max-lifetime 3600 did not pass validation — the refusal is about the value (rc=$rc: $(printf '%s' "$out" | tail -1 | cut -c1-160))"
+    echo "ci-jobvm: self-test: --max-lifetime is a whole number of seconds, at least 60 — a bad one is refused before anything else, a good one passes"
+    # The lifetime itself, at its boundary: elapsed at the maximum lifetime to
+    # the second; a single VM (a build, the dry run) has none.
+    FACTORY_STARTED=1000 MAX_LIFETIME=60
+    factory_lifetime_over 1059 && die "self-test: the factory's lifetime counts as elapsed one second early"
+    factory_lifetime_over 1060 || die "self-test: the factory's lifetime is not elapsed at the maximum lifetime"
+    FACTORY_STARTED=''
+    factory_lifetime_over 999999 && die "self-test: a single VM — a build, the dry run — has a factory's lifetime"
+    # What the factory does once its lifetime has elapsed, in wait_vm: an idle
+    # VM is removed, as after the idle timeout; a VM that is running a job is
+    # left to finish it. Both record why no VM follows. (A stand-in process
+    # is the VM.)
+    wait_fake() {
+        # $1 = the fake VM's serial log ('': none), $2 = seconds since the factory started, $3 = its maximum lifetime
+        local d=$tmp/wait-vm
+        rm -rf "$d"; mkdir -p "$d"
+        [ -z "$1" ] || printf '%b' "$1" > "$d/serial.log"
+        sleep 2 &
+        # globals, as in the factory itself: wait_vm records its decision in them
+        QEMU_PID=$! FACTORY_STOP='' FACTORY_STARTED=$(( $(date +%s) - $2 ))
+        IDLE_TIMEOUT=100000 VM_WATCHDOG=100000 MAX_LIFETIME=$3
+        wait_vm "$d" > "$tmp/wait.out"
+    }
+    wait_fake '' 100 60
+    { [ "${VM_RC:-}" = 143 ] && [ -n "$FACTORY_STOP" ]; } || die "self-test: an idle VM outlives the factory's maximum lifetime (VM_RC=${VM_RC:-?}, stop='$FACTORY_STOP')"
+    case "$FACTORY_STOP" in *"maximum lifetime has elapsed (60 s)"*) true;; *) die "self-test: the factory does not say why it stops: $FACTORY_STOP";; esac
+    wait_fake 'Running job: 1\r\n' 100 60
+    { [ "${VM_RC:-}" = 0 ] && [ -n "$FACTORY_STOP" ]; } || die "self-test: a VM that is running a job was removed at the lifetime's end, or the factory forgot why it stops (VM_RC=${VM_RC:-?}, stop='$FACTORY_STOP')"
+    # a VM that is within its lifetime, printing a package list as the dry run does
+    wait_fake "Running job: 1\r\nCI_JOBVM_IMAGE: packages sha256 $(printf '%064d' 0) lines 257\r\nCI_JOBVM_IMAGE: packages QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\r\nCI_JOBVM_IMAGE: packages end\r\n" 10 60
+    { [ "${VM_RC:-}" = 0 ] && [ -z "$FACTORY_STOP" ]; } || die "self-test: a factory whose lifetime has not elapsed stops anyway (stop='$FACTORY_STOP')"
+    grep -q '^Running job: 1' "$tmp/wait.out" || die "self-test: a VM's milestones are not echoed while the factory waits for it"
+    grep -q '^CI_JOBVM_IMAGE: packages sha256' "$tmp/wait.out" || die "self-test: a package list's sha256 and count line is not echoed while the factory waits"
+    ! grep -qE '^CI_JOBVM_IMAGE: packages (end|QUJD)' "$tmp/wait.out" || die "self-test: the package lines a VM prints are echoed to the console while the factory waits for it"
+    FACTORY_STOP='' FACTORY_STARTED='' QEMU_PID='' IDLE_TIMEOUT=1800 MAX_LIFETIME=14400
+    unset VM_WATCHDOG
+    # What the factory does with that decision needs a namespace and a
+    # tunnel, so this is read from the source: the lifetime is asked at the
+    # top of every turn, and a factory that stopped starts no next VM.
+    body_of cmd_run | grep -F 'FACTORY_STARTED=$(date +%s)' >/dev/null || die "self-test: the factory no longer marks when it started — its lifetime could never elapse"
+    body_of cmd_run | grep -F 'if factory_lifetime_over "$(date +%s)"; then' >/dev/null || die "self-test: the factory no longer asks whether its lifetime has elapsed"
+    body_of cmd_run | grep -F '[ -z "$FACTORY_STOP" ] || break' >/dev/null || die "self-test: a factory that reached its maximum lifetime goes on to start another VM"
+    echo "ci-jobvm: self-test: the factory asks whether its lifetime has elapsed before every VM, and starts none after it (read from the source — the factory itself is not run here)"
+    echo "ci-jobvm: self-test: at the end of the factory's maximum lifetime an idle VM goes and a VM running a job is left to finish it — and the factory says why it stops"
     if command -v genisoimage >/dev/null 2>&1 && command -v xorriso >/dev/null 2>&1; then
         cp "$tmp/dry" "$tmp/user-data"; printf 'instance-id: t\n' > "$tmp/meta-data"
         make_seed "$tmp"
@@ -1327,7 +1718,9 @@ VLOG
 #                     repository's own rust-toolchain.toml, read at
 #                     PROFILE_PROJECT_REF (an exact version only)
 #   PROFILE_RUST_EXTRA_TOOLCHAINS  other exact versions to install as well
-#   PROFILE_CARGO_INSTALL          parameters of `cargo-tools`
+#   PROFILE_CARGO_INSTALL          parameters of `cargo-tools`: name@X.Y.Z,
+#                     the exact version built into the image (a bare name is
+#                     refused: it builds whatever is latest)
 #   PROFILE_PROJECT_URL, _REF      parameters of `crates-cache`; the URL also
 #                     names the repository an image is for (`run --repo` finds
 #                     the image by it)
@@ -1335,6 +1728,11 @@ VLOG
 # The core image holds what projects share and is built once. A project image
 # is a delta on it — only what differs — and records which core it was built
 # on; it refuses to run on any other.
+#
+# The manifest says what the image CONTAINS, not what the profile asked for:
+# the installed package set (golden-<profile>.packages, by sha256), every
+# cargo tool by its exact version, and the commit the crates cache was filled
+# from — all three read back from what the build VM itself reported.
 #
 # Every image records the toolchain it was built with in
 # /etc/ci-jobvm/toolchain and carries tools/ci-jobvm-check-toolchain.sh as
@@ -1359,11 +1757,23 @@ version_ok() { case "$1" in ''|[!0-9]*|*[!0-9.]*|*..*|*.) return 1 ;; esac; }
 has_word() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
 union_words() { local w; printf '%s' "$1"; for w in $2; do has_word "$1" "$w" || printf ' %s' "$w"; done; }
 missing_words() { local w; for w in $2; do has_word "$1" "$w" || printf '%s ' "$w"; done; }
+cargo_tool_ok() {
+    # $1 = an entry of PROFILE_CARGO_INSTALL. It is name@MAJOR.MINOR.PATCH —
+    # the crate and the exact version built into the image — or refused: a
+    # bare name builds whatever is latest, and the manifest could not then
+    # say what the image contains. The name is the binary the image reports
+    # the version of. Status 0 when it is well formed.
+    local name=${1%%@*} ver=${1#*@}
+    [ "$ver" != "$1" ] || return 1
+    case "$name" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_-]*) return 1 ;; esac
+    case "$ver" in ''|[!0-9]*|*[!0-9.]*|*..*|*.) return 1 ;; esac
+    [ "${ver//[^.]}" = ".." ]
+}
 
 load_profile() {
     # $1 = profile file. Sources it and checks every value: declared and well
     # formed, or empty. A token that reaches a guest script is a plain token.
-    local p=$1 f
+    local p=$1 f t
     # Nothing of a profile loaded before may survive into this one.
     unset PROFILE_NAME PROFILE_LAYER PROFILE_FEATURES PROFILE_PACKAGES PROFILE_RUST_TOOLCHAIN \
         PROFILE_RUST_COMPONENTS PROFILE_RUST_TARGETS PROFILE_RUST_EXTRA_TOOLCHAINS PROFILE_CARGO_INSTALL \
@@ -1400,7 +1810,9 @@ load_profile() {
     list_ok "$PROFILE_RUST_COMPONENTS" || die "$p: PROFILE_RUST_COMPONENTS is malformed"
     list_ok "$PROFILE_RUST_TARGETS" || die "$p: PROFILE_RUST_TARGETS is malformed"
     for f in $PROFILE_RUST_EXTRA_TOOLCHAINS; do version_ok "$f" || die "$p: PROFILE_RUST_EXTRA_TOOLCHAINS must list exact versions"; done
-    list_ok "$PROFILE_CARGO_INSTALL" || die "$p: PROFILE_CARGO_INSTALL is malformed"
+    for t in $PROFILE_CARGO_INSTALL; do
+        cargo_tool_ok "$t" || die "$p: PROFILE_CARGO_INSTALL: '$t' is not name@MAJOR.MINOR.PATCH (e.g. cargo-deny@0.22.3) — an exact version, so the manifest can say what the image contains"
+    done
     case "$PROFILE_PROJECT_URL" in '') ;; https://github.com/*/*.git) ;; *) die "$p: PROFILE_PROJECT_URL must look like https://github.com/OWNER/NAME.git" ;; esac
     list_ok "$PROFILE_PROJECT_REF" || die "$p: PROFILE_PROJECT_REF is malformed"
     has_word "$PROFILE_FEATURES" rust || [ -z "$PROFILE_RUST_TOOLCHAIN$PROFILE_RUST_COMPONENTS$PROFILE_RUST_TARGETS$PROFILE_RUST_EXTRA_TOOLCHAINS" ] \
@@ -1573,13 +1985,19 @@ rust_source_note() {
 }
 
 image_manifest() {
-    # Prints the manifest of the image just built: every input, and the
-    # image's own SHA-256. Requires load_profile, resolve_rust_toolchain and
-    # (a project) load_core, with the EFF_* the build script left; OUT_IMAGE
-    # and BUILD_ID say what was built.
-    local repo
+    # Prints the manifest of the image just built: every input, what the
+    # image contains, and the image's own SHA-256. Requires load_profile,
+    # resolve_rust_toolchain and (a project) load_core, with the EFF_* the
+    # build script left; OUT_IMAGE and BUILD_ID say what was built,
+    # PACKAGES_SHA256 and CACHE_COMMIT what the build VM said it contains.
+    # Every value is read before anything is printed, and a value that cannot
+    # be read fails the function: there is no manifest with a field missing.
+    local repo sha bytes core=''
     repo=${PROFILE_PROJECT_URL#https://github.com/}
     repo=${repo%.git}
+    sha=$(sha256sum "$OUT_IMAGE") && sha=${sha%% *} || return 1
+    bytes=$(stat -c %s "$OUT_IMAGE") || return 1
+    [ "$PROFILE_LAYER" = core ] || { core=$(sha256sum "$CORE_IMAGE") && core=${core%% *} || return 1; }
     {
         printf 'profile=%s\n' "$PROFILE"
         printf 'layer=%s\n' "$PROFILE_LAYER"
@@ -1595,7 +2013,7 @@ image_manifest() {
             printf 'runner_version=%s\n' "$PROFILE_RUNNER_VERSION"
             printf 'runner_sha256=%s\n' "$PROFILE_RUNNER_SHA256"
         else
-            printf 'core_sha256=%s\n' "$(sha256sum "$CORE_IMAGE" | cut -d' ' -f1)"
+            printf 'core_sha256=%s\n' "$core"
             printf 'rust_toolchain=%s\n' "$EFF_RUST_TOOLCHAIN"
             printf 'rust_components=%s\n' "$EFF_RUST_COMPONENTS"
             printf 'rust_targets=%s\n' "$EFF_RUST_TARGETS"
@@ -1608,14 +2026,100 @@ image_manifest() {
         # rust-toolchain.toml, by the git blob sha of that file.
         printf 'rust_toolchain_source=%s\n' "$RUST_TOOLCHAIN_SOURCE"
         [ "$RUST_TOOLCHAIN_SOURCE" != repo ] || printf 'rust_toolchain_file_sha=%s\n' "$RUST_TOOLCHAIN_BLOB"
+        # What the profile asked apt for — and what the image contains: the
+        # installed set as the build VM printed it (packages_file, by
+        # sha256), each cargo tool by the version it reported (image verify
+        # holds it to that), and the commit the crates cache was filled from
+        # (empty: there is no cache, or it was not filled).
         printf 'packages=%s\n' "$PROFILE_PACKAGES"
+        printf 'packages_file=%s\n' "$STORE/golden-$PROFILE.packages"
+        printf 'packages_sha256=%s\n' "$PACKAGES_SHA256"
         printf 'project_repo=%s\n' "$repo"
         printf 'project_cache=%s@%s\n' "$PROFILE_PROJECT_URL" "$PROFILE_PROJECT_REF"
-        printf 'golden_sha256=%s\n' "$(sha256sum "$OUT_IMAGE" | cut -d' ' -f1)"
-        printf 'golden_bytes=%s\n' "$(stat -c %s "$OUT_IMAGE")"
+        printf 'project_cache_commit=%s\n' "$CACHE_COMMIT"
+        printf 'golden_sha256=%s\n' "$sha"
+        printf 'golden_bytes=%s\n' "$bytes"
         printf 'build_log=%s\n' "$STORE/logs/$BUILD_ID-serial.log"
         printf 'egress_log=%s\n' "$STORE/logs/image-build-egress.log"
     }
+}
+
+write_manifest() {
+    # $1 = the manifest's path. Whole or not at all: every value is read
+    # first, and the file appears by one rename — `run` finds either the old
+    # manifest or the new one, never half of either. Status 1, and nothing
+    # written, when image_manifest fails.
+    local body
+    body=$(image_manifest) || return 1
+    printf '%s\n' "$body" > "$1.tmp.$$" && mv -f "$1.tmp.$$" "$1" || { rm -f "$1.tmp.$$"; return 1; }
+}
+
+packages_from_log() {
+    # $1 = the serial log of a VM that ran guest_package_export. Prints the
+    # installed package list the VM printed — or refuses with the reason and
+    # status 1: nothing was printed, the stream is truncated or damaged, or
+    # what arrived does not hash and count to what the VM said it sent.
+    # Lines are matched whole: a line a kernel message split is not a
+    # package line, and a list that lost one does not decode.
+    python3 - "$1" <<'PY'
+import base64, gzip, hashlib, re, sys
+
+def refuse(msg):
+    print(f"ci-jobvm: the package list the VM printed cannot be read: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+lines = [l.rstrip("\n") for l in open(sys.argv[1], errors="replace")]   # text mode: a serial line's \r\n arrives as \n
+head = [m for l in lines if (m := re.fullmatch(r"CI_JOBVM_IMAGE: packages sha256 ([0-9a-f]{64}) lines *([0-9]+)", l))]
+if len(head) != 1:
+    refuse(f"{len(head)} 'packages sha256' line(s), want exactly 1")
+ends = [i for i, l in enumerate(lines) if l == "CI_JOBVM_IMAGE: packages end"]
+if not ends:
+    refuse("truncated — it has no 'packages end' line")
+# (a data line is base64, and never the word that ends the dump)
+chunked = [(i, m.group(1)) for i, l in enumerate(lines) if (m := re.fullmatch(r"CI_JOBVM_IMAGE: packages (?!end$)([A-Za-z0-9+/]+={0,2})", l))]
+if not chunked:
+    refuse("it has no package data line")
+if len(ends) != 1 or ends[0] < chunked[-1][0]:
+    refuse("truncated — package data comes after its 'packages end' line")
+try:
+    data = gzip.decompress(base64.b64decode("".join(c for _, c in chunked), validate=True))
+except Exception as e:
+    refuse(f"the package data does not decode ({type(e).__name__}: {e})")
+try:
+    text = data.decode("utf-8")
+except UnicodeDecodeError:
+    refuse("it is not text")
+if not text.strip():
+    refuse("it is empty")
+sha, n = head[0].group(1), int(head[0].group(2))
+if hashlib.sha256(data).hexdigest() != sha:
+    refuse("its sha256 is not the one the VM printed")
+if text.count("\n") != n:
+    refuse(f"it has {text.count(chr(10))} lines; the VM said {n}")
+sys.stdout.write(text)
+PY
+}
+
+cache_commit_from_log() {
+    # $1 = the serial log of a build. Prints the commit the crates-cache
+    # clone resolved to — or nothing: no cache, or none that was filled. A
+    # line that is there and is not a commit is refused (status 1).
+    local c
+    c=$(grep -a -oE 'CI_JOBVM_IMAGE: cache-commit [0-9a-f]{40}' "$1" | tail -1 | awk '{print $3}') || true
+    if [ -z "$c" ] && grep -aq 'CI_JOBVM_IMAGE: cache-commit' "$1"; then
+        printf 'ci-jobvm: the build VM printed a cache-commit line that names no commit: %s\n' "$(grep -a 'CI_JOBVM_IMAGE: cache-commit' "$1" | tail -1 | cut -c1-160)" >&2
+        return 1
+    fi
+    printf '%s\n' "$c"
+}
+
+listener_note() {
+    # $1 = core | project, $2 = the build's serial log. Only the core's build
+    # script asks the runner's listener for its version; a project layer's has
+    # no such line, so there is nothing to note about it.
+    [ "$1" = core ] || return 0
+    grep -a 'runner listener (build VM)' "$2" | grep -aq 'rc=0, output: [0-9]' && return 0
+    log "note: the runner's listener did not answer in the build VM — $(grep -a 'runner listener (build VM)' "$2" | tail -1 | sed 's/^.*rc=/rc=/' | cut -c1-200); the verification boot decides"
 }
 
 runner_eol_check() {
@@ -1727,19 +2231,61 @@ guest_rust_init() {
 }
 
 guest_cargo_tools() {
-    # $1 = cargo tools to compile into the image, once, instead of by every job.
+    # $1 = cargo tools to compile into the image, once, instead of by every
+    # job: name@X.Y.Z each. The version is the pin, and image verify holds
+    # the image to it.
     local t
     [ -n "$1" ] || return 0
     guest_echo "cargo install $1 (into the image)"
     for t in $1; do
-        printf '%s\n' "run_step 'cargo install $t' as_runner sh -c 'cargo install --locked $t'"
+        printf '%s\n' "run_step 'cargo install $t' as_runner sh -c 'cargo install --locked --version ${t#*@} ${t%%@*}'"
     done
-    echo "echo \"CI_JOBVM_IMAGE: cargo tools: \$(as_runner sh -c 'for t in $1; do ~/.cargo/bin/\$t --version 2>&1 | head -1; done' | tr '\n' ';')\""
+    echo "echo \"CI_JOBVM_IMAGE: cargo tools: \$(as_runner sh -c 'for t in $1; do ~/.cargo/bin/\${t%%@*} --version 2>&1 | head -1; done' | tr '\n' ';')\""
 }
 
 guest_crates_cache() {
+    # Fills the cache from a shallow clone at PROFILE_PROJECT_REF, and says
+    # which commit that ref resolved to — a branch name moves, a commit does
+    # not — so the manifest can record it. Nothing is claimed when the cache
+    # was not filled.
     guest_echo "crates cache for $PROFILE_PROJECT_URL@$PROFILE_PROJECT_REF"
-    printf '%s\n' "out=\$(as_runner sh -c 'git clone -q --depth 1 --branch $PROFILE_PROJECT_REF $PROFILE_PROJECT_URL /home/runner/project-cache && cd /home/runner/project-cache && cargo fetch --locked && cd /home/runner && rm -rf /home/runner/project-cache' 2>&1) && printf '%s\\n' \"\$out\" | tail -1 || echo \"CI_JOBVM_IMAGE: note: the crates cache could not be filled (jobs will fetch crates themselves)\""
+    cat <<CACHE
+if cache_commit=\$(as_runner sh -c 'git clone -q --depth 1 --branch $PROFILE_PROJECT_REF $PROFILE_PROJECT_URL /home/runner/project-cache && cd /home/runner/project-cache && cargo fetch --locked && git rev-parse HEAD && cd /home/runner && rm -rf /home/runner/project-cache' 2>&1); then
+    echo "CI_JOBVM_IMAGE: cache-commit \$(printf '%s\\n' "\$cache_commit" | tail -1)"
+else
+    echo "CI_JOBVM_IMAGE: note: the crates cache could not be filled (jobs will fetch crates themselves): \$(printf '%s\\n' "\$cache_commit" | tail -1 | cut -c1-160)"
+fi
+CACHE
+}
+
+guest_package_export() {
+    # What the image contains, as dpkg knows it when the build is done and
+    # before the cleanup: every installed package, `name=version`, sorted.
+    # Said on the serial console so the host can write it next to the
+    # manifest — gzipped (-n: no file name, no time, so the same list gives
+    # the same bytes) and base64 in lines of at most 200 characters, and
+    # preceded by the list's sha256 and line count, so the host can prove it
+    # got all of it. The kernel console is quietened meanwhile: a printk in
+    # the middle of a line is a lost line on a serial console. The dry run
+    # rehearses this on every boot.
+    cat <<'PACKAGES'
+pk=/tmp/ci-jobvm-packages
+pk_level=$(cut -d' ' -f1 /proc/sys/kernel/printk 2>/dev/null) || pk_level=7
+dmesg -n 1 2>/dev/null || true
+dpkg-query -W -f='${db:Status-Status} ${Package}=${Version}\n' | awk '$1 == "installed" { print substr($0, index($0, " ") + 1) }' | LC_ALL=C sort > "$pk"
+if [ -s "$pk" ]; then
+    echo "CI_JOBVM_IMAGE: packages sha256 $(sha256sum "$pk" | cut -d' ' -f1) lines $(wc -l < "$pk")"
+    gzip -9nc "$pk" | base64 -w 168 | while IFS= read -r chunk; do echo "CI_JOBVM_IMAGE: packages $chunk"; done
+    echo "CI_JOBVM_IMAGE: packages end"
+    dmesg -n "$pk_level" 2>/dev/null || true
+else
+    echo "CI_JOBVM_IMAGE: FAIL packages: dpkg-query printed nothing"
+    dmesg -n "$pk_level" 2>/dev/null || true
+    systemctl poweroff
+    exit 1
+fi
+rm -f "$pk"
+PACKAGES
 }
 
 guest_epilogue() {
@@ -1810,6 +2356,7 @@ DEPENDENCIES
         esac
     done
     has_word "$PROFILE_FEATURES" rust && guest_toolchain_record "$PROFILE_RUST_TOOLCHAIN"
+    guest_package_export
     guest_epilogue
 }
 
@@ -1864,6 +2411,7 @@ guest_project_script() {
     fi
     for f in $PROFILE_FEATURES; do guest_feature_project "$f"; done
     has_word "$PROFILE_FEATURES" rust && guest_toolchain_record "$EFF_RUST_TOOLCHAIN"
+    guest_package_export
     guest_epilogue
 }
 
@@ -1914,7 +2462,7 @@ cmd_image_build() {
         load_core
         verify_core
     fi
-    local port bdir tmp
+    local port bdir tmp pk_staged pk_err
     bid=build-$PROFILE-$(date +%s)
     BUILD_ID=$bid
     OUT_IMAGE=$STORE/golden-$PROFILE.qcow2
@@ -1943,16 +2491,27 @@ cmd_image_build() {
     [ "${VM_RC:-1}" = 0 ] && grep -q 'CI_JOBVM_IMAGE: DONE' "$bdir/serial.log" \
         || { cp -f "$bdir/serial.log" "$STORE/logs/$bid-serial.log"; rm -rf "$bdir"; die "the build VM did not finish (log: $STORE/logs/$bid-serial.log)"; }
     cp -f "$bdir/serial.log" "$STORE/logs/$bid-serial.log"
-    grep -a 'runner listener (build VM)' "$bdir/serial.log" | grep -aq 'rc=0, output: [0-9]' \
-        || log "note: the runner's listener did not answer in the build VM — $(grep -a 'runner listener (build VM)' "$bdir/serial.log" | tail -1 | sed 's/^.*rc=/rc=/' | cut -c1-200); the verification boot decides"
+    listener_note "$PROFILE_LAYER" "$bdir/serial.log"
     grep -a 'CI_JOBVM_IMAGE: ci-jobvm-check-toolchain in /' "$bdir/serial.log" | tail -1 | grep -aq ': rc=0' \
         || log "note: ci-jobvm-check-toolchain did not pass in the build VM — $(grep -a 'CI_JOBVM_IMAGE: ci-jobvm-check-toolchain in /' "$bdir/serial.log" | tail -1 | sed 's/^.*in \/: //' | cut -c1-200); the verification boot decides"
+    # What the image contains is what the build VM said it contains, read
+    # back from its log — before anything is captured: a build whose package
+    # list did not arrive whole yields no image and no manifest.
+    if ! CACHE_COMMIT=$(cache_commit_from_log "$bdir/serial.log" 2>&1); then
+        rm -rf "$bdir"; die "no image captured and no manifest written — $CACHE_COMMIT (build log: $STORE/logs/$bid-serial.log)"
+    fi
+    pk_staged=$STORE/build/$bid.packages
+    if ! pk_err=$({ packages_from_log "$bdir/serial.log" > "$pk_staged"; } 2>&1); then
+        rm -rf "$bdir" "$pk_staged"; die "no image captured and no manifest written — $pk_err (build log: $STORE/logs/$bid-serial.log)"
+    fi
+    PACKAGES_SHA256=$(sha256sum "$pk_staged" | cut -d' ' -f1)
+    log "the image contains $(wc -l < "$pk_staged") packages${CACHE_COMMIT:+; crates cache from $CACHE_COMMIT}"
     out=$OUT_IMAGE
     tmp=$out.tmp.$$
     if [ "$PROFILE_LAYER" = core ]; then
         log "capturing the core image (compressed qcow2)"
         qemu-img convert -c -O qcow2 "$bdir/disk.qcow2" "$tmp" && chmod 444 "$tmp" && mv -f "$tmp" "$out" \
-            || { rm -f "$tmp"; die "could not capture the core image"; }
+            || { rm -f "$tmp" "$pk_staged"; rm -rf "$bdir"; die "could not capture the core image"; }
     else
         # The project image is the build VM's layer: only what differs from the
         # core, with the core as its backing file. Converted with that backing
@@ -1962,12 +2521,16 @@ cmd_image_build() {
         log "capturing the project layer (compressed, on the core)"
         qemu-img convert -q -c -O qcow2 -B "$CORE_IMAGE" -F qcow2 "$bdir/disk.qcow2" "$tmp" \
             && chmod 444 "$tmp" && mv -f "$tmp" "$out" \
-            || { rm -f "$tmp"; die "could not capture the project layer"; }
+            || { rm -f "$tmp" "$pk_staged"; rm -rf "$bdir"; die "could not capture the project layer"; }
         ln -sfn "$(basename "$out")" "$STORE/golden.qcow2"
     fi
     rm -rf "$bdir"
+    # The package list beside the manifest it belongs to, then the manifest —
+    # each by one rename.
+    mv -f "$pk_staged" "$STORE/golden-$PROFILE.packages"
     manifest=$STORE/golden-$PROFILE.manifest
-    image_manifest > "$manifest.tmp" && mv -f "$manifest.tmp" "$manifest"
+    write_manifest "$manifest" || die "could not write the manifest $manifest (the image $out was captured; do not trust it without a manifest)"
+    log "manifest: $manifest; package list: $STORE/golden-$PROFILE.packages"
     kill "$PROXY_PID" 2>/dev/null
     PROXY_PID=
     trap - EXIT INT TERM
@@ -2091,10 +2654,22 @@ if man.get("rust_toolchain", ""):
     cm = get("check-missing")
     if not cm.startswith("rc=1") or "this repository pins 1.23.45" not in cm:
         bad.append(f"ci-jobvm-check-toolchain under a pin this image cannot have: {cm[:160]!r}, want rc=1 naming the pin")
-tools = get("tools")
-for t in man.get("cargo_tools", "").split():
-    if not re.search(re.escape(t) + r"=.*\d+\.\d+", tools):
-        bad.append(f"cargo tool {t} did not report a version")
+# each cargo tool, by exactly the version the manifest names (name@X.Y.Z)
+reported = {}
+for item in get("tools").split("; "):
+    if "=" in item:
+        k, v = item.split("=", 1)
+        reported[k.strip()] = v.strip().rstrip(";")
+for spec in man.get("cargo_tools", "").split():
+    name, _, ver = spec.partition("@")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", ver):
+        bad.append(f"cargo_tools entry {spec!r} names no exact version (name@X.Y.Z)")
+        continue
+    got = reported.get(name)
+    if got is None:
+        bad.append(f"cargo tool {name}: no such binary in ~/.cargo/bin reported a version")
+    elif not re.search(r"(?<![\w.])" + re.escape(ver) + r"(?![\w.])", got):
+        bad.append(f"cargo tool {name}: it reports '{got}', want exactly {ver}")
 if "sudo" in get("runner groups").split():
     bad.append("the runner user is in the sudo group (jobs must not have root)")
 if get("sudo group") != "0":
@@ -2168,6 +2743,11 @@ while [ $# -gt 0 ]; do
         --disk-gb) DISK_GB=${2:?}; shift 2 ;;
         --idle-timeout) IDLE_TIMEOUT=${2:?}; shift 2 ;;
         --job-timeout) JOB_TIMEOUT=${2:?}; shift 2 ;;
+        --max-lifetime)
+            # Refused here, whole, before the command does anything at all.
+            [ $# -ge 2 ] || usage
+            MAX_LIFETIME=$(max_lifetime_ok "$2") || { printf '%s\n\n' "$MAX_LIFETIME" >&2; usage; }
+            shift 2 ;;
         --profile) PROFILE_FILE=${2:?}; shift 2 ;;
         --seed) FUZZ_SEED=${2:?}; shift 2 ;;
         --min-cases) FUZZ_MIN=${2:?}; shift 2 ;;
