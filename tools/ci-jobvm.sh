@@ -469,8 +469,10 @@ layer_size_line() {
     local dir=$1 total disk job result
     total=$(du -sm "$dir" 2>/dev/null | cut -f1) || true
     disk=$(du -sm "$dir/disk.qcow2" 2>/dev/null | cut -f1) || true
-    job=$(tr -d '\r' < "$dir/serial.log" 2>/dev/null | grep -a -oE 'Running job: .*' | head -1 | sed 's/^Running job: //') || true
-    result=$(tr -d '\r' < "$dir/serial.log" 2>/dev/null | grep -a -oE 'completed with result: [A-Za-z]+' | tail -1 | sed 's/^completed with result: //') || true
+    # (the serial log may not exist yet — a VM that ended before its first
+    # line; its absence is not an error to print)
+    job=$(tr -d '\r' 2>/dev/null < "$dir/serial.log" | grep -a -oE 'Running job: .*' | head -1 | sed 's/^Running job: //') || true
+    result=$(tr -d '\r' 2>/dev/null < "$dir/serial.log" | grep -a -oE 'completed with result: [A-Za-z]+' | tail -1 | sed 's/^completed with result: //') || true
     [ -n "$job" ] || job='none (the VM ended without running a job)'
     log "layer of $(basename "$dir") deleted: ${total:-?} MiB as the host saw it — du -sm of the VM's directory on the layer mount just before it was deleted (its copy-on-write layer disk.qcow2: ${disk:-?} MiB; the seed ISO and the serial log are the rest); job: $job${result:+, $result}"
     return 0
@@ -3313,7 +3315,16 @@ MOUNTINFO
     case "$out" in *"; job: none (the VM ended without running a job)") ;; *) die "self-test: a VM that ran no job is not said to have run none (got: $out)" ;; esac
     out=$(layer_size_line "$tmp/layer/gone")
     case "$out" in *"layer of gone deleted: ? MiB as the host saw it"*"disk.qcow2: ? MiB"*"; job: none (the VM ended without running a job)") ;; *) die "self-test: a layer directory that cannot be read is not said with '?' (got: $out)" ;; esac
-    rm -rf "$tmp/layer"
+    # a VM that ended before its serial log existed (seen 2026-12-07: a factory
+    # that could not mint the next configuration): measured, in silence
+    mkdir -p "$tmp/layer/no-serial"
+    head -c 1048576 /dev/zero > "$tmp/layer/no-serial/seed.iso"
+    out=$(layer_size_line "$tmp/layer/no-serial" 2> "$tmp/layer.err")
+    lay_total=${out#*deleted: }; lay_total=${lay_total%% MiB as the host saw*}
+    { [ ! -s "$tmp/layer.err" ] && case "$out" in *"disk.qcow2: ? MiB"*"; job: none (the VM ended without running a job)") ;; *) false;; esac \
+        && [ "$lay_total" -ge 1 ] && [ "$lay_total" -le 2 ]; } \
+        || die "self-test: a VM that ended before its serial log existed is not measured in silence (stderr: '$(cat "$tmp/layer.err")'; line: $out)"
+    rm -rf "$tmp/layer" "$tmp/layer.err"
     echo "ci-jobvm: self-test: a job VM's layer is measured before it is deleted — du -sm of its directory as the host saw it, what that counts said in the line — with the job's name and result from the serial log"
     while read -r opts want; do
         out=$(ram_limit_of "$opts") || die "self-test: no limit read from a mount's options '$opts'"
