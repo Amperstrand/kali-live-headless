@@ -5,9 +5,12 @@
 # golden image, registers itself with a one-time (just-in-time) runner
 # configuration, runs the job, powers off — and the layer is deleted. Nothing
 # a job writes outlives it. The layer and the seed live in tmpfs only — on a
-# tmpfs of the run's own, bounded in size (--ram-limit-gb): a job can write
-# until the host's room for its disk is full — its writes then fail — never
-# until the host's memory is.
+# tmpfs of the run's own, bounded in size (--ram-limit-gb) and mounted
+# noswap: a job can write until the host's room for its disk is full — its
+# writes then fail — never until the host's memory is, and never onto a swap
+# device. What a job wrote is said when its layer is deleted, and what the
+# heaviest job of a profile wrote is in tools/ci-jobvm-need.tsv: a factory
+# whose default limit cannot hold it refuses to start.
 #
 # Four walls, each one measured:
 #   1. The VM's network is QEMU user networking in RESTRICTED mode: it cannot
@@ -96,6 +99,9 @@
 #             itself after --max-lifetime (default 4 hours): a run nobody
 #             dispatches to would otherwise replace its idle VM — and mint
 #             a one-time configuration — forever.
+#             What a job wrote: one line when a job VM's layer is deleted —
+#             how much it held as the host saw it, and the job's name — and,
+#             at the end of the run, the most the layer mount held.
 #             A job VM hands its runner's own logs (_diag) to the host as
 #             data, through a second serial port, once the runner has
 #             exited: after the VM is gone the host keeps them — checked,
@@ -154,17 +160,23 @@
 #   --session-label L   the run's session label: ci- and 8 lower-case hex
 #               digits, anything else is refused. (run only.)
 #   --ram-limit-gb N   how much the layers of one run may hold, in whole
-#               GiB — the size of the tmpfs the run mounts for itself and
-#               unmounts when it ends (run, dry-run, image verify). A job that
-#               writes past it gets an I/O error from its disk (not "no
-#               space left on device": its own filesystem still has room —
-#               its writeback meets the full mount); the host loses at most
-#               the limit. A whole number, at
-#               least 1: no fraction, no unit. Default: the smaller of 12 and
-#               a third of the memory available when the run starts, never
-#               below 2. Where the layers live and the limit are printed at
-#               start. `shell` and `image build` keep their layers on disk and
-#               take no limit.
+#               GiB — the size of the tmpfs the run mounts for itself (noswap:
+#               its pages never reach a swap device) and unmounts when it
+#               ends (run, dry-run, image verify). A job that writes past it
+#               gets an I/O error from its disk (not "no space left on
+#               device": its own filesystem still has room — its writeback
+#               meets the full mount); the host loses at most the limit. A
+#               whole number, at least 1: no fraction, no unit. Default: the
+#               smaller of 12 and a third of the memory available when the run
+#               starts, never below 2. `run` holds its limit against what is
+#               known — tools/ci-jobvm-need.tsv, the heaviest job measured on
+#               the image's profile, times --jobs: a default below that need
+#               refuses to start, before anything is mounted, minted or
+#               registered; an explicit --ram-limit-gb below it starts, and
+#               says so; a profile with no row is said to be unmeasured.
+#               Where the layers live and the limit are printed at start.
+#               `shell` and `image build` keep their layers on disk and take
+#               no limit.
 #   --max-lifetime S   how long the factory may run: a whole number of
 #               seconds, at least 60 (default 14400 = 4 hours). Once it has
 #               elapsed no new VM is started and no one-time configuration is
@@ -220,6 +232,9 @@ RAM_LIMIT_GIVEN=          # --ram-limit-gb, validated (whole GiB); empty: the de
 RAM_LIMIT_MB=             # the size of this run's layer mount (MiB)
 RAM_LIMIT_WHY=            # where the limit comes from, in a log line
 RAM_PEAK_MB=0             # the most this run's layer mount held while a VM ran, as the host saw it (MiB)
+RAM_PEAK_SAID=            # set once the run's line about that most was printed (the end of a factory, or its exit path)
+RAM_AVAIL_MB=             # the memory available when this run chose its limit (MiB)
+NEED_TSV=$HERE/ci-jobvm-need.tsv   # what the heaviest measured job of a profile wrote into its layer (MiB) — in the repository, not in the image
 VM_LAYER_MIN_MB=512       # the room a VM needs on the layer mount to start
 PROBE_STEP_MB=256         # dry-run: the disk-fill probe writes this much at a time
 PROBE_CAP_MB=2048         # ... and at most this much, so the dry run stays short; a smaller limit is reached first
@@ -368,6 +383,7 @@ ram_limit_resolve() {
     local avail gib
     avail=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null)
     case "${avail:-}" in ''|*[!0-9]*) die "could not read the memory available (/proc/meminfo) — not choosing a limit for the layers blindly" ;; esac
+    RAM_AVAIL_MB=$avail
     if [ -n "$RAM_LIMIT_GIVEN" ]; then
         RAM_LIMIT_MB=$((RAM_LIMIT_GIVEN * 1024))
         RAM_LIMIT_WHY="--ram-limit-gb $RAM_LIMIT_GIVEN"
@@ -395,14 +411,69 @@ ram_mount() {
     install -d -m 755 "$RAM_MOUNT_PARENT" || die "could not make $RAM_MOUNT_PARENT"
     RAM_MOUNT=$RAM_MOUNT_PARENT/$name
     mkdir "$RAM_MOUNT" || { RAM_MOUNT=; die "the mount point $RAM_MOUNT_PARENT/$name is already there — a run still going, or one that was killed (tools/ci-jobvm.sh status, then clean)"; }
-    opts="size=${RAM_LIMIT_MB}m,mode=700,uid=$VM_USER,gid=$VM_USER"
+    opts="size=${RAM_LIMIT_MB}m,mode=700,uid=$VM_USER,gid=$VM_USER,noswap"
     if ! mount -t tmpfs -o "$opts" ci-jobvm "$RAM_MOUNT"; then
         rmdir "$RAM_MOUNT" 2>/dev/null || true
         RAM_MOUNT=
         die "could not mount a tmpfs ($opts) at $RAM_MOUNT_PARENT/$name — not starting without it (no fall back to $RAM)"
     fi
+    # noswap is read back from the mount as the kernel renders it, never
+    # assumed from the option that was asked for: a tmpfs without it can put
+    # a layer's pages on a swap device — a disk. Such a mount is not kept.
+    if ! mount_noswap "$RAM_MOUNT"; then
+        umount "$RAM_MOUNT" 2>/dev/null || true
+        rmdir "$RAM_MOUNT" 2>/dev/null || true
+        RAM_MOUNT=
+        die "the layer mount $RAM_MOUNT_PARENT/$name was made, but the kernel does not render noswap among its options — its pages could reach a swap device; not starting"
+    fi
     printf '%s\n' "$$" > "$RAM_MOUNT/owner.pid" 2>/dev/null || true    # who made it: `clean` leaves a mount whose run is alive alone
-    log "layers of this run: $RAM_MOUNT — a tmpfs of at most $((RAM_LIMIT_MB / 1024)) GiB ($RAM_LIMIT_WHY); unmounted when this run ends"
+    log "layers of this run: $RAM_MOUNT — a tmpfs of at most $((RAM_LIMIT_MB / 1024)) GiB, noswap ($RAM_LIMIT_WHY); unmounted when this run ends"
+}
+
+mount_noswap() {
+    # $1 = a mount point. Status 0 when the mount's options, as the kernel
+    # renders them in a mount table (/proc/self/mountinfo: the superblock's
+    # options come after the separator, the file system type and the source),
+    # carry noswap — and the mount is a tmpfs at exactly that point.
+    # CI_JOBVM_MOUNTINFO: another such table (the self-test).
+    awk -v m="$1" '
+        {
+            sep = 0
+            for (i = 1; i <= NF; i++) if ($i == "-") { sep = i; break }
+            if (!sep || $5 != m || $(sep + 1) != "tmpfs") next
+            n = split($(sep + 3), o, ",")
+            for (j = 1; j <= n; j++) if (o[j] == "noswap") found = 1
+        }
+        END { exit found ? 0 : 1 }' "${CI_JOBVM_MOUNTINFO:-/proc/self/mountinfo}" 2>/dev/null
+}
+
+ram_peak_line() {
+    # The one line a run that had a factory ends with about its layer mount:
+    # the most it held, as the host saw it. Printed once — at the end of the
+    # factory, or on its exit path (cleanup) when it did not get there.
+    [ -z "${RAM_PEAK_SAID:-}" ] || return 0
+    [ -n "${RAM_MOUNT:-}" ] || return 0
+    ram_peak_sample
+    RAM_PEAK_SAID=1
+    log "layer mount: at its most $RAM_PEAK_MB MiB of the $RAM_LIMIT_MB MiB limit ($RAM_LIMIT_WHY), as the host saw it"
+    return 0
+}
+
+layer_size_line() {
+    # $1 = a VM's directory on the layer mount, just before it is deleted.
+    # One line per job VM: how much its layer held as the HOST saw it — du
+    # -sm (MiB) of the directory, which is the copy-on-write layer
+    # (disk.qcow2) and what lies beside it (the seed ISO, the serial log) —
+    # and the job the VM ran, read from that serial log. Never a failure
+    # here: a size or a name that cannot be read is said as "?".
+    local dir=$1 total disk job result
+    total=$(du -sm "$dir" 2>/dev/null | cut -f1) || true
+    disk=$(du -sm "$dir/disk.qcow2" 2>/dev/null | cut -f1) || true
+    job=$(tr -d '\r' < "$dir/serial.log" 2>/dev/null | grep -a -oE 'Running job: .*' | head -1 | sed 's/^Running job: //') || true
+    result=$(tr -d '\r' < "$dir/serial.log" 2>/dev/null | grep -a -oE 'completed with result: [A-Za-z]+' | tail -1 | sed 's/^completed with result: //') || true
+    [ -n "$job" ] || job='none (the VM ended without running a job)'
+    log "layer of $(basename "$dir") deleted: ${total:-?} MiB as the host saw it — du -sm of the VM's directory on the layer mount just before it was deleted (its copy-on-write layer disk.qcow2: ${disk:-?} MiB; the seed ISO and the serial log are the rest); job: $job${result:+, $result}"
+    return 0
 }
 
 ram_unmount() {
@@ -509,6 +580,105 @@ ram_mount_owner() {
     esac
     kill -0 "$pid" 2>/dev/null && ps -o args= -p "$pid" 2>/dev/null | grep -q 'ci-jobvm[.]sh' && printf '%s\n' "$pid"
     return 0
+}
+
+# --- what the jobs of a run write: measured, per profile ------------------------
+
+jobs_ok() {
+    # $1 = the value of --jobs. A whole number, at least 1, and nothing else
+    # (the need of a run is a measured size times it). Prints it in plain
+    # decimal or, with status 1, why the value is refused.
+    local why=
+    case "$1" in
+        '') why='it is empty' ;;
+        *[!0-9]*) why='it is not a whole number' ;;
+        ???????*) why='it has more than six digits' ;;
+    esac
+    [ -z "$why" ] || { printf 'ci-jobvm: --jobs must be a whole number, at least 1 — %s: %q\n' "$why" "$1"; return 1; }
+    [ "$((10#$1))" -ge 1 ] || { printf 'ci-jobvm: --jobs must be at least 1 — not %q\n' "$1"; return 1; }
+    printf '%s\n' "$((10#$1))"
+}
+
+need_row() {
+    # $1 = the table (tools/ci-jobvm-need.tsv), $2 = a profile. Prints the
+    # profile's row — what its heaviest measured job wrote into its layer
+    # (MiB), that job's name, the GitHub run id, the date — tab-separated,
+    # as in the table; nothing when there is no row for the profile, or no
+    # table. Status 1, and the reason, for a malformed table — any row of
+    # it, asked for or not: a number nobody can read must not pass for
+    # "not measured". A row is
+    #   profile <TAB> MiB <TAB> job <TAB> run id <TAB> date
+    # Blank lines and #-lines are skipped.
+    [ -r "$1" ] || return 0
+    awk -F'\t' -v p="$2" -v f="$1" '
+        function bad(why) { printf "%s line %d: %s\n", f, NR, why; failed = 1; exit 1 }
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+        NF != 5 { bad("a row has " NF " field(s), want 5: profile, MiB, job, run id, date") }
+        $1 !~ /^[A-Za-z0-9._-]+$/ { bad("its profile name is not a plain token") }
+        $2 !~ /^[0-9]+$/ || $2 + 0 < 1 { bad("its MiB is not a whole number of at least 1") }
+        $3 == "" { bad("it names no job") }
+        $4 !~ /^[0-9]+$/ { bad("its run id is not a number") }
+        $5 !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ { bad("its date is not YYYY-MM-DD") }
+        $1 == p         {
+            if (found) bad("a second row for profile " p)
+            row = $0; found = 1
+        }
+        END { if (!failed && found) print row }
+    ' "$1" || return 1
+    return 0
+}
+
+need_verdict() {
+    # $1 = what the heaviest measured job of a profile wrote into its layer
+    # (MiB), $2 = that job's name, $3 = the GitHub run id, $4 = the date,
+    # $5 = the profile. With JOBS, RAM_LIMIT_MB, RAM_LIMIT_WHY,
+    # RAM_AVAIL_MB and RAM_LIMIT_GIVEN: the need of this run is $1 × --jobs.
+    # A limit below it is refused when nobody chose it (die: status 1, and
+    # nothing else runs); chosen with --ram-limit-gb, it is kept and said. A
+    # limit that holds the need is said too.
+    local need=$(( 10#$1 * JOBS )) gib=$(( (10#$1 * JOBS + 1023) / 1024 )) known
+    known="the heaviest job measured on profile $5 wrote $1 MiB into its layer ($2, run $3, $4; $(basename "$NEED_TSV"))"
+    if [ "$RAM_LIMIT_MB" -lt "$need" ]; then
+        if [ -n "$RAM_LIMIT_GIVEN" ]; then
+            log "note: --ram-limit-gb $RAM_LIMIT_GIVEN ($RAM_LIMIT_MB MiB) is below what the jobs of this run are known to need — about $need MiB ($known; × --jobs $JOBS). Starting, as chosen: a job that writes past the limit dies of an I/O error"
+            return 0
+        fi
+        die "not starting: the layer limit of this run is $RAM_LIMIT_MB MiB ($RAM_LIMIT_WHY), below what its jobs are known to need — about $need MiB ($known; × --jobs $JOBS). Memory available: ${RAM_AVAIL_MB:-?} MiB. Start anyway with --ram-limit-gb $gib ($(( gib * 1024 )) MiB) — a job that writes past it dies of an I/O error — or with fewer --jobs. Nothing was mounted, minted or registered."
+    fi
+    log "what the jobs of this run write: about $need MiB is known ($known; × --jobs $JOBS) and the limit of $RAM_LIMIT_MB MiB holds it"
+    return 0
+}
+
+ram_need_check() {
+    # `run`, before anything is made: holds this run's limit (ram_limit_resolve
+    # first) against what is known about the jobs it will run — the row of
+    # the image's profile (its manifest names it; tools/ci-jobvm-need.tsv
+    # holds the row), times --jobs (need_verdict). An image this tool did
+    # not build, a missing table, a profile without a row: nothing is
+    # measured, and that is said — the run starts as it did before, bounded
+    # by its limit. A malformed table is refused. Needs IMAGE.
+    local img m profile row need_mib job run_id date
+    img=$(readlink -f "$IMAGE")
+    m=${img%.qcow2}.manifest
+    profile=
+    [ ! -r "$m" ] || profile=$(man_get "$m" profile)
+    if [ -z "$profile" ]; then
+        log "note: what the jobs of this run write is not measured — $(basename "$img") was not built by this tool, or its manifest names no profile: no row to hold the limit against"
+        return 0
+    fi
+    if [ ! -r "$NEED_TSV" ]; then
+        log "note: what the jobs of this run write is not measured — there is no table at $NEED_TSV"
+        return 0
+    fi
+    if ! row=$(need_row "$NEED_TSV" "$profile"); then
+        die "not starting: the table of what jobs write cannot be read — $row. Fix it; a number nobody can check is neither a need nor 'not measured'. Nothing was mounted, minted or registered."
+    fi
+    if [ -z "$row" ]; then
+        log "note: what the jobs of this run write is not measured — no row for profile $profile in $NEED_TSV"
+        return 0
+    fi
+    IFS=$'\t' read -r _ need_mib job run_id date <<< "$row"
+    need_verdict "$need_mib" "$job" "$run_id" "$date" "$profile"
 }
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 ns_running() { ip netns list 2>/dev/null | grep -qw "$NS"; }
@@ -1132,6 +1302,8 @@ teardown_vm() {
         if [ "${2:-}" != no-log ]; then
             mkdir -p "$STORE/logs"
             cp -f "$dir/serial.log" "$STORE/logs/$(basename "$dir")-serial.log" 2>/dev/null || true
+            # what the layer held, said before it is gone (a VM on the layer mount: a job, a dry run, a verification)
+            [ -z "${RAM_MOUNT:-}" ] || layer_size_line "$dir"
         fi
         rm -rf "$dir"
     fi
@@ -1423,6 +1595,8 @@ cleanup() {
     [ -n "$had" ] && [ -e "$STORE/logs/$had-diag.tgz" ] && log "$(diag_keep "$STORE/logs/$had-diag.tgz" "${jit:-}")"
     [ -n "$PROXY_PID" ] && kill "$PROXY_PID" 2>/dev/null
     [ -n "$PROXY_PID" ] && wait "$PROXY_PID" 2>/dev/null || true
+    # a factory that did not reach its own last line: the mount's most is said here
+    [ -z "${FACTORY_STARTED:-}" ] || ram_peak_line
     # the layers of this run — the memory they held — last, once nothing has them open
     ram_unmount
     [ -n "${CI_JOBVM_ALLOWLIST:-}" ] && rm -f "$LIB/ci-jobvm-allow.list.run"
@@ -1568,6 +1742,13 @@ cmd_run() {
     IMAGE=${IMAGE:-$GOLDEN}
     [ -r "$IMAGE" ] || { printf 'ci-jobvm: no image at %s (tools/ci-jobvm.sh image build --profile ...)\n' "$IMAGE" >&2; exit 3; }
     check_image_chain "$IMAGE"
+    # How much the layers of this factory may hold — every job's, the seed
+    # of each, the egress log — and whether that is known to be enough for
+    # its jobs: said, or refused, BEFORE anything is minted, mounted or
+    # registered, and before anything is asked of GitHub. A job writes into
+    # host memory at most the limit (a tmpfs of the factory's own, noswap).
+    ram_limit_resolve
+    ram_need_check
     # The registration credential: a token limited to this one repository is
     # the right one (CI_JOBVM_GH_TOKEN, or _FILE: fine-grained, Administration
     # write, one repository). Without it the factory uses whatever gh is logged
@@ -1585,11 +1766,8 @@ cmd_run() {
     # nowhere else.
     resolve_session_label
     announce_session_label "$SESSION_LABEL"
-    # The layers of this factory — every job's, the seed of each, the egress
-    # log — on a tmpfs of the factory's own, bounded: a job writes into host
-    # memory at most the limit. The exit trap is armed first, so a signal on
-    # the way in still takes the mount away.
-    ram_limit_resolve
+    # The exit trap is armed first, so a signal on the way in still takes the
+    # mount away.
     trap cleanup EXIT INT TERM
     ram_mount "run-$$"
     need_tmpfs_ram
@@ -1650,6 +1828,7 @@ cmd_run() {
     done
     cp -f "$RAM_MOUNT/egress.log" "$STORE/logs/egress-$started.log"
     [ -z "$FACTORY_STOP" ] || [ "$done" -ge "$JOBS" ] || log "factory stopped before its jobs were done: $FACTORY_STOP ($done of $JOBS job(s) done)"
+    ram_peak_line                     # the most the mount held this run — once
     log "factory finished: $done job(s). Egress decisions: $(grep -cE ' (ALLOW|DENY|FAIL) ' "$RAM_MOUNT/egress.log") — $STORE/logs/egress-$started.log"
 }
 
@@ -2939,8 +3118,30 @@ LIMITS
             || die "self-test: '$args' did not refuse --ram-limit-gb, an option it has not (rc=$rc)"
     done
     rc=0; out=$("$0" --help 2>&1) || rc=$?
-    { [ "$rc" = 2 ] && case "$out" in *'[--ram-limit-gb N]'*'a third of the memory available when the run starts, never'*'below 2.'*) true;; *) false;; esac; } \
+    { [ "$rc" = 2 ] && case "$out" in *'[--ram-limit-gb N]'*'a third of the memory available when the run'*'starts, never below 2.'*) true;; *) false;; esac; } \
         || die "self-test: the usage does not say what --ram-limit-gb bounds and what its default is (rc=$rc)"
+    case "$out" in
+        *'(noswap:'*'its pages never reach a swap device)'*'ci-jobvm-need.tsv'*'a default below that'*'refuses to start, before anything is mounted, minted or'*'registered'*'an explicit --ram-limit-gb below it starts, and'*) ;;
+        *) die "self-test: the usage does not say that the layer mount is noswap, nor how run holds its limit against what was measured (the table, the refusal, an explicit limit)" ;;
+    esac
+    for v in 1 5 012 999999; do
+        out=$(jobs_ok "$v") || die "self-test: --jobs $v was refused"
+        [ "$out" = "$((10#$v))" ] || die "self-test: --jobs $v was taken as '$out'"
+    done
+    for v in 0 00 abc '' 1.5 -1 +2 ' 2' 2.5 1000000; do
+        rc=0; out=$(jobs_ok "$v" 2>&1) || rc=$?
+        { [ "$rc" = 1 ] && case "$out" in *'--jobs must'*) true;; *) false;; esac; } \
+            || die "self-test: --jobs '$v' was accepted, or refused without saying so (rc=$rc: $out)"
+    done
+    rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" run --repo Amperstrand/x --jobs 0 2>&1 >/dev/null) || rc=$?
+    { [ "$rc" = 2 ] && case "$out" in *'--jobs must be at least 1'*) true;; *) false;; esac; } \
+        || die "self-test: run did not refuse --jobs 0 before anything else (rc=$rc)"
+    rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" run --repo Amperstrand/x --jobs 2>&1 >/dev/null) || rc=$?
+    [ "$rc" = 2 ] || die "self-test: run accepted --jobs without a value (rc=$rc)"
+    rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" run --repo Amperstrand/x --jobs 3 2>&1 >/dev/null) || rc=$?
+    { [ "$rc" != 2 ] && case "$out" in *'no CI network'*) true;; *) false;; esac; } \
+        || die "self-test: --jobs 3 did not pass validation — the refusal is about something else (rc=$rc: $(printf '%s' "$out" | tail -1 | cut -c1-160))"
+    echo "ci-jobvm: self-test: --jobs is a whole number, at least 1, refused before anything else — the need of a run is a measured size times it"
     echo "ci-jobvm: self-test: --ram-limit-gb is a whole number of GiB, at least 1, refused before anything else; the limit nobody chose is the smaller of 12 and a third of the memory available, never below 2; only run, dry-run and image verify take it"
 
     # The layer mount of a run — made, checked, taken away — with stand-ins
@@ -2977,12 +3178,17 @@ exit 0
 STUB
     chmod +x "$stubm"/*
     mntp=$(readlink -f "$tmp")/mnt
-    out=$( PATH="$stubm:$PATH" MOUNT_STUB_ARGS="$tmp/mount.args" RAM_LIMIT_MB=2048 RAM_LIMIT_WHY='the default: a test' RAM_MOUNT_PARENT=$mntp ram_mount selftest 2>&1 )
-    { [ -f "$tmp/mount.args" ] && [ "$(paste -sd' ' "$tmp/mount.args")" = "-t tmpfs -o size=2048m,mode=700,uid=$VM_USER,gid=$VM_USER ci-jobvm $mntp/selftest" ]; } \
-        || die "self-test: the layer mount is not made as a tmpfs of the limit's size, the VM user's, mode 700, at a mount point of the run's own (got: $(paste -sd' ' "$tmp/mount.args" 2>/dev/null))"
+    # noswap is asked for AND read back from the mount as the kernel renders
+    # it (mount_noswap reads a mount table: /proc/self/mountinfo, or
+    # CI_JOBVM_MOUNTINFO — a stand-in here, and never set outside these stand-ins)
+    [ -z "${CI_JOBVM_MOUNTINFO:-}" ] || die "self-test: CI_JOBVM_MOUNTINFO is set in this environment — unset it: it would stand between the tool and the kernel's mount table"
+    printf '%s\n' "36 30 0:49 / $mntp/selftest rw,relatime shared:5 - tmpfs ci-jobvm rw,relatime,size=2048m,mode=700,uid=997,gid=997,noswap" > "$tmp/mountinfo.noswap"
+    out=$( PATH="$stubm:$PATH" MOUNT_STUB_ARGS="$tmp/mount.args" CI_JOBVM_MOUNTINFO="$tmp/mountinfo.noswap" RAM_LIMIT_MB=2048 RAM_LIMIT_WHY='the default: a test' RAM_MOUNT_PARENT=$mntp ram_mount selftest 2>&1 )
+    { [ -f "$tmp/mount.args" ] && [ "$(paste -sd' ' "$tmp/mount.args")" = "-t tmpfs -o size=2048m,mode=700,uid=$VM_USER,gid=$VM_USER,noswap ci-jobvm $mntp/selftest" ]; } \
+        || die "self-test: the layer mount is not made as a tmpfs of the limit's size, the VM user's, mode 700, noswap, at a mount point of the run's own (got: $(paste -sd' ' "$tmp/mount.args" 2>/dev/null))"
     case "$out" in
-        *"ci-jobvm: layers of this run: $mntp/selftest — a tmpfs of at most 2 GiB (the default: a test); unmounted when this run ends"*) ;;
-        *) die "self-test: where the layers live and the limit are not said when the mount is made (got: $out)" ;;
+        *"ci-jobvm: layers of this run: $mntp/selftest — a tmpfs of at most 2 GiB, noswap (the default: a test); unmounted when this run ends"*) ;;
+        *) die "self-test: where the layers live, the limit and noswap are not said when the mount is made (got: $out)" ;;
     esac
     { [ -f "$mntp/selftest/owner.pid" ] && [ "$(cat "$mntp/selftest/owner.pid")" = "$$" ]; } || die "self-test: the layer mount does not record who made it"
     ram_check() {
@@ -3017,7 +3223,7 @@ STUB
     rc=0; out=$( trap 'printf "%s\\n" "RAM_MOUNT=[$RAM_MOUNT]" > "$tmp/ram.after"' EXIT
                  PATH="$stubm:$PATH" MOUNT_STUB_ARGS="$tmp/mount.args2" MOUNT_STUB_FAIL=1 RAM_LIMIT_MB=2048 RAM_LIMIT_WHY=t RAM_MOUNT_PARENT=$mntp ram_mount nosuch 2>&1 ) || rc=$?
     { [ "$rc" = 1 ] && [ ! -e "$mntp/nosuch" ] && [ "$(cat "$tmp/ram.after" 2>/dev/null)" = "RAM_MOUNT=[]" ] \
-        && case "$out" in *"could not mount a tmpfs (size=2048m,mode=700,uid=$VM_USER,gid=$VM_USER) at $mntp/nosuch — not starting without it (no fall back to $RAM)"*) true;; *) false;; esac; } \
+        && case "$out" in *"could not mount a tmpfs (size=2048m,mode=700,uid=$VM_USER,gid=$VM_USER,noswap) at $mntp/nosuch — not starting without it (no fall back to $RAM)"*) true;; *) false;; esac; } \
         || die "self-test: a layer mount that cannot be made is not refused with its mount point gone (rc=$rc: $(printf '%s\n' "$out" | tail -1 | cut -c1-220); left: $(cat "$tmp/ram.after" 2>/dev/null))"
     # a mount point that is already there: refused, and nothing is mounted over it
     mkdir "$mntp/taken"
@@ -3025,6 +3231,35 @@ STUB
     { [ "$rc" = 1 ] && [ ! -e "$tmp/mount.args3" ] && case "$out" in *"the mount point $mntp/taken is already there"*) true;; *) false;; esac; } \
         || die "self-test: a mount point that is already there is mounted over, or not refused (rc=$rc: $(printf '%s\n' "$out" | tail -1 | cut -c1-220))"
     rmdir "$mntp/taken"
+    # noswap asked for and NOT among the options the kernel renders: the
+    # mount is taken away again and the run refused — a tmpfs whose pages
+    # can reach a swap device is never kept, whatever was asked for
+    printf '%s\n' "36 30 0:49 / $mntp/swappy rw,relatime - tmpfs ci-jobvm rw,relatime,size=2048m,mode=700,uid=997,gid=997" > "$tmp/mountinfo.plain"
+    rc=0; out=$( trap 'printf "%s\\n" "RAM_MOUNT=[$RAM_MOUNT]" > "$tmp/ram.after2"' EXIT
+                 PATH="$stubm:$PATH" MOUNT_STUB_ARGS="$tmp/mount.args4" CI_JOBVM_MOUNTINFO="$tmp/mountinfo.plain" RAM_LIMIT_MB=2048 RAM_LIMIT_WHY=t RAM_MOUNT_PARENT=$mntp ram_mount swappy 2>&1 ) || rc=$?
+    { [ "$rc" = 1 ] && [ ! -e "$mntp/swappy" ] && [ "$(cat "$tmp/ram.after2" 2>/dev/null)" = "RAM_MOUNT=[]" ] \
+        && [ "$(paste -sd' ' "$tmp/mount.args4")" = "-t tmpfs -o size=2048m,mode=700,uid=$VM_USER,gid=$VM_USER,noswap ci-jobvm $mntp/swappy" ] \
+        && case "$out" in *"STUB umount $mntp/swappy"*"ci-jobvm: the layer mount $mntp/swappy was made, but the kernel does not render noswap among its options — its pages could reach a swap device; not starting"*) true;; *) false;; esac; } \
+        || die "self-test: a layer mount the kernel made without noswap is kept, or not refused (rc=$rc: $(printf '%s\n' "$out" | tail -1 | cut -c1-220); left: $(cat "$tmp/ram.after2" 2>/dev/null))"
+    # the reading itself, on mount tables written as /proc/self/mountinfo has its lines: found
+    # for the mount asked about — with optional fields before the separator — and nowhere else
+    local m m_ok lay lay_total lay_tail needtab nrow nwhy nknown nprof nl_r nl_n nl_c nl_a nl_t nl_m nl_j
+    cat > "$tmp/mountinfo.mixed" <<'MOUNTINFO'
+22 1 0:21 / /run rw,nosuid,nodev shared:1 - tmpfs tmpfs rw,size=3283260k,nr_inodes=820815,mode=755,inode64
+3918 3470 0:183 / /run/ci-jobvm/run-4242 rw,relatime shared:5 master:3 - tmpfs ci-jobvm rw,size=2097152k,mode=700,uid=997,gid=997,noswap
+3919 3470 0:184 / /run/ci-jobvm/other rw,relatime - tmpfs ci-jobvm rw,size=2097152k,mode=700,uid=997,gid=997,noswap
+3920 3470 0:185 / /run/ci-jobvm/plain rw,relatime - tmpfs ci-jobvm rw,size=2097152k,mode=700,uid=997,gid=997
+3921 3470 0:186 / /run/ci-jobvm/notmpfs rw,relatime - ext4 /dev/sda1 rw,noswap
+MOUNTINFO
+    for m in /run/ci-jobvm/run-4242 /run/ci-jobvm/other; do
+        CI_JOBVM_MOUNTINFO="$tmp/mountinfo.mixed" mount_noswap "$m" 2>/dev/null \
+            || die "self-test: noswap is not found among the options the kernel renders for $m"
+    done
+    for m in /run/ci-jobvm/plain /run/ci-jobvm/notmpfs /run/ci-jobvm/nowhere /run; do
+        CI_JOBVM_MOUNTINFO="$tmp/mountinfo.mixed" mount_noswap "$m" 2>/dev/null && m_ok=1 || m_ok=0
+        [ "$m_ok" = 0 ] || die "self-test: a mount without noswap as the kernel renders it ($m) is taken for one whose pages cannot be swapped"
+    done
+    echo "ci-jobvm: self-test: the layer mount is made noswap, and noswap is read back from the mount table as the kernel renders it — a mount without it is taken away and refused; a mount that is no tmpfs, or another mount's noswap, does not count"
     rm -f "$mntp/selftest/owner.pid"      # the real unmount takes the mount's files with it; the stand-in leaves them
     out=$( PATH="$stubm:$PATH" TARGET_STUB="$mntp/selftest" RAM_MOUNT=$mntp/selftest ram_unmount )
     { [ "$out" = "STUB umount $mntp/selftest" ] && [ ! -e "$mntp/selftest" ] && [ -d "$mntp" ]; } \
@@ -3043,6 +3278,43 @@ STUB
       RAM_MOUNT='' RAM_PEAK_MB=7
       USED_STUB=99 ram_peak_sample
       [ "$RAM_PEAK_MB" = 7 ] || exit 1 ) || die "self-test: the most the layer mount held is not kept across the readings of a VM, or is taken without a mount"
+    # ... said once per run: at the end, or on the exit path — never twice, and not without a mount
+    # (called as the factory calls it, not in a command substitution: the
+    # "said" lives in the calling shell)
+    ( PATH="$stubm:$PATH" RAM_MOUNT=$mntp/selftest RAM_PEAK_MB=0 RAM_PEAK_SAID='' RAM_LIMIT_MB=2048 RAM_LIMIT_WHY='--ram-limit-gb 2'
+      USED_STUB=1500 ram_peak_line > "$tmp/peak.out"
+      [ "$(cat "$tmp/peak.out")" = 'ci-jobvm: layer mount: at its most 1500 MiB of the 2048 MiB limit (--ram-limit-gb 2), as the host saw it' ] || { echo "got: $(cat "$tmp/peak.out")"; exit 1; }
+      USED_STUB=2000 ram_peak_line > "$tmp/peak.out"
+      [ ! -s "$tmp/peak.out" ] || { echo "said twice: $(cat "$tmp/peak.out")"; exit 1; }
+      [ "$RAM_PEAK_MB" = 1500 ] || exit 1
+      RAM_PEAK_SAID=''
+      RAM_MOUNT=''
+      USED_STUB=99 ram_peak_line > "$tmp/peak.out"
+      [ ! -s "$tmp/peak.out" ] || { echo "said without a mount: $(cat "$tmp/peak.out")"; exit 1; } ) \
+        || die "self-test: the line about the most the layer mount held is not said once per run, with the limit and where it is from"
+    # What a job VM's layer held, said before the directory goes: du -sm of
+    # the directory (the layer, and what lies beside it) and the job's name
+    # from the serial log — on a stand-in directory.
+    lay=$tmp/layer/ci-jobvm-20261207T120000Z-4242
+    mkdir -p "$lay"
+    head -c 3145728 /dev/zero > "$lay/disk.qcow2"
+    head -c 1048576 /dev/zero > "$lay/seed.iso"      # whole MiB: what is counted is told apart from the layer alone
+    printf 'ci-jobvm login: 2026-12-07 12:00:05Z: Running job: build (x86_64-unknown-linux-musl, x86_64, musl-gcc, strip)\r\n2026-12-07 12:00:09Z: Job build (x86_64-unknown-linux-musl, x86_64, musl-gcc, strip) completed with result: Failed\r\n' > "$lay/serial.log"
+    out=$(layer_size_line "$lay")
+    lay_total=${out#*deleted: }; lay_total=${lay_total%% MiB as the host saw*}
+    lay_tail=' MiB as the host saw it — du -sm of the VM'"'"'s directory on the layer mount just before it was deleted (its copy-on-write layer disk.qcow2: 3 MiB; the seed ISO and the serial log are the rest); job: build (x86_64-unknown-linux-musl, x86_64, musl-gcc, strip), Failed'
+    [ "$out" = "ci-jobvm: layer of ci-jobvm-20261207T120000Z-4242 deleted: $lay_total$lay_tail" ] \
+        || die "self-test: the layer line does not say how much was counted, of what, and the job's name and result (got: $out)"
+    case "$lay_total" in ''|*[!0-9]*) die "self-test: the layer line names no whole number of MiB (got: '$lay_total')" ;; esac
+    { [ "$lay_total" -ge 4 ] && [ "$lay_total" -le 5 ]; } \
+        || die "self-test: the layer line's MiB ($lay_total) is not du -sm of a stand-in holding a 3 MiB layer and a 1 MiB seed — the directory, not the layer alone"
+    : > "$lay/serial.log"
+    out=$(layer_size_line "$lay")
+    case "$out" in *"; job: none (the VM ended without running a job)") ;; *) die "self-test: a VM that ran no job is not said to have run none (got: $out)" ;; esac
+    out=$(layer_size_line "$tmp/layer/gone")
+    case "$out" in *"layer of gone deleted: ? MiB as the host saw it"*"disk.qcow2: ? MiB"*"; job: none (the VM ended without running a job)") ;; *) die "self-test: a layer directory that cannot be read is not said with '?' (got: $out)" ;; esac
+    rm -rf "$tmp/layer"
+    echo "ci-jobvm: self-test: a job VM's layer is measured before it is deleted — du -sm of its directory as the host saw it, what that counts said in the line — with the job's name and result from the serial log"
     while read -r opts want; do
         out=$(ram_limit_of "$opts") || die "self-test: no limit read from a mount's options '$opts'"
         [ "$out" = "$want" ] || die "self-test: the limit read from '$opts' is $want, got $out"
@@ -3096,6 +3368,149 @@ RUNS
     done
     [ "$(body_of wait_vm | grep -c 'ram_peak_sample')" = 2 ] || die "self-test: the host no longer reads how much its layer mount holds while a VM runs, and once more when it has exited"
     echo "ci-jobvm: self-test: every run that mounts its layers arms the exit trap first, and the exit path takes the mount away once the VM is gone and the proxy stopped; the factory asks for its mount before every VM (read from the source — the runs themselves are not run here)"
+
+    # What a job writes — the table in the repository (one row per profile),
+    # the need of a run (the row × --jobs), and the factory's refusal before
+    # anything is made. The table: found, not found, malformed (each way);
+    # the real one read back whole.
+    needtab=$tmp/need.tsv
+    njob='build (mipsel-unknown-linux-musl, mipsel_24kc, mipsel-linux-muslsf-gcc, true)'
+    nrow=$'cdk-walletd\t1036\t'"$njob"$'\t47672636247\t2026-12-06'
+    printf '%s\n' \
+        '# what the heaviest measured job of a profile wrote into its layer' \
+        '' \
+        $'# profile\tMiB\tjob\trun id\tdate' \
+        "$nrow" \
+        $'tollgate-s3-rs\t0340\ttest (VM)\t47671918882\t2026-12-06' \
+        $'   # an indented comment, with a tab\there' \
+        > "$needtab"
+    out=$(need_row "$needtab" cdk-walletd) || die "self-test: the row of a profile that has one is refused (got: $out)"
+    [ "$out" = "$nrow" ] || die "self-test: the row read for cdk-walletd is not the table's (got: $out)"
+    out=$(need_row "$needtab" micronuts) || die "self-test: a profile without a row is refused (got: $out)"
+    [ -z "$out" ] || die "self-test: a profile without a row is given one (got: $out)"
+    out=$(need_row "$tmp/no-such-table.tsv" cdk-walletd) || die "self-test: a missing table is refused (got: $out)"
+    [ -z "$out" ] || die "self-test: a missing table gives a row (got: $out)"
+    need_bad() {
+        # --self-test only. $1 = a row put after the good one, $2 = what the
+        # refusal must say after 'line 2: ', $3 = the profile asked for (the
+        # good row's by default): a malformed row refuses the whole table.
+        printf '%s\n' "$nrow" "$1" > "$tmp/need.bad.tsv"
+        rc=0; out=$(need_row "$tmp/need.bad.tsv" "${3:-cdk-walletd}" 2>&1) || rc=$?
+        { [ "$rc" = 1 ] && [ "$out" = "$tmp/need.bad.tsv line 2: $2" ]; } \
+            || die "self-test: a malformed row is not refused with exactly '$2' (asked for ${3:-cdk-walletd}; rc=$rc: $out)"
+    }
+    need_bad $'a\t1\tjob' 'a row has 3 field(s), want 5: profile, MiB, job, run id, date'
+    need_bad $'a\t1\tjob\t1\t2026-12-06\textra' 'a row has 6 field(s), want 5: profile, MiB, job, run id, date'
+    need_bad $'a!\t1\tjob\t1\t2026-12-06' 'its profile name is not a plain token'
+    need_bad $'a\tbig\tjob\t1\t2026-12-06' 'its MiB is not a whole number of at least 1'
+    need_bad $'a\t0\tjob\t1\t2026-12-06' 'its MiB is not a whole number of at least 1'
+    need_bad $'a\t1\t\t1\t2026-12-06' 'it names no job'
+    need_bad $'a\t1\tjob\trun7\t2026-12-06' 'its run id is not a number'
+    need_bad $'a\t1\tjob\t1\t2026-12-6' 'its date is not YYYY-MM-DD'
+    need_bad "$nrow" 'a second row for profile cdk-walletd'
+    need_bad $'a\t1\tjob' 'a row has 3 field(s), want 5: profile, MiB, job, run id, date' micronuts
+    [ -r "$NEED_TSV" ] || die "self-test: $NEED_TSV — the table of what the jobs of a profile write — is not in this tree"
+    out=$(need_row "$NEED_TSV" self-test-no-such-profile) || die "self-test: the table of what jobs write in this repository is malformed: $out"
+    [ -z "$out" ] || die "self-test: a profile that is not in the table gets a row (got: $out)"
+    nprof=$(grep -v '^[[:space:]]*#' "$NEED_TSV" | grep -v '^[[:space:]]*$' | cut -f1) || true
+    for p in $nprof; do
+        out=$(need_row "$NEED_TSV" "$p") || die "self-test: $NEED_TSV: the row of $p is refused: $out"
+        [ "$(printf '%s\n' "$out" | cut -f1)" = "$p" ] || die "self-test: $NEED_TSV: asking for $p gives another profile's row (got: $out)"
+    done
+    [ -n "$nprof" ] || echo "ci-jobvm: self-test: note: $NEED_TSV holds no row yet — nothing is measured"
+    # the need of a run: the row × --jobs — and what becomes of the limit
+    nv() {
+        # --self-test only. need_verdict in a subshell with a run's values:
+        # $1 --jobs, $2 the limit (MiB), $3 --ram-limit-gb ('' = the default),
+        # $4 where the limit is from, $5 the memory available (MiB), then the
+        # row's MiB, the job's name and the profile.
+        ( JOBS=$1 RAM_LIMIT_MB=$2 RAM_LIMIT_GIVEN=$3 RAM_LIMIT_WHY=$4 RAM_AVAIL_MB=$5 need_verdict "$6" "$7" 47672636247 2026-12-06 "$8" ) 2>&1
+    }
+    nknown='the heaviest job measured on profile cdk-walletd wrote 1036 MiB into its layer (build (mipsel), run 47672636247, 2026-12-06; ci-jobvm-need.tsv)'
+    nwhy='the default: the smaller of 12 and a third of the 13112 MiB available'
+    rc=0; out=$(nv 5 2048 '' "$nwhy" 13112 1036 'build (mipsel)' cdk-walletd) || rc=$?
+    { [ "$rc" = 1 ] && [ "$(printf '%s\n' "$out" | wc -l)" = 1 ] \
+        && [ "$out" = "ci-jobvm: not starting: the layer limit of this run is 2048 MiB ($nwhy), below what its jobs are known to need — about 5180 MiB ($nknown; × --jobs 5). Memory available: 13112 MiB. Start anyway with --ram-limit-gb 6 (6144 MiB) — a job that writes past it dies of an I/O error — or with fewer --jobs. Nothing was mounted, minted or registered." ]; } \
+        || die "self-test: a default limit below the need is not refused, in one line naming the need, the limit and where it is from, the memory available and the flag (rc=$rc: $out)"
+    rc=0; out=$(nv 5 1024 1 '--ram-limit-gb 1' '' 1036 'build (mipsel)' cdk-walletd) || rc=$?
+    { [ "$rc" = 0 ] && [ "$(printf '%s\n' "$out" | wc -l)" = 1 ] \
+        && [ "$out" = "ci-jobvm: note: --ram-limit-gb 1 (1024 MiB) is below what the jobs of this run are known to need — about 5180 MiB ($nknown; × --jobs 5). Starting, as chosen: a job that writes past the limit dies of an I/O error" ]; } \
+        || die "self-test: an explicit limit below the need does not start with a line that says so (rc=$rc: $out)"
+    rc=0; out=$(nv 1 2048 '' "$nwhy" 13112 1036 'build (mipsel)' cdk-walletd) || rc=$?
+    { [ "$rc" = 0 ] && [ "$out" = "ci-jobvm: what the jobs of this run write: about 1036 MiB is known ($nknown; × --jobs 1) and the limit of 2048 MiB holds it" ]; } \
+        || die "self-test: a limit that holds the need is not said to (rc=$rc: $out)"
+    rc=0; out=$(nv 2 2048 '' "$nwhy" 13112 1036 'build (mipsel)' cdk-walletd) || rc=$?
+    { [ "$rc" = 1 ] && case "$out" in *'about 2072 MiB'*'Start anyway with --ram-limit-gb 3 (3072 MiB)'*) true;; *) false;; esac; } \
+        || die "self-test: the need is not the row times --jobs — one job fits 2048 MiB, two do not (rc=$rc: $out)"
+    rc=0; out=$(nv 2 2072 '' "$nwhy" 13112 1036 'build (mipsel)' cdk-walletd) || rc=$?
+    { [ "$rc" = 0 ] && case "$out" in *'about 2072 MiB'*'holds it'*) true;; *) false;; esac; } \
+        || die "self-test: a limit equal to the need is refused (rc=$rc: $out)"
+    rc=0; out=$(nv 3 2048 '' "$nwhy" 13112 0340 'test (VM)' tollgate-s3-rs) || rc=$?
+    { [ "$rc" = 0 ] && case "$out" in *'about 1020 MiB is known'*'wrote 0340 MiB'*'× --jobs 3'*) true;; *) false;; esac; } \
+        || die "self-test: a row's MiB with a leading zero is read as octal (rc=$rc: $out)"
+    rc=0; out=$(nv 4 4095 '' "$nwhy" 13112 1024 'x' core) || rc=$?
+    { [ "$rc" = 1 ] && case "$out" in *'about 4096 MiB'*'Start anyway with --ram-limit-gb 4 (4096 MiB)'*) true;; *) false;; esac; } \
+        || die "self-test: the flag a refusal names is not the smallest whole GiB that holds the need (rc=$rc: $out)"
+    rc=0; out=$(nv 5 2048 '' "$nwhy" '' 1036 'build (mipsel)' cdk-walletd) || rc=$?
+    { [ "$rc" = 1 ] && case "$out" in *'Memory available: ? MiB'*) true;; *) false;; esac; } \
+        || die "self-test: a refusal without a reading of the memory available does not say so, in the place the reading goes (rc=$rc: $out)"
+    # the factory's check as a whole: the image's manifest names the profile
+    mkdir -p "$tmp/img"
+    head -c 4096 /dev/zero > "$tmp/img/plain.qcow2"
+    printf 'profile=%s\nlayer=project\n' unmeasured > "$tmp/img/golden-unmeasured.manifest"
+    head -c 4096 /dev/zero > "$tmp/img/golden-unmeasured.qcow2"
+    printf 'profile=%s\nlayer=project\n' cdk-walletd > "$tmp/img/golden-cdk.manifest"
+    head -c 4096 /dev/zero > "$tmp/img/golden-cdk.qcow2"
+    nrc() {
+        # --self-test only. ram_need_check in a subshell: $1 the image, $2 --jobs, $3 the limit (MiB), $4 --ram-limit-gb ('' = the default), $5 the table (the stand-in by default)
+        ( IMAGE=$1 JOBS=$2 RAM_LIMIT_MB=$3 RAM_LIMIT_GIVEN=$4 RAM_LIMIT_WHY=t RAM_AVAIL_MB=1 NEED_TSV=${5:-$needtab} ram_need_check ) 2>&1
+    }
+    rc=0; out=$(nrc "$tmp/img/golden-unmeasured.qcow2" 5 2048 '') || rc=$?
+    { [ "$rc" = 0 ] && [ "$out" = "ci-jobvm: note: what the jobs of this run write is not measured — no row for profile unmeasured in $needtab" ]; } \
+        || die "self-test: a profile without a row is not said to be unmeasured, and started (rc=$rc: $out)"
+    rc=0; out=$(nrc "$tmp/img/plain.qcow2" 5 2048 '') || rc=$?
+    { [ "$rc" = 0 ] && [ "$out" = "ci-jobvm: note: what the jobs of this run write is not measured — plain.qcow2 was not built by this tool, or its manifest names no profile: no row to hold the limit against" ]; } \
+        || die "self-test: an image without a manifest naming a profile is not said to be unmeasured (rc=$rc: $out)"
+    rc=0; out=$(nrc "$tmp/img/golden-unmeasured.qcow2" 5 2048 '' "$tmp/absent.tsv") || rc=$?
+    { [ "$rc" = 0 ] && [ "$out" = "ci-jobvm: note: what the jobs of this run write is not measured — there is no table at $tmp/absent.tsv" ]; } \
+        || die "self-test: a missing table is not said to be missing (rc=$rc: $out)"
+    rc=0; out=$(nrc "$tmp/img/golden-cdk.qcow2" 5 2048 '') || rc=$?
+    { [ "$rc" = 1 ] && case "$out" in 'ci-jobvm: not starting: the layer limit of this run is 2048 MiB (t), below what its jobs are known to need'*) true;; *) false;; esac; } \
+        || die "self-test: the factory does not refuse a default limit below the need of the image's profile (rc=$rc: $out)"
+    rc=0; out=$(nrc "$tmp/img/golden-cdk.qcow2" 5 1024 6 "$needtab") || rc=$?
+    { [ "$rc" = 0 ] && case "$out" in 'ci-jobvm: note: --ram-limit-gb 6 (1024 MiB) is below'*) true;; *) false;; esac; } \
+        || die "self-test: the factory does not start on an explicit limit below the need, saying so (rc=$rc: $out)"
+    rc=0; out=$(nrc "$tmp/img/golden-cdk.qcow2" 1 6144 6 "$tmp/need.bad.tsv") || rc=$?
+    { [ "$rc" = 1 ] && [ "$out" = "ci-jobvm: not starting: the table of what jobs write cannot be read — $tmp/need.bad.tsv line 2: a row has 3 field(s), want 5: profile, MiB, job, run id, date. Fix it; a number nobody can check is neither a need nor 'not measured'. Nothing was mounted, minted or registered." ]; } \
+        || die "self-test: a malformed table does not refuse the factory, with the line and why (rc=$rc: $out)"
+    # ... and all of it before anything else happens in the factory (read
+    # from the source): after the limit is chosen, before anything is asked
+    # of GitHub, before the session label is announced, before the exit trap
+    # arms, the mount is made or a configuration is minted.
+    nl_r=$(body_of cmd_run | grep -n '^    ram_limit_resolve$' | cut -d: -f1) || true
+    nl_n=$(body_of cmd_run | grep -n '^    ram_need_check$' | cut -d: -f1) || true
+    nl_c=$(body_of cmd_run | grep -n '^    reg_credential required$' | cut -d: -f1) || true
+    nl_a=$(body_of cmd_run | grep -n '^    announce_session_label ' | cut -d: -f1) || true
+    nl_t=$(body_of cmd_run | grep -n '^    trap cleanup EXIT INT TERM$' | cut -d: -f1) || true
+    nl_m=$(body_of cmd_run | grep -n ' ram_mount ' | cut -d: -f1) || true
+    nl_j=$(body_of cmd_run | grep -n '^        if ! jit=' | cut -d: -f1) || true
+    { [ -n "$nl_r" ] && [ -n "$nl_n" ] && [ -n "$nl_c" ] && [ -n "$nl_a" ] && [ -n "$nl_t" ] && [ -n "$nl_m" ] && [ -n "$nl_j" ] \
+        && [ "$nl_r" -lt "$nl_n" ] && [ "$nl_n" -lt "$nl_c" ] && [ "$nl_c" -lt "$nl_a" ] && [ "$nl_a" -lt "$nl_t" ] && [ "$nl_t" -lt "$nl_m" ] && [ "$nl_m" -lt "$nl_j" ] \
+        && [ "$(body_of cmd_run | grep -c 'ram_need_check')" = 1 ]; } \
+        || die "self-test: the factory no longer holds its limit against the measured need before anything is asked of GitHub, announced, mounted or minted (lines: resolve $nl_r, check $nl_n, GitHub $nl_c, label $nl_a, trap $nl_t, mount $nl_m, mint $nl_j)"
+    # what was said, and when: the layer of every VM on the mount before its
+    # directory goes (teardown_vm); the mount's most once per run — at the
+    # end of the factory, or on its exit path, before the mount is taken away
+    nl_t=$(body_of teardown_vm | grep -n 'layer_size_line ' | cut -d: -f1) || true
+    nl_m=$(body_of teardown_vm | grep -n 'rm -rf "\$dir"' | cut -d: -f1) || true
+    { [ -n "$nl_t" ] && [ -n "$nl_m" ] && [ "$nl_t" -lt "$nl_m" ] && [ "$(body_of teardown_vm | grep -c 'layer_size_line ')" = 1 ]; } \
+        || die "self-test: a VM's layer is no longer measured before its directory is deleted"
+    nl_t=$(body_of cleanup | grep -n '^[[:space:]].*|| ram_peak_line$' | cut -d: -f1) || true
+    nl_u=$(body_of cleanup | grep -n '^[[:space:]]*ram_unmount$' | cut -d: -f1) || true
+    { [ -n "$nl_t" ] && [ -n "$nl_u" ] && [ "$nl_t" -lt "$nl_u" ] && [ "$(body_of cleanup | grep -c 'ram_peak_line')" = 1 ] \
+        && [ "$(body_of cmd_run | grep -c '^[[:space:]]*ram_peak_line')" = 1 ]; } \
+        || die "self-test: the mount's most is not said on the factory's exit path before the mount goes, and once at its end"
+    echo "ci-jobvm: self-test: the table of what the heaviest measured job of a profile wrote is read — found, not found, and malformed in every way refused, the repository's own included; the need of a run is that row times --jobs; a default limit below it refuses before anything is asked of GitHub, announced, mounted or minted, an explicit one starts and says so, an unmeasured profile is said to be one"
 
     # `clean` and `status` with both places, from a table written by hand: a
     # dead run's layer mount and what the old place holds are found; a mount
@@ -3190,8 +3605,11 @@ RUNS
             case "$line" in *"uid=$(id -u "$VM_USER")"*) ;; *) exit 1 ;; esac
             case "$line" in *"gid=$(id -g "$VM_USER")"*) ;; *) exit 1 ;; esac
             case "$line" in *mode=700*) ;; *) exit 1 ;; esac
+            case "$line" in *noswap*) ;; *) exit 1 ;; esac
             [ "$(stat -c '%U:%G %a' "$m")" = "$VM_USER:$VM_USER 700" ] || exit 1
             need_tmpfs_ram || exit 1
+            mount_noswap "$m" || exit 1                 # and from the kernel's own mount table, as every process's has it
+            ram_mounts | awk -v m="$m" '$1 == m' | grep -q noswap || exit 1
             opts=$(ram_mounts | awk -v m="$m" '$1 == m { $1 = ""; sub(/^ /, ""); print }')
             [ -n "$opts" ] && [ "$(ram_limit_of "$opts")" = 1024 ] || exit 1
             [ "$(ram_mount_owner "$m")" = "$$" ] || exit 1
@@ -3199,8 +3617,8 @@ RUNS
             holders=$(ram_mount_holders "$m") && printf '%s\n' "$holders" | grep -qx "$$" || exit 1     # read whole first: under pipefail, a `grep -q` that stops early would fail the pipeline
             ram_unmount
             [ ! -e "$m" ] && ! mount | grep -qF " on $m " || exit 1
-        ) || die "self-test: a real layer mount — a tmpfs of the size asked, the VM user's, mode 700 — could not be made, found again and taken away"
-        echo "ci-jobvm: self-test: a real layer mount is a tmpfs of the size asked, the VM user's, mode 700 — found again by the reading status and clean use, and gone with its mount point once unmounted"
+        ) || die "self-test: a real layer mount — a tmpfs of the size asked, the VM user's, mode 700, noswap as the kernel renders it — could not be made, found again and taken away"
+        echo "ci-jobvm: self-test: a real layer mount is a tmpfs of the size asked, the VM user's, mode 700, noswap as the kernel renders it — found again by the reading status and clean use, and gone with its mount point once unmounted"
     else
         echo "ci-jobvm: self-test: the real layer mount skipped (needs root and the VM user)"
     fi
@@ -4611,7 +5029,11 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --repo) REPO_SLUG=${2:?}; shift 2 ;;
         --session-label) SESSION_LABEL=${2:?}; shift 2 ;;
-        --jobs) JOBS=${2:?}; shift 2 ;;
+        --jobs)
+            # likewise: a number that is not one is refused before anything is made
+            [ $# -ge 2 ] || usage
+            JOBS=$(jobs_ok "$2") || { printf '%s\n\n' "$JOBS" >&2; usage; }
+            shift 2 ;;
         --label) EXTRA_LABELS+=("${2:?}"); shift 2 ;;
         --image) IMAGE=${2:?}; shift 2 ;;
         --smp) SMP=${2:?}; shift 2 ;;

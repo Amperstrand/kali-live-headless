@@ -1,0 +1,17 @@
+# What the heaviest job measured on a profile's image wrote into its layer, as
+# the host saw it — read by `tools/ci-jobvm.sh run`, which holds its layer
+# limit against the row of the image's profile, times --jobs: a default limit
+# below that need refuses to start (docs/ci-jobvm.md, §3 "How much a job may
+# write"). In the repository, not in the image: an image built before a row
+# was added keeps working. One row per profile; a second row for a profile, or
+# a row that is not five tab-separated fields as the header says, refuses every
+# factory until the table is fixed.
+#
+# The MiB is the factory's own line for that job VM ("layer of … deleted: N
+# MiB as the host saw it — du -sm of the VM's directory"): the copy-on-write
+# layer, the seed ISO and the serial log. One measurement per row: a job can
+# write more on another day (other dependencies, other inputs) — measure
+# again when a profile changes, and raise the row, never lower it on the
+# strength of one smaller run.
+#
+# profile	MiB	job	run id	date
