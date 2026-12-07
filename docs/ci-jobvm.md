@@ -32,7 +32,7 @@ What a job cannot do, by construction:
 | reach anything not on the allowlist | the only way out is `tools/ci-jobvm-egress.py` (QEMU `guestfwd`): HTTP CONNECT / absolute-URI proxy, host-name allowlist, every decision logged | `https://example.com` through the proxy: refused (403 over http, failed tunnel over https); `metadata.ftp-master.debian.org`: refused 44 times inside a build |
 | become root in the VM | the runner user is in no privileged group | `image verify`: `runner groups runner`, `sudo group 0` |
 | leave anything behind for the next job | layer and seed live in tmpfs and are deleted at exit; the one-time registration deregisters itself | after every job: 0 layers, 0 VMs, GitHub lists 0 runners |
-| fill the host's memory with what it writes | the layers, the seed and the logs of a run live on a tmpfs of the run's own, `size=`-limited (`--ram-limit-gb`; default: the smaller of 12 and a third of the memory available, never below 2), unmounted on every exit path; nothing falls back to an unbounded place | dry run (2026-12-06): the guest fills its disk on purpose — 1792 MiB written and synced, then `Input/output error`; the host saw 2048 MiB of its 2048 MiB at the most |
+| fill the host's memory with what it writes | the layers, the seed and the logs of a run live on a tmpfs of the run's own, `size=`-limited (`--ram-limit-gb`; default: the smaller of 12 and a third of the memory available, never below 2 — and never below what the image's profile is known to need, `tools/ci-jobvm-need.tsv`), mounted `noswap` (read back from the kernel's mount table at every start), unmounted on every exit path; nothing falls back to an unbounded place | dry runs (2026-12-07): the guest fills its disk on purpose — with `--ram-limit-gb 2`: 1792 MiB written and synced, then `Input/output error`, the host saw 2048 MiB of its 2048 MiB at the most; at the default (3 GiB): 2048 MiB without a failure, the host saw 2061 MiB. `--self-test`: a mount made without `noswap` is taken away and refused; a mount whose table entry carries another mount's `noswap` does not count |
 | carry the runner's own logs off the VM unchecked | a job VM's `_diag` leaves as **data**, through a second serial port, into a file the factory owns — after the one-time configuration is gone; kept only if it is gzip and tar, every entry under `_diag/`, at most 64 MB, without the configuration; never extracted | `--self-test`: the guest's own lines, rehearsed, send one archive the check takes and none over 64 MB; thirteen hand-made archives refused, each with its reason |
 | use IPv6 | `ipv6=off` on the NIC | `ipv6 global addresses: 0` |
 | get a name on the allowlist to mean an address on the site network | the proxy resolves first, keeps public addresses only, and connects to an address it checked | `localhost` / `127.0.0.1` deliberately allowlisted: refused, "resolves to no public address" |
@@ -281,6 +281,37 @@ that run's own — its proxy, a VM — and is killed) and leaves a running
 run's alone. `shell` and `image build` keep their layer on disk and take no
 limit.
 
+The mount is `noswap` (tmpfs takes it since Linux 6.4), and the run reads
+that back from the kernel's own mount table (`/proc/self/mountinfo`: the
+superblock's options, as every process sees them) before it uses the mount:
+asked-for is not the same as made. A kernel that does not take the option
+refuses the mount, and the run with it; one that takes it and does not render
+it — the mount is taken away and the run refuses. The run never keeps a layer
+mount whose pages could reach a swap device: on a host whose swap is full,
+that is where a layer's writes would go to disk.
+
+What a job writes is said, and the default is held against it (2026-12-07).
+Every VM's layer is measured as the host sees it just before it is deleted —
+`du -sm` of the VM's directory on the run's mount: the copy-on-write layer,
+the seed ISO, the serial log — and the factory says one line per VM
+(`layer of <VM> deleted: N MiB as the host saw it — …; job: <name>, <result>`)
+and, once, at the end of the run, the most the mount held.
+`tools/ci-jobvm-need.tsv` holds, per profile, the heaviest job measured that
+way (its MiB, the job, the run id, the date). `run` finds the image's profile
+through its manifest, reads the row, and takes as the run's need that row
+times `--jobs`: one VM at a time, so this is the worst case of a run, not
+what most of them write. The limit nobody chose, below that need, refuses to
+start — before anything is asked of GitHub, mounted, minted or registered —
+and names the need, the limit and where it is from, the memory available and
+the flag that lifts it. An explicit `--ram-limit-gb` below the need starts and
+says so: the operator's choice; a job that writes past the limit dies of an
+I/O error. A profile without a row is said to be unmeasured and starts as
+before. The table is in the repository, not in the image, so an image built
+before a row was added keeps working; a row that is not five tab-separated
+fields as its header says refuses every factory, like a table nobody can
+read. When a job writes more than its row, raise the row — never lower it on
+the strength of one smaller run.
+
 The dry run's fill probe writes its disk in synced steps of 256 MiB, up to
 the limit and no further than 2 GiB: with a limit it reaches the write must
 fail under the limit (only what was written *and synced* counts — the step
@@ -458,7 +489,7 @@ exports to the job.
 | dry run: boot → probes → poweroff → layer deleted | 12 s |
 | job `micronuts` firmware-build (273 crate compilations, release build 33 s, clippy) | 74 s job, 120 s VM wall |
 | golden image | 1.26 GiB on disk, 24 GiB virtual; build 6 min |
-| layer cost per job | tens of MB on the run's bounded tmpfs (at most `--ram-limit-gb`; a job that fills it: the limit) |
+| layer cost per job | from 15 MiB (`targets`) to 1750 MiB (a release build) on the run's bounded tmpfs — per job in the next table; a job that fills it: the limit |
 | runner online → job assigned | < 30 s when a job is already queued |
 | job with all traffic through the hub (same firmware-build job) | 78 s; GitHub stored its log (535 lines); the hub's CI-tunnel counters moved ~6.7 MB |
 | core image (system, runner, Rust 1.99.0 + rustfmt + clippy, the Cortex-M target) | 0.94 GiB, build 5 min, once |
@@ -466,7 +497,44 @@ exports to the job.
 | jobs on the three-level chain (job layer → project → core), image found by repository | as fast as on a standalone image: fmt 11 s, test 70 s, clippy 55 s, audit 33 s, deny 24 s |
 | second project, `tollgate-s3-rs` (its first image, standalone: 1.1 GiB, build 10 min incl. `cargo-deny` + `cargo-audit`) | 5 jobs (fmt, clippy, test, deny, audit), one VM each, 11–69 s job time, 30–88 s VM lifetime; all five in ~5 min, one at a time, cold caches; afterwards 0 layers / 0 VMs / 0 runners |
 | the session label (2026-12-06): `run --repo Amperstrand/tollgate-s3-rs --jobs 1 --idle-timeout 30`, nothing dispatched | the factory printed `session label: ci-5c5cad04 — dispatch the lane workflow with input lane=ci-5c5cad04` before the first VM; GitHub listed the run's job-VM runners `online` with exactly `[self-hosted, Linux, X64, ci-jobvm, ci-5c5cad04]`, every VM of the run alike; six VMs came and went at the 30 s idle timeout (wall 32 s each), no job ran; after `kill -TERM` of the factory: 0 VMs, 0 layers, 0 job-VM runners |
-| third project, `cdk-walletd` (layer on the core: two musl targets, `musl-tools`, the aarch64 cross gcc and binutils, `gh`, `cargo-deny` compiled; 2026-12-06) | 0.24 GiB, build 4 min 21 s at 4 vCPU / 3072 MB; `image verify` PASS after the build and again by hand; no job of this project has run yet |
+| third project, `cdk-walletd` (layer on the core: two musl targets, `musl-tools`, the aarch64 cross gcc and binutils, `gh`, `cargo-deny` compiled; 2026-12-06) | 0.24 GiB, build 4 min 21 s at 4 vCPU / 3072 MB; `image verify` PASS after the build and again by hand |
+
+### What a job writes (ai-legion, 2026-12-07)
+
+Two factories by hand, one per repository, `--jobs 5`, an explicit limit,
+nothing dispatched but the lane workflow once per factory; every job ran on
+its own VM, one at a time, 4 vCPU / 4 GB for `cdk-walletd` and 2 vCPU / 2 GB
+for `tollgate-s3-rs`. Layer MiB is `du -sm` of the VM's directory on the
+run's layer mount as the host saw it just before it was deleted (the
+copy-on-write layer is all but 1–2 MiB of it); VM wall is boot to layer
+deleted. The factory logs are `factory-u17-*.log` in the host's
+`$CI_JOBVM_STORE/logs/`, not in the repository.
+
+| repository | job | layer MiB | VM wall | limit | GitHub run id | date | result |
+|---|---|---|---|---|---|---|---|
+| `cdk-walletd` | `build (mipsel-unknown-linux-musl, …)` | 1750 | 277 s | 6 GiB | 47834310873 | 2026-12-07 | job failure at `upload-artifact` (the account's artifact storage quota) after `Finished release … in 3m 09s` — not the limit |
+| `cdk-walletd` | `build (x86_64-unknown-linux-musl, …)` | 1001 | 209 s | 6 GiB | 47834310873 | 2026-12-07 | same: failed at `upload-artifact`, not the limit |
+| `cdk-walletd` | `build (aarch64-unknown-linux-musl, …)` | 989 | 213 s | 6 GiB | 47834310873 | 2026-12-07 | same: failed at `upload-artifact`, not the limit |
+| `cdk-walletd` | `deny` | 404 | 60 s | 6 GiB | 47834310873 | 2026-12-07 | job failure: `cargo deny check` on RUSTSEC-2026-0649/0650 — the dependencies, not the limit |
+| `cdk-walletd` | `targets` | 15 | 34 s | 6 GiB | 47834310873 | 2026-12-07 | success |
+| `tollgate-s3-rs` | `test (VM)` | 1409 | 247 s | 4 GiB | 47831509057 | 2026-12-07 | success |
+| `tollgate-s3-rs` | `clippy (VM)` | 634 | 115 s | 4 GiB | 47831509057 | 2026-12-07 | success |
+| `tollgate-s3-rs` | `deny (VM)` | 411 | 52 s | 4 GiB | 47831509057 | 2026-12-07 | job failure: `cargo deny check` on RUSTSEC advisories — the dependencies, not the limit |
+| `tollgate-s3-rs` | `audit (VM)` | 101 | 48 s | 4 GiB | 47831509057 | 2026-12-07 | job failure: `cargo audit` on RUSTSEC advisories — the dependencies, not the limit |
+| `tollgate-s3-rs` | `fmt (VM)` | 21 | 42 s | 4 GiB | 47831509057 | 2026-12-07 | success |
+
+The most the mounts held, by the host's own reading at the end of each run:
+1846 MiB of the 6144 MiB limit (`cdk-walletd`), 1409 MiB of 4096 MiB
+(`tollgate-s3-rs`). No job came near a limit, and no write failed for want of
+room: the job failures above are the repositories' own (advisories, the
+artifact quota), each read from the job's log. Both factories stopped by
+themselves after their fifth job: 0 VMs, 0 layers, 0 job-VM runners, no mount.
+
+A first `cdk-walletd` factory that day ran its `deny` job (405 MiB) and then
+died on its second VM: the host's GitHub budget guard refused the `gh` call
+that mints a configuration, and the run said "needs a repository admin token" —
+a wrong reason for a refused call (section 9). The rest of that run
+(47833021198) was cancelled and the jobs repeated in 47834310873.
 
 ## 6. The egress allowlist
 
@@ -609,6 +677,34 @@ registration, deny-by-default egress with a log.
   `run`. And a job that hits the limit gets an I/O error, not `ENOSPC`
   (its filesystem still has room): a scratch disk sized to the limit would
   give a job the ordinary "disk full"; not built.
+- What a job writes is known for two profiles only, from one run each
+  (2026-12-07, section 5): `tools/ci-jobvm-need.tsv` holds `cdk-walletd`
+  (1750 MiB) and `tollgate-s3-rs` (1409 MiB); every other profile is said to
+  be unmeasured and starts as before. A row is one measurement, not a bound:
+  a job can write more on another day (other dependencies, other inputs, a
+  longer release build). When one does — the layer line says how much —
+  raise the row; measure again when a profile changes.
+- The need of a run is its row times `--jobs`, which is the most the layers
+  of a run could hold at once — true for a pool, not for this prototype: one
+  VM at a time, each layer deleted before the next VM boots (2026-12-07: the
+  most a mount held was one job's layer, 1750 MiB, where five jobs "need"
+  8750 MiB). So the default refuses runs that would have fitted: five
+  `cdk-walletd` jobs need `--ram-limit-gb 9` by hand on a host with 10 GiB
+  available. The check cannot know a pool from a sequence until the factory
+  has a pool; until then the product is the honest figure for what a run
+  *could* hold.
+- `noswap` on tmpfs needs Linux 6.4 or newer; on an older kernel the mount
+  fails and with it the run — by design, since the layers would otherwise be
+  swappable. Verified on this host's kernel only (7.0): the option is asked
+  for and read back from `/proc/self/mountinfo` at every start, and a kernel
+  that took the option without rendering it would be refused the same way.
+- A factory that cannot reach GitHub says the wrong thing (2026-12-07): when
+  `gh` refused the call that mints a configuration — here the host's own
+  budget guard, after a hundred calls in ten minutes — the run died with
+  "needs a repository admin token". The guard's line is printed just above
+  it in the log, but the reason should be whatever `gh` said. A factory is
+  subject to the same budget as the terminal that started it: poll a run's
+  progress from the factory log, and spend one call on GitHub when it ends.
 - Without `CI_JOBVM_GH_TOKEN` the factory registers runners with whatever `gh`
   is logged in as — on the prototype that is the operator's own login, which
   is far more than a factory needs. The token is the right credential; it is
