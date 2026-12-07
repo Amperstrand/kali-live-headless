@@ -508,6 +508,26 @@ drift is absorbed by bumping the pin, nothing else.
     conclusion; and a completed `--verify-only` is a full verified flash
     and must postflight (a recovered stick stayed quarantined for hours
     because it didn't).
+45. **Never pipe a tool that starts a long run to a reader that can leave
+    first** (2026-12-07): `tools/ci-jobvm.sh run … | head -4` — `head` went
+    after four lines and the factory's next write killed it with SIGPIPE,
+    before its exit trap could run (harmless that once: it died at its
+    session-label line, before anything was mounted). Same family as the
+    pane-level `| tee` under "Build discipline". Redirect to a file
+    (`> file 2>&1`) and read the file.
+46. **Where a `gh` budget guard is installed, every `gh` call has a lane and
+    a price** (2026-12-07): `/usr/local/bin/gh` charges each REST call to the
+    lane `GH_GUARD_LANE` names (by default 100 per 10 min and 500 per hour;
+    `gh run view` is about 10 calls, `gh api …` one, `gh api rate_limit` and
+    `gh --guard-status` none). A factory inherited its starter's lane, an
+    agent's `gh run view` polling emptied it, and the factory died on its
+    next minted configuration — saying "needs a repository admin token".
+    The tool's own calls now carry the lane `ci-jobvm-factory`
+    (`CI_JOBVM_GUARD_LANE` names another) and a refused mint quotes the
+    guard. For an agent: follow a run from its local log (free) and spend
+    one `gh api` call when it ends. And a stand-in `gh` in a test is one only
+    while `PATH` names it first — a self-test draft without that spent real
+    calls.
 
 ## Public-repo hygiene
 
