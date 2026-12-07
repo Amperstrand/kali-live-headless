@@ -298,9 +298,12 @@ the seed ISO, the serial log — and the factory says one line per VM
 and, once, at the end of the run, the most the mount held.
 `tools/ci-jobvm-need.tsv` holds, per profile, the heaviest job measured that
 way (its MiB, the job, the run id, the date). `run` finds the image's profile
-through its manifest, reads the row, and takes as the run's need that row
-times `--jobs`: one VM at a time, so this is the worst case of a run, not
-what most of them write. The limit nobody chose, below that need, refuses to
+through its manifest, reads the row, and takes that row as the run's need —
+whatever `--jobs` says: the factory runs one job VM at a time and deletes
+each layer before the next VM boots, so its mount never holds more than the
+heaviest job's layer (2026-12-07: the most a five-job run held was 1846 MiB).
+A warm pool that holds several layers at once would need their sum, and the
+check would have to know of it. The limit nobody chose, below that need, refuses to
 start — before anything is asked of GitHub, mounted, minted or registered —
 and names the need, the limit and where it is from, the memory available and
 the flag that lifts it. An explicit `--ram-limit-gb` below the need starts and
@@ -311,6 +314,17 @@ before a row was added keeps working; a row that is not five tab-separated
 fields as its header says refuses every factory, like a table nobody can
 read. When a job writes more than its row, raise the row — never lower it on
 the strength of one smaller run.
+
+The factory's own GitHub calls — minting a configuration, deregistering, the
+runner's end-of-life check — all go through one function: with the
+registration credential in that call's environment and nothing else's, and
+with a lane name of the factory's own for a host's `gh` budget guard
+(`GH_GUARD_LANE=ci-jobvm-factory`; `CI_JOBVM_GUARD_LANE` names another).
+Whoever started the factory keeps a budget of their own, and so does the
+factory: on 2026-12-07 one died mid-run because its operator's polling had
+used up the lane they shared. When the call that mints a configuration fails,
+the run passes on what it printed and dies with its first line — a call that
+was refused says so, in the refuser's words (section 9).
 
 The dry run's fill probe writes its disk in synced steps of 256 MiB, up to
 the limit and no further than 2 GiB: with a limit it reaches the write must
@@ -532,9 +546,11 @@ themselves after their fifth job: 0 VMs, 0 layers, 0 job-VM runners, no mount.
 
 A first `cdk-walletd` factory that day ran its `deny` job (405 MiB) and then
 died on its second VM: the host's GitHub budget guard refused the `gh` call
-that mints a configuration, and the run said "needs a repository admin token" —
-a wrong reason for a refused call (section 9). The rest of that run
-(47833021198) was cancelled and the jobs repeated in 47834310873.
+that mints a configuration — the operator's polling had used up the lane they
+shared — and the run said "needs a repository admin token", a wrong reason for
+a refused call. Since then the factory has a lane of its own and quotes the
+call (section 3). The rest of that run (47833021198) was cancelled and the
+jobs repeated in 47834310873.
 
 ## 6. The egress allowlist
 
@@ -684,27 +700,26 @@ registration, deny-by-default egress with a log.
   a job can write more on another day (other dependencies, other inputs, a
   longer release build). When one does — the layer line says how much —
   raise the row; measure again when a profile changes.
-- The need of a run is its row times `--jobs`, which is the most the layers
-  of a run could hold at once — true for a pool, not for this prototype: one
-  VM at a time, each layer deleted before the next VM boots (2026-12-07: the
-  most a mount held was one job's layer, 1750 MiB, where five jobs "need"
-  8750 MiB). So the default refuses runs that would have fitted: five
-  `cdk-walletd` jobs need `--ram-limit-gb 9` by hand on a host with 10 GiB
-  available. The check cannot know a pool from a sequence until the factory
-  has a pool; until then the product is the honest figure for what a run
-  *could* hold.
+- The need of a run is its row — the heaviest job's layer — not that row
+  times `--jobs`: this factory runs one VM at a time and deletes each layer
+  before the next VM boots (2026-12-07: the most a five-job run held was one
+  job's 1846 MiB, where the row times `--jobs` said 8750). A warm pool — the
+  first gap above — would hold several layers at once; then the need is the
+  sum of the layers it holds, and the check, which knows nothing of a pool,
+  would under-estimate for one. Change it with the pool.
 - `noswap` on tmpfs needs Linux 6.4 or newer; on an older kernel the mount
   fails and with it the run — by design, since the layers would otherwise be
   swappable. Verified on this host's kernel only (7.0): the option is asked
   for and read back from `/proc/self/mountinfo` at every start, and a kernel
   that took the option without rendering it would be refused the same way.
-- A factory that cannot reach GitHub says the wrong thing (2026-12-07): when
-  `gh` refused the call that mints a configuration — here the host's own
-  budget guard, after a hundred calls in ten minutes — the run died with
-  "needs a repository admin token". The guard's line is printed just above
-  it in the log, but the reason should be whatever `gh` said. A factory is
-  subject to the same budget as the terminal that started it: poll a run's
-  progress from the factory log, and spend one call on GitHub when it ends.
+- A factory shares the account's GitHub budget with every other lane on its
+  host. Where a `gh` budget guard is installed, the factory's own calls are
+  charged to a lane of their own (`ci-jobvm-factory`; section 3), so neither
+  the terminal nor an agent that started it can starve it, nor it them. Its
+  bucket is as finite as any other's — a mint refused for want of calls ends
+  the run, since 2026-12-07 with the guard's words (it used to say "needs a
+  repository admin token"). Where no guard is installed nothing counts the
+  factory's calls at all.
 - Without `CI_JOBVM_GH_TOKEN` the factory registers runners with whatever `gh`
   is logged in as — on the prototype that is the operator's own login, which
   is far more than a factory needs. The token is the right credential; it is

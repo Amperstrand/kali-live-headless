@@ -1,6 +1,9 @@
 # What the heaviest job measured on a profile's image wrote into its layer, as
 # the host saw it — read by `tools/ci-jobvm.sh run`, which holds its layer
-# limit against the row of the image's profile, times --jobs: a default limit
+# limit against the row of the image's profile. That row alone is the need of
+# a run, whatever --jobs says: one job VM at a time, each layer deleted
+# before the next VM boots (a pool holding several layers at once would need
+# their sum). A default limit
 # below that need refuses to start (docs/ci-jobvm.md, §3 "How much a job may
 # write"). In the repository, not in the image: an image built before a row
 # was added keeps working. One row per profile; a second row for a profile, or

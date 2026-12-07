@@ -170,7 +170,8 @@
 #               smaller of 12 and a third of the memory available when the run
 #               starts, never below 2. `run` holds its limit against what is
 #               known — tools/ci-jobvm-need.tsv, the heaviest job measured on
-#               the image's profile, times --jobs: a default below that need
+#               the image's profile — one job VM at a time, so that row
+#               alone, whatever --jobs says: a default below that need
 #               refuses to start, before anything is mounted, minted or
 #               registered; an explicit --ram-limit-gb below it starts, and
 #               says so; a profile with no row is said to be unmeasured.
@@ -202,6 +203,11 @@
 #                     one line in a file). Without it, whatever gh is logged
 #                     in as. It is never exported: it goes to each gh call in
 #                     that call's environment and to no other process.
+#   CI_JOBVM_GUARD_LANE  ci-jobvm-factory   the lane name this tool's own gh
+#                     calls carry for a host's gh budget guard (GH_GUARD_LANE):
+#                     a factory's calls are charged to it, not to the terminal
+#                     or the agent that started the factory — neither can
+#                     starve the other. Ignored where no guard is installed.
 #   CI_JOBVM_PATH     the PATH of the proxy and of a job VM's launch chain
 #                     (everything else in their environment is passed
 #                     explicitly); the standard root PATH by default.
@@ -588,8 +594,8 @@ ram_mount_owner() {
 
 jobs_ok() {
     # $1 = the value of --jobs. A whole number, at least 1, and nothing else
-    # (the need of a run is a measured size times it). Prints it in plain
-    # decimal or, with status 1, why the value is refused.
+    # (how many job VMs the factory boots in all — one at a time). Prints it
+    # in plain decimal or, with status 1, why the value is refused.
     local why=
     case "$1" in
         '') why='it is empty' ;;
@@ -633,21 +639,26 @@ need_row() {
 need_verdict() {
     # $1 = what the heaviest measured job of a profile wrote into its layer
     # (MiB), $2 = that job's name, $3 = the GitHub run id, $4 = the date,
-    # $5 = the profile. With JOBS, RAM_LIMIT_MB, RAM_LIMIT_WHY,
-    # RAM_AVAIL_MB and RAM_LIMIT_GIVEN: the need of this run is $1 × --jobs.
-    # A limit below it is refused when nobody chose it (die: status 1, and
-    # nothing else runs); chosen with --ram-limit-gb, it is kept and said. A
-    # limit that holds the need is said too.
-    local need=$(( 10#$1 * JOBS )) gib=$(( (10#$1 * JOBS + 1023) / 1024 )) known
+    # $5 = the profile. With RAM_LIMIT_MB, RAM_LIMIT_WHY, RAM_AVAIL_MB and
+    # RAM_LIMIT_GIVEN: the need of this run is $1 — the heaviest job's layer.
+    # NOT that times --jobs: the factory runs one job VM at a time and
+    # deletes each layer before the next VM boots, so its mount never holds
+    # more than one job's layer (measured 2026-12-07: the most a five-job run
+    # held was one job's 1846 MiB). A pool holding several layers at once
+    # would need their sum; this is not one. A limit below the need is
+    # refused when nobody chose it (die: status 1, and nothing else runs);
+    # chosen with --ram-limit-gb, it is kept and said. A limit that holds
+    # the need is said too.
+    local need=$(( 10#$1 )) gib=$(( (10#$1 + 1023) / 1024 )) known
     known="the heaviest job measured on profile $5 wrote $1 MiB into its layer ($2, run $3, $4; $(basename "$NEED_TSV"))"
     if [ "$RAM_LIMIT_MB" -lt "$need" ]; then
         if [ -n "$RAM_LIMIT_GIVEN" ]; then
-            log "note: --ram-limit-gb $RAM_LIMIT_GIVEN ($RAM_LIMIT_MB MiB) is below what the jobs of this run are known to need — about $need MiB ($known; × --jobs $JOBS). Starting, as chosen: a job that writes past the limit dies of an I/O error"
+            log "note: --ram-limit-gb $RAM_LIMIT_GIVEN ($RAM_LIMIT_MB MiB) is below what the jobs of this run are known to need — about $need MiB ($known). Starting, as chosen: a job that writes past the limit dies of an I/O error"
             return 0
         fi
-        die "not starting: the layer limit of this run is $RAM_LIMIT_MB MiB ($RAM_LIMIT_WHY), below what its jobs are known to need — about $need MiB ($known; × --jobs $JOBS). Memory available: ${RAM_AVAIL_MB:-?} MiB. Start anyway with --ram-limit-gb $gib ($(( gib * 1024 )) MiB) — a job that writes past it dies of an I/O error — or with fewer --jobs. Nothing was mounted, minted or registered."
+        die "not starting: the layer limit of this run is $RAM_LIMIT_MB MiB ($RAM_LIMIT_WHY), below what its jobs are known to need — about $need MiB ($known; one job VM at a time, so the mount never holds more than this). Memory available: ${RAM_AVAIL_MB:-?} MiB. Start anyway with --ram-limit-gb $gib ($(( gib * 1024 )) MiB) — a job that writes past it dies of an I/O error. Nothing was mounted, minted or registered."
     fi
-    log "what the jobs of this run write: about $need MiB is known ($known; × --jobs $JOBS) and the limit of $RAM_LIMIT_MB MiB holds it"
+    log "what the jobs of this run write: about $need MiB is known ($known) and the limit of $RAM_LIMIT_MB MiB holds it"
     return 0
 }
 
@@ -655,7 +666,7 @@ ram_need_check() {
     # `run`, before anything is made: holds this run's limit (ram_limit_resolve
     # first) against what is known about the jobs it will run — the row of
     # the image's profile (its manifest names it; tools/ci-jobvm-need.tsv
-    # holds the row), times --jobs (need_verdict). An image this tool did
+    # holds the row), as the need of the run (need_verdict). An image this tool did
     # not build, a missing table, a profile without a row: nothing is
     # measured, and that is said — the run starts as it did before, bounded
     # by its limit. A malformed table is refused. Needs IMAGE.
@@ -1540,12 +1551,22 @@ PY
 }
 
 reg_gh() {
-    # gh, with the registration credential in ITS environment for this call
-    # only. Without one: whatever gh is logged in as.
+    # gh — the only way this tool calls it — with the registration credential
+    # in ITS environment for this call only (without one: whatever gh is
+    # logged in as), and with a lane name of the factory's own for a host's
+    # gh budget guard (/usr/local/bin/gh charges every call to the lane
+    # GH_GUARD_LANE names). Whoever started a factory — an operator's
+    # terminal, an agent polling a run — has a lane of their own: a factory
+    # must not spend it, and must not be starved by it (2026-12-07: a run
+    # died mid-factory when its operator's polling used up the lane).
+    # CI_JOBVM_GUARD_LANE names another. Where no guard is installed the
+    # variable is ignored. Like the credential, the lane goes to that one
+    # call and to no other process.
+    local lane=${CI_JOBVM_GUARD_LANE:-ci-jobvm-factory}
     if [ -n "$REG_TOKEN" ]; then
-        GH_TOKEN="$REG_TOKEN" gh "$@"
+        GH_TOKEN="$REG_TOKEN" GH_GUARD_LANE="$lane" gh "$@"
     else
-        gh "$@"
+        GH_GUARD_LANE="$lane" gh "$@"
     fi
 }
 
@@ -1561,7 +1582,7 @@ reg_credential() {
         reg_gh auth status >/dev/null 2>&1 \
             || { printf 'ci-jobvm: the registration credential (CI_JOBVM_GH_TOKEN) is not accepted by GitHub for this account\n' >&2; exit 3; }
     elif [ "${1:-}" = required ]; then
-        gh auth status >/dev/null 2>&1 \
+        reg_gh auth status >/dev/null 2>&1 \
             || { printf 'ci-jobvm: no registration credential (gh is not logged in, CI_JOBVM_GH_TOKEN is not set)\n' >&2; exit 3; }
     fi
 }
@@ -1576,6 +1597,32 @@ mint_jit() {
             -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json' \
             --input - --jq .encoded_jit_config
 }
+mint_failure_line() {
+    # $1 = the repository, $2 = the file the minting call's stderr went to
+    # (the factory redirects it there — the call's own words are then passed
+    # on to the log). Prints the line the factory dies with: what the call
+    # said, in its first line. A hint about the credential only when the
+    # call said nothing — a call refused by the host's gh budget guard
+    # prints why, and that must not read as "needs a repository admin
+    # token" (2026-12-07, run 47833021198).
+    local why=
+    [ -r "$2" ] && why=$(grep -a -m1 -v '^[[:space:]]*$' "$2" 2>/dev/null | tr -d '\r') || true
+    [ -n "$why" ] || why='it printed nothing (a credential for this one repository with Administration write is the right one: CI_JOBVM_GH_TOKEN)'
+    printf 'could not mint a one-time runner configuration for %s — the call to GitHub failed and said: %s' "$1" "$why"
+}
+
+job_done_line() {
+    # $1 = the VM's serial log, $2/$3 = this job's number and --jobs, $4 = the
+    # VM's wall time, $5 = the note about the runner's logs. Prints the
+    # factory's line for a job that ran: what the guest reported of the job
+    # and of the runner's exit, each followed by "; " — never run together
+    # (2026-12-07: "Failedrunner exited rc=0").
+    local jr rx
+    jr=$(grep -a -oE 'Job [^ ]+ completed with result: [A-Za-z]+' "$1" 2>/dev/null | tail -1) || true
+    rx=$(grep -a -oE 'runner exited rc=[0-9]+' "$1" 2>/dev/null | tail -1) || true
+    printf 'job %s/%s done: %s%sVM wall %s s; layer deleted; %s' "$2" "$3" "${jr:+$jr; }" "${rx:+$rx; }" "$4" "$5"
+}
+
 deregister() {
     # $1 = repo, $2 = runner name; $1 only (no $2): every job-VM runner.
     local id
@@ -1799,9 +1846,14 @@ cmd_run() {
         CUR_ID=$id
         need_tmpfs_ram                         # every VM anew: the mount is still this run's own, and has the room
         install -d -m 700 -o "$VM_USER" -g "$VM_USER" "$dir"
-        if ! jit=$(mint_jit "$REPO_SLUG" "$id" "$SESSION_LABEL"); then
+        # What the call prints goes to a file first: the factory passes it on
+        # (the log has all of it) and its first line is the reason it dies
+        # with — whatever the call said, not a guess.
+        if ! jit=$(mint_jit "$REPO_SLUG" "$id" "$SESSION_LABEL" 2>"$dir/mint.err"); then
+            mint_said=$(mint_failure_line "$REPO_SLUG" "$dir/mint.err") || mint_said=
+            [ ! -s "$dir/mint.err" ] || cat "$dir/mint.err" >&2
             teardown_vm "$dir"; CUR_ID=
-            die "could not mint a one-time runner configuration for $REPO_SLUG (needs a repository admin token)"
+            die "${mint_said:-could not mint a one-time runner configuration for $REPO_SLUG}"
         fi
         # The one-time configuration stays in this shell's variable (never its
         # environment) until the VM is gone: what the VM then hands out as its
@@ -1819,7 +1871,7 @@ cmd_run() {
             done=$((done + 1))
             # The result line the runner prints to its own log is not on the
             # console; what the guest reports is the runner's exit code.
-            log "job $done/$JOBS done: $(grep -a -oE 'Job [^ ]+ completed with result: [A-Za-z]+' "$STORE/logs/$id-serial.log" | tail -1)$(grep -a -oE 'runner exited rc=[0-9]+' "$STORE/logs/$id-serial.log" | tail -1); VM wall ${VM_WALL:-?} s; layer deleted; $diag_note"
+            log "$(job_done_line "$STORE/logs/$id-serial.log" "$done" "$JOBS" "${VM_WALL:-?}" "$diag_note")"
         else
             log "VM $id ended without running a job (wall ${VM_WALL:-?} s); layer deleted; $diag_note"
         fi
@@ -2354,7 +2406,9 @@ PY
         || die "self-test: the factory no longer gives a job VM a file on disk for its runner logs"
     body_of cmd_run | grep -F 'diag_note=$(diag_keep "$STORE/logs/$id-diag.tgz" "$jit")' >/dev/null \
         || die "self-test: the factory no longer judges a job VM's runner logs once the VM is gone"
-    [ "$(body_of cmd_run | grep -Fc 'layer deleted; $diag_note"')" = 2 ] \
+    { [ "$(body_of cmd_run | grep -Fc 'layer deleted; $diag_note"')" = 1 ] \
+        && [ "$(body_of job_done_line | grep -Fc "VM wall %s s; layer deleted; %s'")" = 1 ] \
+        && [ "$(body_of cmd_run | grep -c 'job_done_line "$STORE/logs/$id-serial.log" "$done" "$JOBS" "${VM_WALL:-?}" "$diag_note"')" = 1 ]; } \
         || die "self-test: the factory's end-of-job lines no longer say what became of the runner logs"
     body_of cleanup | grep -F 'log "$(diag_keep "$STORE/logs/$had-diag.tgz" "${jit:-}")"' >/dev/null \
         || die "self-test: a VM ended by a signal or a failure leaves its runner logs unjudged"
@@ -2876,6 +2930,90 @@ VLOG
     rc=0; out=$( EXTRA_LABELS=(); PATH="$stub:$PATH" mint_jit Amperstrand/x ci-jobvm-t ci-0badf00d 2>/dev/null ) || rc=$?
     { [ "$rc" != 0 ] && [ -z "$out" ]; } || die "self-test: a refused request for a one-time configuration looks like a success (rc=$rc)"
     echo "ci-jobvm: self-test: a refused request for a one-time configuration fails and prints nothing"
+    # ... and when the call that mints a configuration fails, the factory
+    # says what the call printed — its first line — never a guess about the
+    # credential. The stand-in prints the refusal of this host's gh budget
+    # guard (/usr/local/bin/gh), word for word, with its exit code 4.
+    cat > "$stub/gh" <<'EOS'
+#!/bin/sh
+cat > /dev/null
+printf '%s\n' \
+    'gh-budget-guard: REFUSED for lane ci-jobvm-factory: 100 of 100 REST calls used in 10 min (frees in about 49 s).' \
+    '  The GitHub budget belongs to the account and is shared by every lane on this host' \
+    '  (5,000 REST and 5,000 GraphQL calls per hour). `gh api rate_limit` reads it for free.' \
+    '  `gh run view` costs about 10 REST calls; `gh pr view <n> --json statusCheckRollup` is GraphQL.' >&2
+exit 4
+EOS
+    chmod +x "$stub/gh"
+    rc=0; jit=$( EXTRA_LABELS=(); PATH="$stub:$PATH" REG_TOKEN=self-test-no-token mint_jit Amperstrand/x ci-jobvm-t ci-0badf00d 2>"$tmp/mint.err" ) || rc=$?
+    { [ "$rc" = 4 ] && [ -z "$jit" ] && [ "$(wc -l < "$tmp/mint.err")" = 4 ]; } \
+        || die "self-test: a minting call the host's guard refused does not fail with its status and hand its words on (rc=$rc)"
+    nrefuse='could not mint a one-time runner configuration for Amperstrand/x — the call to GitHub failed and said: gh-budget-guard: REFUSED for lane ci-jobvm-factory: 100 of 100 REST calls used in 10 min (frees in about 49 s).'
+    [ "$(mint_failure_line Amperstrand/x "$tmp/mint.err")" = "$nrefuse" ] \
+        || die "self-test: a minting call refused by the host's gh budget guard does not read as that refusal (got: $(mint_failure_line Amperstrand/x "$tmp/mint.err"))"
+    case "$nrefuse" in *admin*) die "self-test: a refusal by the guard still reads as a missing admin token" ;; esac
+    printf '%s\n' 'gh: HTTP 403: Resource not accessible by integration (https://docs.github.com/rest/actions/self-hosted-runners)' '{"message":"Resource not accessible by integration","documentation_url":"https://docs.github.com/rest"}' > "$tmp/mint.err"
+    [ "$(mint_failure_line Amperstrand/x "$tmp/mint.err")" = 'could not mint a one-time runner configuration for Amperstrand/x — the call to GitHub failed and said: gh: HTTP 403: Resource not accessible by integration (https://docs.github.com/rest/actions/self-hosted-runners)' ] \
+        || die "self-test: a minting call GitHub refused does not read as GitHub's own words"
+    : > "$tmp/mint.err"
+    case "$(mint_failure_line Amperstrand/x "$tmp/mint.err")" in *'the call to GitHub failed and said: it printed nothing'*'Administration write'*) ;; *) die "self-test: a minting call that printed nothing is not said to have printed nothing" ;; esac
+    case "$(mint_failure_line Amperstrand/x "$tmp/mint.err.gone")" in *'the call to GitHub failed and said: it printed nothing'*) ;; *) die "self-test: a minting call whose words were not kept is not said to have printed nothing" ;; esac
+    rm -f "$tmp/mint.err.gone"
+    # the stand-in's words are the guard's: read from the guard itself, where it is installed
+    if [ -r /usr/local/bin/gh ] && grep -q 'gh-budget-guard' /usr/local/bin/gh; then
+        grep -qF 'gh-budget-guard: REFUSED for lane {lane}: {reason}.' /usr/local/bin/gh \
+            || echo "ci-jobvm: self-test: note: the gh budget guard's first refusal line changed — the stand-in above no longer prints its words"
+        grep -qF 'calls used in 10 min (frees in about {waits} s)"' /usr/local/bin/gh \
+            || echo "ci-jobvm: self-test: note: the gh budget guard's ten-minute refusal reason changed — the stand-in above no longer prints its words"
+    fi
+    # ... which the factory reads before it deletes the directory that holds it
+    nl_e=$(body_of cmd_run | grep -n '2>"\$dir/mint.err"' | cut -d: -f1) || true
+    nl_f=$(body_of cmd_run | grep -n '^[[:space:]]*mint_said=\$(mint_failure_line ' | cut -d: -f1) || true
+    nl_d=$(body_of cmd_run | grep -n '^[[:space:]]*teardown_vm "\$dir"; CUR_ID=$' | cut -d: -f1) || true
+    { [ -n "$nl_e" ] && [ "$(body_of cmd_run | grep -c '2>"\$dir/mint.err"')" = 1 ] && [ "$(body_of cmd_run | grep -c 'mint_failure_line ')" = 1 ] \
+        && [ -n "$nl_f" ] && [ -n "$nl_d" ] && [ "$nl_f" -lt "$nl_d" ] && [ "$(body_of cmd_run | grep -c 'needs a repository admin token')" = 0 ]; } \
+        || die "self-test: the factory no longer keeps what the minting call printed and dies with its first line, read before the directory that holds it is deleted (lines: redirect $nl_e, read $nl_f, teardown $nl_d)"
+    echo "ci-jobvm: self-test: a minting call that fails is quoted — the host's gh budget guard's refusal reads as that refusal; the factory keeps the call's words and dies with their first line"
+    # The factory's gh calls carry a lane name of their own, for a host's gh
+    # budget guard — in the call's environment, like the credential, and in
+    # no other process's.
+    printf '#!/bin/sh\nprintf "%%s\\n" "${GH_GUARD_LANE-<unset>}" "${GH_TOKEN-<unset>}" > "%s"\necho STUB-LANE\n' "$tmp/gh.lane" > "$stub/gh"
+    chmod +x "$stub/gh"
+    ( export GH_GUARD_LANE=an-operator-terminal
+      PATH=$stub:$PATH
+      reg_gh api x >/dev/null
+      [ "$(cat "$tmp/gh.lane")" = $'ci-jobvm-factory\n<unset>' ] || exit 1
+      [ "$GH_GUARD_LANE" = an-operator-terminal ] || exit 2
+      REG_TOKEN=self-test-no-token reg_gh api x >/dev/null
+      [ "$(cat "$tmp/gh.lane")" = $'ci-jobvm-factory\nself-test-no-token' ] || exit 3
+      CI_JOBVM_GUARD_LANE=another-lane reg_gh api x >/dev/null
+      [ "$(cat "$tmp/gh.lane")" = $'another-lane\n<unset>' ] || exit 4 ) \
+        || die "self-test: a gh call of this tool does not carry the factory's own lane name (CI_JOBVM_GUARD_LANE, else ci-jobvm-factory) in its environment alone — got: $(paste -sd' ' "$tmp/gh.lane")"
+    out=$(env CI_JOBVM_GH_TOKEN=lane-placeholder GH_GUARD_LANE=an-operator-terminal CI_JOBVM_GUARD_LANE=factory-named PATH="$stub:$PATH" "$0" status --repo Amperstrand/x 2>/dev/null)
+    { case "$out" in *STUB-LANE*) true;; *) false;; esac && [ "$(cat "$tmp/gh.lane")" = $'factory-named\nlane-placeholder' ]; } \
+        || die "self-test: a command of this tool (status, through its namespace) does not hand gh the factory's lane and the credential, in the call's environment (got: $(paste -sd' ' "$tmp/gh.lane"))"
+    # ... and no function calls gh any other way
+    for fn in $(grep -oE '^[A-Za-z_][A-Za-z_0-9]*\(\) \{' "$0" | sed 's/().*//'); do
+        case "$fn" in reg_gh|cmd_self_test) continue ;; esac
+        bad=$(body_of "$fn" | grep -nE '(^|[|&;(`$ =])gh (api|auth|run|workflow|pr|repo|search|release|issue|label|secret|variable|codespace)' | grep -vE '^[0-9]+:[[:space:]]*#') || true
+        [ -z "$bad" ] || die "self-test: $fn calls gh itself, not through reg_gh — without the credential's discipline and the factory's lane name: $bad"
+    done
+    echo "ci-jobvm: self-test: every gh call of this tool goes through reg_gh and carries the factory's own lane name there — CI_JOBVM_GUARD_LANE, else ci-jobvm-factory — never into another process's environment"
+    # The factory's line for a job that ran: the job's result as the guest
+    # reported it, the runner's exit code, each with its own end — never
+    # run together (2026-12-07: "Failedrunner exited rc=0").
+    printf '%s\n' 'ci-jobvm login: 2026-12-07 13:40:00Z: Running job: deny' '2026-12-07 13:40:31Z: Job deny completed with result: Failed' 'CI_JOBVM: runner exited rc=0 at guest uptime 50.50 s' | tr '\n' '\r' > "$tmp/serial.job"
+    out=$(job_done_line "$tmp/serial.job" 1 5 64 'runner logs kept: x')
+    [ "$out" = 'job 1/5 done: Job deny completed with result: Failed; runner exited rc=0; VM wall 64 s; layer deleted; runner logs kept: x' ] \
+        || die "self-test: the job line runs the job's result and the runner's exit code together, or loses one (got: $out)"
+    printf 'Running job: fmt\r\nJob fmt completed with result: Succeeded\r\n' > "$tmp/serial.job"
+    [ "$(job_done_line "$tmp/serial.job" 2 5 42 'runner logs: none')" = 'job 2/5 done: Job fmt completed with result: Succeeded; VM wall 42 s; layer deleted; runner logs: none' ] \
+        || die "self-test: the job line of a VM whose runner has not reported its exit is not made of what was reported"
+    [ "$(job_done_line "$tmp/serial.gone" 3 5 30 'runner logs: none')" = 'job 3/5 done: VM wall 30 s; layer deleted; runner logs: none' ] \
+        || die "self-test: the job line of a VM that reported neither does not start clean"
+    { [ "$(body_of cmd_run | grep -c 'job_done_line ')" = 1 ] && [ "$(body_of cmd_run | grep -c 'completed with result')" = 0 ]; } \
+        || die "self-test: the factory's job line is no longer made by job_done_line"
+    echo "ci-jobvm: self-test: the factory's line for a job that ran keeps the job's result and the runner's exit code apart — each with its own end, each optional"
 
     # The registration credential never enters the environment of a process
     # other than the gh call that needs it (2026-12-06: it was put into this
@@ -3126,6 +3264,14 @@ LIMITS
         *'(noswap:'*'its pages never reach a swap device)'*'ci-jobvm-need.tsv'*'a default below that'*'refuses to start, before anything is mounted, minted or'*'registered'*'an explicit --ram-limit-gb below it starts, and'*) ;;
         *) die "self-test: the usage does not say that the layer mount is noswap, nor how run holds its limit against what was measured (the table, the refusal, an explicit limit)" ;;
     esac
+    case "$out" in
+        *'one job VM at a time, so that row'*'whatever --jobs says'*) ;;
+        *) die "self-test: the usage does not say that the need of a run is the measured row alone — one job VM at a time — and not that row times --jobs" ;;
+    esac
+    case "$out" in
+        *'CI_JOBVM_GUARD_LANE'*'ci-jobvm-factory'*) ;;
+        *) die "self-test: the usage does not say that this tool's own gh calls carry a lane name of the factory's own, and which" ;;
+    esac
     for v in 1 5 012 999999; do
         out=$(jobs_ok "$v") || die "self-test: --jobs $v was refused"
         [ "$out" = "$((10#$v))" ] || die "self-test: --jobs $v was taken as '$out'"
@@ -3143,7 +3289,7 @@ LIMITS
     rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" run --repo Amperstrand/x --jobs 3 2>&1 >/dev/null) || rc=$?
     { [ "$rc" != 2 ] && case "$out" in *'no CI network'*) true;; *) false;; esac; } \
         || die "self-test: --jobs 3 did not pass validation — the refusal is about something else (rc=$rc: $(printf '%s' "$out" | tail -1 | cut -c1-160))"
-    echo "ci-jobvm: self-test: --jobs is a whole number, at least 1, refused before anything else — the need of a run is a measured size times it"
+    echo "ci-jobvm: self-test: --jobs is a whole number, at least 1, refused before anything else — one job VM at a time"
     echo "ci-jobvm: self-test: --ram-limit-gb is a whole number of GiB, at least 1, refused before anything else; the limit nobody chose is the smaller of 12 and a third of the memory available, never below 2; only run, dry-run and image verify take it"
 
     # The layer mount of a run — made, checked, taken away — with stand-ins
@@ -3381,12 +3527,12 @@ RUNS
     echo "ci-jobvm: self-test: every run that mounts its layers arms the exit trap first, and the exit path takes the mount away once the VM is gone and the proxy stopped; the factory asks for its mount before every VM (read from the source — the runs themselves are not run here)"
 
     # What a job writes — the table in the repository (one row per profile),
-    # the need of a run (the row × --jobs), and the factory's refusal before
+    # the need of a run (that row alone: one job VM at a time), and the factory's refusal before
     # anything is made. The table: found, not found, malformed (each way);
     # the real one read back whole.
     needtab=$tmp/need.tsv
     njob='build (mipsel-unknown-linux-musl, mipsel_24kc, mipsel-linux-muslsf-gcc, true)'
-    nrow=$'cdk-walletd\t1036\t'"$njob"$'\t47672636247\t2026-12-06'
+    nrow=$'cdk-walletd\t1750\t'"$njob"$'\t47834310873\t2026-12-07'
     printf '%s\n' \
         '# what the heaviest measured job of a profile wrote into its layer' \
         '' \
@@ -3429,40 +3575,52 @@ RUNS
         [ "$(printf '%s\n' "$out" | cut -f1)" = "$p" ] || die "self-test: $NEED_TSV: asking for $p gives another profile's row (got: $out)"
     done
     [ -n "$nprof" ] || echo "ci-jobvm: self-test: note: $NEED_TSV holds no row yet — nothing is measured"
-    # the need of a run: the row × --jobs — and what becomes of the limit
+    # the need of a run: the row alone — whatever --jobs says, one job VM at
+    # a time — and what becomes of the limit
     nv() {
         # --self-test only. need_verdict in a subshell with a run's values:
         # $1 --jobs, $2 the limit (MiB), $3 --ram-limit-gb ('' = the default),
         # $4 where the limit is from, $5 the memory available (MiB), then the
         # row's MiB, the job's name and the profile.
-        ( JOBS=$1 RAM_LIMIT_MB=$2 RAM_LIMIT_GIVEN=$3 RAM_LIMIT_WHY=$4 RAM_AVAIL_MB=$5 need_verdict "$6" "$7" 47672636247 2026-12-06 "$8" ) 2>&1
+        ( JOBS=$1 RAM_LIMIT_MB=$2 RAM_LIMIT_GIVEN=$3 RAM_LIMIT_WHY=$4 RAM_AVAIL_MB=$5 need_verdict "$6" "$7" 47834310873 2026-12-07 "$8" ) 2>&1
     }
-    nknown='the heaviest job measured on profile cdk-walletd wrote 1036 MiB into its layer (build (mipsel), run 47672636247, 2026-12-06; ci-jobvm-need.tsv)'
+    nknown='the heaviest job measured on profile cdk-walletd wrote 1750 MiB into its layer (build (mipsel), run 47834310873, 2026-12-07; ci-jobvm-need.tsv)'
     nwhy='the default: the smaller of 12 and a third of the 13112 MiB available'
-    rc=0; out=$(nv 5 2048 '' "$nwhy" 13112 1036 'build (mipsel)' cdk-walletd) || rc=$?
+    nholds="ci-jobvm: what the jobs of this run write: about 1750 MiB is known ($nknown) and the limit of 2048 MiB holds it"
+    rc=0; out=$(nv 5 1024 '' "$nwhy" 13112 1750 'build (mipsel)' cdk-walletd) || rc=$?
     { [ "$rc" = 1 ] && [ "$(printf '%s\n' "$out" | wc -l)" = 1 ] \
-        && [ "$out" = "ci-jobvm: not starting: the layer limit of this run is 2048 MiB ($nwhy), below what its jobs are known to need — about 5180 MiB ($nknown; × --jobs 5). Memory available: 13112 MiB. Start anyway with --ram-limit-gb 6 (6144 MiB) — a job that writes past it dies of an I/O error — or with fewer --jobs. Nothing was mounted, minted or registered." ]; } \
+        && [ "$out" = "ci-jobvm: not starting: the layer limit of this run is 1024 MiB ($nwhy), below what its jobs are known to need — about 1750 MiB ($nknown; one job VM at a time, so the mount never holds more than this). Memory available: 13112 MiB. Start anyway with --ram-limit-gb 2 (2048 MiB) — a job that writes past it dies of an I/O error. Nothing was mounted, minted or registered." ]; } \
         || die "self-test: a default limit below the need is not refused, in one line naming the need, the limit and where it is from, the memory available and the flag (rc=$rc: $out)"
-    rc=0; out=$(nv 5 1024 1 '--ram-limit-gb 1' '' 1036 'build (mipsel)' cdk-walletd) || rc=$?
+    rc=0; out=$(nv 5 1024 1 '--ram-limit-gb 1' '' 1750 'build (mipsel)' cdk-walletd) || rc=$?
     { [ "$rc" = 0 ] && [ "$(printf '%s\n' "$out" | wc -l)" = 1 ] \
-        && [ "$out" = "ci-jobvm: note: --ram-limit-gb 1 (1024 MiB) is below what the jobs of this run are known to need — about 5180 MiB ($nknown; × --jobs 5). Starting, as chosen: a job that writes past the limit dies of an I/O error" ]; } \
+        && [ "$out" = "ci-jobvm: note: --ram-limit-gb 1 (1024 MiB) is below what the jobs of this run are known to need — about 1750 MiB ($nknown). Starting, as chosen: a job that writes past the limit dies of an I/O error" ]; } \
         || die "self-test: an explicit limit below the need does not start with a line that says so (rc=$rc: $out)"
-    rc=0; out=$(nv 1 2048 '' "$nwhy" 13112 1036 'build (mipsel)' cdk-walletd) || rc=$?
-    { [ "$rc" = 0 ] && [ "$out" = "ci-jobvm: what the jobs of this run write: about 1036 MiB is known ($nknown; × --jobs 1) and the limit of 2048 MiB holds it" ]; } \
+    rc=0; out=$(nv 1 2048 '' "$nwhy" 13112 1750 'build (mipsel)' cdk-walletd) || rc=$?
+    { [ "$rc" = 0 ] && [ "$out" = "$nholds" ]; } \
         || die "self-test: a limit that holds the need is not said to (rc=$rc: $out)"
-    rc=0; out=$(nv 2 2048 '' "$nwhy" 13112 1036 'build (mipsel)' cdk-walletd) || rc=$?
-    { [ "$rc" = 1 ] && case "$out" in *'about 2072 MiB'*'Start anyway with --ram-limit-gb 3 (3072 MiB)'*) true;; *) false;; esac; } \
-        || die "self-test: the need is not the row times --jobs — one job fits 2048 MiB, two do not (rc=$rc: $out)"
-    rc=0; out=$(nv 2 2072 '' "$nwhy" 13112 1036 'build (mipsel)' cdk-walletd) || rc=$?
-    { [ "$rc" = 0 ] && case "$out" in *'about 2072 MiB'*'holds it'*) true;; *) false;; esac; } \
+    # the need is the row ALONE, whatever --jobs says: one job VM at a time,
+    # each layer deleted before the next VM boots (2026-12-07: a five-job
+    # run held one job's 1846 MiB at the most, where the row × --jobs said
+    # 8750). A run that multiplies them must fail here.
+    for j in 2 5 50; do
+        rc=0; out=$(nv "$j" 2048 '' "$nwhy" 13112 1750 'build (mipsel)' cdk-walletd) || rc=$?
+        { [ "$rc" = 0 ] && [ "$out" = "$nholds" ]; } \
+            || die "self-test: the need is not the row alone, whatever --jobs says — $j job(s) on a limit that holds the heaviest job's layer are refused, or said otherwise (rc=$rc: $out)"
+    done
+    case "$out" in *--jobs*) die "self-test: the need of a run is said as the row times --jobs again (got: $out)" ;; esac
+    rc=0; out=$(nv 2 1750 '' "$nwhy" 13112 1750 'build (mipsel)' cdk-walletd) || rc=$?
+    { [ "$rc" = 0 ] && case "$out" in *'about 1750 MiB'*'holds it'*) true;; *) false;; esac; } \
         || die "self-test: a limit equal to the need is refused (rc=$rc: $out)"
     rc=0; out=$(nv 3 2048 '' "$nwhy" 13112 0340 'test (VM)' tollgate-s3-rs) || rc=$?
-    { [ "$rc" = 0 ] && case "$out" in *'about 1020 MiB is known'*'wrote 0340 MiB'*'× --jobs 3'*) true;; *) false;; esac; } \
+    { [ "$rc" = 0 ] && case "$out" in *'about 340 MiB is known'*'wrote 0340 MiB'*) true;; *) false;; esac; } \
         || die "self-test: a row's MiB with a leading zero is read as octal (rc=$rc: $out)"
-    rc=0; out=$(nv 4 4095 '' "$nwhy" 13112 1024 'x' core) || rc=$?
+    rc=0; out=$(nv 4 4095 '' "$nwhy" 13112 4096 'x' core) || rc=$?
     { [ "$rc" = 1 ] && case "$out" in *'about 4096 MiB'*'Start anyway with --ram-limit-gb 4 (4096 MiB)'*) true;; *) false;; esac; } \
         || die "self-test: the flag a refusal names is not the smallest whole GiB that holds the need (rc=$rc: $out)"
-    rc=0; out=$(nv 5 2048 '' "$nwhy" '' 1036 'build (mipsel)' cdk-walletd) || rc=$?
+    rc=0; out=$(nv 4 4096 '' "$nwhy" 13112 4097 'x' core) || rc=$?
+    { [ "$rc" = 1 ] && case "$out" in *'about 4097 MiB'*'Start anyway with --ram-limit-gb 5 (5120 MiB)'*) true;; *) false;; esac; } \
+        || die "self-test: a need one MiB over a whole GiB does not name the next GiB (rc=$rc: $out)"
+    rc=0; out=$(nv 5 1024 '' "$nwhy" '' 1750 'build (mipsel)' cdk-walletd) || rc=$?
     { [ "$rc" = 1 ] && case "$out" in *'Memory available: ? MiB'*) true;; *) false;; esac; } \
         || die "self-test: a refusal without a reading of the memory available does not say so, in the place the reading goes (rc=$rc: $out)"
     # the factory's check as a whole: the image's manifest names the profile
@@ -3486,7 +3644,10 @@ RUNS
     { [ "$rc" = 0 ] && [ "$out" = "ci-jobvm: note: what the jobs of this run write is not measured — there is no table at $tmp/absent.tsv" ]; } \
         || die "self-test: a missing table is not said to be missing (rc=$rc: $out)"
     rc=0; out=$(nrc "$tmp/img/golden-cdk.qcow2" 5 2048 '') || rc=$?
-    { [ "$rc" = 1 ] && case "$out" in 'ci-jobvm: not starting: the layer limit of this run is 2048 MiB (t), below what its jobs are known to need'*) true;; *) false;; esac; } \
+    { [ "$rc" = 0 ] && case "$out" in 'ci-jobvm: what the jobs of this run write: about 1750 MiB is known'*'run 47834310873, 2026-12-07; need.tsv)) and the limit of 2048 MiB holds it') true;; *) false;; esac; } \
+        || die "self-test: the factory does not start five jobs on a default limit that holds the heaviest job's layer (rc=$rc: $out)"
+    rc=0; out=$(nrc "$tmp/img/golden-cdk.qcow2" 5 1024 '') || rc=$?
+    { [ "$rc" = 1 ] && case "$out" in 'ci-jobvm: not starting: the layer limit of this run is 1024 MiB (t), below what its jobs are known to need'*) true;; *) false;; esac; } \
         || die "self-test: the factory does not refuse a default limit below the need of the image's profile (rc=$rc: $out)"
     rc=0; out=$(nrc "$tmp/img/golden-cdk.qcow2" 5 1024 6 "$needtab") || rc=$?
     { [ "$rc" = 0 ] && case "$out" in 'ci-jobvm: note: --ram-limit-gb 6 (1024 MiB) is below'*) true;; *) false;; esac; } \
@@ -3521,7 +3682,7 @@ RUNS
     { [ -n "$nl_t" ] && [ -n "$nl_u" ] && [ "$nl_t" -lt "$nl_u" ] && [ "$(body_of cleanup | grep -c 'ram_peak_line')" = 1 ] \
         && [ "$(body_of cmd_run | grep -c '^[[:space:]]*ram_peak_line')" = 1 ]; } \
         || die "self-test: the mount's most is not said on the factory's exit path before the mount goes, and once at its end"
-    echo "ci-jobvm: self-test: the table of what the heaviest measured job of a profile wrote is read — found, not found, and malformed in every way refused, the repository's own included; the need of a run is that row times --jobs; a default limit below it refuses before anything is asked of GitHub, announced, mounted or minted, an explicit one starts and says so, an unmeasured profile is said to be one"
+    echo "ci-jobvm: self-test: the table of what the heaviest measured job of a profile wrote is read — found, not found, and malformed in every way refused, the repository's own included; the need of a run is that row alone, whatever --jobs says (one job VM at a time) — a run that multiplies them fails here; a default limit below it refuses before anything is asked of GitHub, announced, mounted or minted, an explicit one starts and says so, an unmeasured profile is said to be one"
 
     # `clean` and `status` with both places, from a table written by hand: a
     # dead run's layer mount and what the old place holds are found; a mount
