@@ -228,6 +228,10 @@ tools/ci-jobvm.sh clean --repo Amperstrand/micronuts        # after a crash
 tools/ci-jobvm.sh net-down                                 # when no VM and no factory is running
 ```
 
+On a machine other than the first, two values are its own and are given in
+the environment of every call: `CI_JOBVM_WG_ADDR` (its `/32` in the tunnel)
+and `CI_JOBVM_WG_KEY` (its key) — section 4, "A second CI machine".
+
 ### A job on the lane: two steps, both by hand
 
 ```sh
@@ -449,6 +453,30 @@ runs-on: [self-hosted, Linux, X64, ci-jobvm, ${{ inputs.lane }}]
 and nothing else changes in the job: `cargo`, `rustc`, `git`, `curl` work
 through the proxy via the standard `https_proxy` variables the runner process
 exports to the job.
+
+### A second CI machine
+
+The hub holds one peer per CI machine, each with a single `/32`
+(`10.99.2.2` is the first machine's). A second machine brings nothing of the
+first: its own key, its own address, its own images. By hand, once each:
+
+| Where | What |
+|---|---|
+| the machine | the runbook's needs above, and `wireguard-tools`; a checkout of this repository; `sudo tools/ci-jobvm.sh install` |
+| the machine | its key: `sudo sh -c 'install -d -m 700 /etc/wireguard && wg genkey > /etc/wireguard/wgci.key && chmod 600 /etc/wireguard/wgci.key'`; the public key the hub needs: `sudo wg pubkey < /etc/wireguard/wgci.key` |
+| the hub | that public key as the peer for the machine's own address — `wg set wgci peer <public key> allowed-ips 10.99.2.3/32` — and the same peer in `/etc/wireguard/wgci.conf`, or it is gone at the hub's next boot |
+| the machine | `sudo CI_JOBVM_WG_ADDR=10.99.2.3 tools/ci-jobvm.sh net-pin` (once) and `… net-up` (per boot, by hand), then `net-status`: a handshake, one route, the hub's address |
+
+Nothing of it sits in the tool's defaults: the address and the key's path are
+read from the environment (`CI_JOBVM_WG_ADDR`, `CI_JOBVM_WG_KEY`), and
+`net-up` refuses an address that is not an IPv4 address before it makes
+anything. `--self-test` (as root) runs `net-up` through stand-ins for `ip`,
+`wg` and `curl` and reads back what it would have done. Two machines are two
+factories with one exit address, the hub's; the GitHub budget behind them is
+still the account's one (a host's `gh` budget guard counts what runs on that
+host — nothing counts it where no guard is installed). A lane's label still
+names one session, so a job still lands only on the machine whose factory
+started it. One factory per machine at a time, by hand.
 
 ## 5. Measurements (ai-legion, i9-10900KF, 2026-12-05)
 

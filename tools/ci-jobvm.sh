@@ -54,7 +54,10 @@
 #                  editing the proxy or the allowlist.
 #   net-up        the CI network: a namespace whose only route is a WireGuard
 #                  tunnel to the hub. By hand, per boot. The tunnel's own key
-#                  is /etc/wireguard/wgci.key; the hub's key is pinned below.
+#                  is /etc/wireguard/wgci.key and this machine's address in
+#                  the tunnel 10.99.2.2 (CI_JOBVM_WG_KEY, CI_JOBVM_WG_ADDR):
+#                  one address per CI machine, its public key a peer on the
+#                  hub; the hub's key is pinned below.
 #   net-down      remove it (nothing of the factory may be running).
 #   net-status    handshake, routes, and the address the internet sees.
 #   net-pin       pin the hub's public address on this machine (once).
@@ -185,6 +188,15 @@
 #                                            seeds; size = the limit) below this, and unmounts it at exit
 #   CI_JOBVM_LIB      /usr/local/lib/ci-jobvm    the proxy + allowlist the VM user runs
 #   CI_JOBVM_NS       ci-jobvm                   the network namespace
+#   CI_JOBVM_WG_KEY   /etc/wireguard/wgci.key    this machine's tunnel key (wg genkey)
+#   CI_JOBVM_WG_ADDR  10.99.2.2                  this machine's /32 in the CI
+#                     tunnel — one per CI machine; the hub holds this
+#                     machine's public key as the peer for it
+#   CI_JOBVM_NETNS_DIR  /etc/netns               where ip netns exec reads the
+#                     namespace's resolv.conf
+#   CI_JOBVM_WG_HUB_PUB, CI_JOBVM_WG_HUB_ENDPOINT, CI_JOBVM_DNS
+#                     the hub's key (pinned), the hub's endpoint, the
+#                     namespace's resolvers (defaults in this file)
 #   CI_JOBVM_GH_TOKEN (or _FILE)  the registration credential for run, status
 #                     and clean: a token for ONE repository (_FILE: the same,
 #                     one line in a file). Without it, whatever gh is logged
@@ -227,12 +239,17 @@ LIB=${CI_JOBVM_LIB:-/usr/local/lib/ci-jobvm}
 VM_USER=ci-jobvm
 NS=${CI_JOBVM_NS:-ci-jobvm}
 WG_IF=wgci
-WG_KEY=/etc/wireguard/wgci.key
+WG_KEY=${CI_JOBVM_WG_KEY:-/etc/wireguard/wgci.key}
 # The hub's CI tunnel. Its public key is PINNED: a different key is a
 # different server, and the tunnel must not come up with it.
 WG_HUB_PUB=${CI_JOBVM_WG_HUB_PUB:-3cleVsgwwwutvW9jS8sMU3efcHUrgyENLBS66TBb5gE=}
 WG_HUB_ENDPOINT=${CI_JOBVM_WG_HUB_ENDPOINT:-inr2.cashu.exchange:51823}
-WG_ADDR=10.99.2.2                 # this machine's /32 in the CI tunnel (the hub is 10.99.2.1)
+# This machine's /32 in the CI tunnel (the hub is 10.99.2.1; the first machine
+# is 10.99.2.2). One address per CI machine: a second machine sets
+# CI_JOBVM_WG_ADDR, and the hub holds that machine's public key as the peer
+# for that address (docs/ci-jobvm.md, section 4, "A second CI machine").
+WG_ADDR=${CI_JOBVM_WG_ADDR:-10.99.2.2}
+NETNS_DIR=${CI_JOBVM_NETNS_DIR:-/etc/netns}   # where `ip netns exec` reads the namespace's resolv.conf
 EXIT_IP=${CI_JOBVM_EXIT_IP:-}               # the hub's public address; net-pin writes it down
 EXIT_IP_FILE=/etc/ci-jobvm/exit-ip
 WG_DNS=${CI_JOBVM_DNS:-9.9.9.9 149.112.112.112}
@@ -604,8 +621,10 @@ cmd_install() {
 
 cmd_net_up() {
     need_root
-    need_cmds ip wg
-    [ -r "$WG_KEY" ] || die "no client key at $WG_KEY — create it (wg genkey) and register its public key as a /32 peer on the hub's $WG_IF"
+    need_cmds ip wg python3
+    python3 -c 'import ipaddress, sys; sys.exit(0 if ipaddress.ip_address(sys.argv[1]).version == 4 else 1)' "$WG_ADDR" 2>/dev/null \
+        || die "CI_JOBVM_WG_ADDR is not an IPv4 address: '$WG_ADDR' — nothing was made"
+    [ -r "$WG_KEY" ] || die "no client key at $WG_KEY — create it (wg genkey) and register its public key as a /32 peer for $WG_ADDR on the hub's $WG_IF (one address per CI machine)"
     if ns_running; then log "namespace $NS is already up"; cmd_net_status; return 0; fi
     ip link show "$WG_IF" >/dev/null 2>&1 && die "an interface $WG_IF exists outside the namespace — remove it first"
     ip netns add "$NS"
@@ -621,11 +640,11 @@ cmd_net_up() {
     ip netns exec "$NS" ip addr add "$WG_ADDR/32" dev "$WG_IF"
     ip netns exec "$NS" ip link set "$WG_IF" up
     ip netns exec "$NS" ip route add default dev "$WG_IF"
-    mkdir -p "/etc/netns/$NS"
-    : > "/etc/netns/$NS/resolv.conf"
+    mkdir -p "$NETNS_DIR/$NS"
+    : > "$NETNS_DIR/$NS/resolv.conf"
     local d
-    for d in $WG_DNS; do printf 'nameserver %s\n' "$d" >> "/etc/netns/$NS/resolv.conf"; done
-    log "namespace $NS is up: its only route is $WG_IF -> $WG_HUB_ENDPOINT"
+    for d in $WG_DNS; do printf 'nameserver %s\n' "$d" >> "$NETNS_DIR/$NS/resolv.conf"; done
+    log "namespace $NS is up: its only route is $WG_IF -> $WG_HUB_ENDPOINT, as $WG_ADDR"
     cmd_net_status
 }
 
@@ -3572,6 +3591,121 @@ BASE
             && echo "ci-jobvm: self-test: a layer carries its backing file"
     else
         echo "ci-jobvm: self-test: layer check skipped (qemu-img missing)"
+    fi
+    # The CI network of a SECOND machine (2026-12-07): its address in the
+    # tunnel and its key are this machine's own (CI_JOBVM_WG_ADDR,
+    # CI_JOBVM_WG_KEY), checked before anything is made. `net-up` is run
+    # here as this tool runs it — through stand-ins for ip, wg and curl,
+    # first in PATH, so that nothing touches this host's own namespace —
+    # and what it would have done is read back. As root only: net-up's own
+    # entry point refuses otherwise.
+    if [ "$(id -u)" = 0 ]; then
+        netn=$tmp/net; mkdir -p "$netn/bin" "$netn/etc-netns" "$netn/key"
+        printf 'stand-in key\n' > "$netn/key/wgci.key"
+        printf 'second machine key\n' > "$netn/key/second.key"
+        cat > "$netn/bin/ip" <<'EOS'
+#!/bin/sh
+printf '%s\n' "$*" >> "$NET_RECORD/ip.args"
+printf '%s\n' "ip $*" >> "$NET_RECORD/calls"
+case "$1 $2" in
+    'netns list') [ ! -e "$NET_RECORD/added" ] || echo ci-jobvm ;;
+    'link show') exit 1 ;;
+    'netns add') : > "$NET_RECORD/added" ;;
+esac
+exit 0
+EOS
+        cat > "$netn/bin/wg" <<'EOS'
+#!/bin/sh
+printf '%s\n' "$*" >> "$NET_RECORD/wg.args"
+printf '%s\n' "wg $*" >> "$NET_RECORD/calls"
+exit 0
+EOS
+        printf '#!/bin/sh\nexit 0\n' > "$netn/bin/curl"
+        chmod +x "$netn/bin/"*
+        netup() {
+            # --self-test only: `net-up` with the stand-ins first in PATH.
+            # $1 = CI_JOBVM_WG_ADDR ('' = the default), $2 = CI_JOBVM_WG_KEY
+            # (a path), $3 = CI_JOBVM_NETNS_DIR.
+            local out rc=0
+            rm -f "$netn/ip.args" "$netn/wg.args" "$netn/calls" "$netn/added" "$netn/rc"
+            out=$(env NET_RECORD="$netn" CI_JOBVM_WG_ADDR="$1" CI_JOBVM_WG_KEY="$2" CI_JOBVM_NETNS_DIR="$3" PATH="$netn/bin:$PATH" "$0" net-up 2>&1) || rc=$?
+            printf '%s\n' "$rc" > "$netn/rc"   # the exit of the child: a command substitution is a subshell
+            printf '%s\n' "$out"
+        }
+        netrc() { cat "$netn/rc" 2>/dev/null || printf '?'; }
+        realres="/etc/netns/$NS/resolv.conf"
+        before=$(stat -c '%Y %s' "$realres" 2>/dev/null || printf none)
+        exp=$(for d in $WG_DNS; do printf 'nameserver %s\n' "$d"; done)
+        hubline='set wgci peer 3cleVsgwwwutvW9jS8sMU3efcHUrgyENLBS66TBb5gE= endpoint inr2.cashu.exchange:51823 allowed-ips 0.0.0.0/0 persistent-keepalive 25'
+
+        # The first machine, as before: its key, the hub's pinned key, its
+        # address, one route — and the tunnel made in the host's own
+        # namespace, moved into the CI namespace, and only then addressed.
+        out=$(netup '' "$netn/key/wgci.key" "$netn/etc-netns")
+        ipargs=$(cat "$netn/ip.args" 2>/dev/null) || ipargs=
+        wgargs=$(cat "$netn/wg.args" 2>/dev/null) || wgargs=
+        {
+            printf '%s\n' "$out" | grep -qFx 'ci-jobvm: namespace ci-jobvm is up: its only route is wgci -> inr2.cashu.exchange:51823, as 10.99.2.2' &&
+            printf '%s\n' "$ipargs" | grep -qFx 'link add wgci type wireguard' &&
+            printf '%s\n' "$wgargs" | grep -qFx "set wgci private-key $netn/key/wgci.key" &&
+            printf '%s\n' "$wgargs" | grep -qFx "$hubline" &&
+            printf '%s\n' "$ipargs" | grep -qFx 'link set wgci netns ci-jobvm' &&
+            printf '%s\n' "$ipargs" | grep -qFx 'netns exec ci-jobvm ip addr add 10.99.2.2/32 dev wgci' &&
+            [ "$(printf '%s\n' "$ipargs" | grep -c ' route add ')" = 1 ] &&
+            printf '%s\n' "$ipargs" | grep -qFx 'netns exec ci-jobvm ip route add default dev wgci'
+        } || die "self-test: the first machine's tunnel is not brought up as before — its key, the hub's pinned key, its address, one default route (rc=$(netrc); $out | $ipargs | $wgargs)"
+        # One record for both commands, so that their order can be read.
+        calls=$(cat "$netn/calls" 2>/dev/null) || calls=
+        l_add=$(printf '%s\n' "$calls" | grep -nFx 'ip link add wgci type wireguard' | cut -d: -f1)
+        l_peer=$(printf '%s\n' "$calls" | grep -nFx "wg $hubline" | cut -d: -f1)
+        l_move=$(printf '%s\n' "$calls" | grep -nFx 'ip link set wgci netns ci-jobvm' | cut -d: -f1)
+        l_addr=$(printf '%s\n' "$calls" | grep -nFx 'ip netns exec ci-jobvm ip addr add 10.99.2.2/32 dev wgci' | cut -d: -f1)
+        {
+            [ -n "$l_add" ] && [ -n "$l_move" ] && [ -n "$l_addr" ] &&
+            [ "$l_add" -lt "$l_peer" ] && [ "$l_peer" -lt "$l_move" ] && [ "$l_move" -lt "$l_addr" ]
+        } || die "self-test: the tunnel is no longer made and given its keys in the host's own namespace, moved into the CI namespace, and only then addressed"
+
+        # A second machine: ITS address and ITS key, and nothing of the first.
+        out=$(netup 10.99.3.9 "$netn/key/second.key" "$netn/etc-netns")
+        ipargs=$(cat "$netn/ip.args" 2>/dev/null) || ipargs=
+        wgargs=$(cat "$netn/wg.args" 2>/dev/null) || wgargs=
+        {
+            printf '%s\n' "$ipargs" | grep -qFx 'netns exec ci-jobvm ip addr add 10.99.3.9/32 dev wgci' &&
+            ! printf '%s\n' "$ipargs$wgargs$out" | grep -q '10\.99\.2\.2' &&
+            printf '%s\n' "$wgargs" | grep -qFx "set wgci private-key $netn/key/second.key" &&
+            printf '%s\n' "$wgargs" | grep -qFx "$hubline" &&
+            printf '%s\n' "$out" | grep -qF ', as 10.99.3.9'
+        } || die "self-test: a second CI machine's tunnel is not brought up with ITS address and ITS key (CI_JOBVM_WG_ADDR, CI_JOBVM_WG_KEY) (rc=$(netrc); $out | $ipargs | $wgargs)"
+
+        # The namespace's resolvers where `ip netns exec` reads them — and
+        # the host's own file, of the host's own namespace, untouched.
+        [ "$(cat "$netn/etc-netns/ci-jobvm/resolv.conf" 2>/dev/null)" = "$exp" ] \
+            || die "self-test: the namespace's resolvers are not written where ip netns exec reads them (CI_JOBVM_NETNS_DIR)"
+        after=$(stat -c '%Y %s' "$realres" 2>/dev/null || printf none)
+        [ "$before" = "$after" ] \
+            || die "self-test: the self-test touched the host's own $realres — CI_JOBVM_NETNS_DIR is not honoured everywhere net-up writes"
+
+        # Refused before anything is made: an address that is not an IPv4
+        # address, and a machine without a key (told what to register, and
+        # for which address).
+        for bad in not-an-address 10.99.2.300 fe80::1; do
+            out=$(netup "$bad" "$netn/key/wgci.key" "$netn/etc-netns")
+            {
+                [ "$(netrc)" = 1 ] && [ ! -e "$netn/ip.args" ] && [ ! -e "$netn/wg.args" ] && [ ! -e "$netn/added" ] &&
+                printf '%s\n' "$out" | grep -qFx "ci-jobvm: CI_JOBVM_WG_ADDR is not an IPv4 address: '$bad' — nothing was made"
+            } || die "self-test: CI_JOBVM_WG_ADDR='$bad' is not refused before anything is made (rc=$(netrc); $out)"
+        done
+        out=$(netup 10.99.3.9 "$netn/key/absent.key" "$netn/etc-netns")
+        {
+            [ "$(netrc)" = 1 ] && [ ! -e "$netn/ip.args" ] && [ ! -e "$netn/added" ] &&
+            printf '%s\n' "$out" | grep -qFx "ci-jobvm: no client key at $netn/key/absent.key — create it (wg genkey) and register its public key as a /32 peer for 10.99.3.9 on the hub's wgci (one address per CI machine)"
+        } || die "self-test: a machine without a tunnel key is not told what to register on the hub, and for which address (rc=$(netrc); $out)"
+        after=$(stat -c '%Y %s' "$realres" 2>/dev/null || printf none)
+        [ "$before" = "$after" ] \
+            || die "self-test: the self-test touched the host's own $realres"
+        echo "ci-jobvm: self-test: the CI network is brought up with this machine's own address and key (CI_JOBVM_WG_ADDR, CI_JOBVM_WG_KEY; one address per CI machine) and neither a wrong address nor a missing key makes anything; the hub's key pinned; one route; made in the host's namespace, moved in, then addressed; the namespace's resolvers where ip netns exec reads them, the host's own file untouched"
+    else
+        echo "ci-jobvm: self-test: second-machine net-up checks skipped (not root: net-up's own entry point refuses)"
     fi
     trap 'rm -rf "$tmp"' EXIT
     log "self-test finished"
