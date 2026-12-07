@@ -4,7 +4,10 @@
 # A job VM exists for exactly one job. It boots a copy-on-write layer of a
 # golden image, registers itself with a one-time (just-in-time) runner
 # configuration, runs the job, powers off — and the layer is deleted. Nothing
-# a job writes outlives it. The layer and the seed live in tmpfs only.
+# a job writes outlives it. The layer and the seed live in tmpfs only — on a
+# tmpfs of the run's own, bounded in size (--ram-limit-gb): a job can write
+# until the host's room for its disk is full — its writes then fail — never
+# until the host's memory is.
 #
 # Four walls, each one measured:
 #   1. The VM's network is QEMU user networking in RESTRICTED mode: it cannot
@@ -30,13 +33,13 @@
 #   tools/ci-jobvm.sh net-up | net-down | net-status
 #   tools/ci-jobvm.sh image base
 #   tools/ci-jobvm.sh image build --profile FILE [--smp N] [--mem MB]
-#   tools/ci-jobvm.sh image verify [--image IMAGE]
+#   tools/ci-jobvm.sh image verify [--image IMAGE] [--ram-limit-gb N]
 #   tools/ci-jobvm.sh image info [--image IMAGE]
-#   tools/ci-jobvm.sh dry-run [--image IMAGE] [--smp N] [--mem MB]
+#   tools/ci-jobvm.sh dry-run [--image IMAGE] [--smp N] [--mem MB] [--ram-limit-gb N]
 #   tools/ci-jobvm.sh run --repo OWNER/NAME [--session-label L] [--jobs N]
 #                      [--label L]... [--image IMAGE] [--smp N] [--mem MB]
 #                      [--disk-gb N] [--idle-timeout S] [--job-timeout S]
-#                      [--max-lifetime S]
+#                      [--max-lifetime S] [--ram-limit-gb N]
 #   tools/ci-jobvm.sh status --repo OWNER/NAME
 #   tools/ci-jobvm.sh clean [--repo OWNER/NAME]
 #   tools/ci-jobvm.sh shell --profile FILE [--dir CHECKOUT] [--smp N] [--mem MB]
@@ -69,14 +72,19 @@
 #                 `run --repo` picks the image built for that repository.
 #   image script  print the build VM's script for a profile — what `image
 #                 build` runs in the guest. For reading, and for `sh -n`.
-#   image verify  boot the golden image as a job does (layer in tmpfs, no
-#                 network at all) and check what every job depends on: the
-#                 runner's listener starts, rustc and targets, the runner user
-#                 has no sudo. Every build ends with this; VERDICT: PASS/FAIL.
+#   image verify  boot the golden image as a job does (layer on the bounded
+#                 tmpfs a run mounts for itself, no network at all) and check
+#                 what every job depends on: the runner's listener starts,
+#                 rustc and targets, the runner user has no sudo. Every build
+#                 ends with this; VERDICT: PASS/FAIL.
 #   image info    what a golden image is made of (its manifest).
 #   dry-run   boot one job VM with no runner and no GitHub: it probes its own
-#             network (allowlisted internet, host, site LAN, direct routes)
-#             and powers off. Prints VERDICT: PASS/FAIL and the timings.
+#             network (allowlisted internet, host, site LAN, direct routes),
+#             fills its disk on purpose until a write fails (the layer is
+#             bounded: what was written and synced by then must stay under
+#             the limit, and so must the mount as the host sees it) and
+#             powers off.
+#             Prints VERDICT: PASS/FAIL and the timings.
 #   run       the factory: start a job VM, wait until its job has run and the
 #             VM is gone, delete the layer. --jobs N (default 1) jobs total.
 #             One VM at a time. A VM that waits --idle-timeout (default 1800
@@ -94,10 +102,16 @@
 #             mode 600, root's — as $CI_JOBVM_STORE/logs/<vm id>-diag.tgz,
 #             or deletes them and says why (never from the network; the
 #             tmpfs layer still dies with the VM).
-#   status    job-VM runners GitHub still knows for the repository, and
-#             which runner-log archives are kept in the store's logs/.
-#   clean     delete leftover layers (none may be running) and deregister
-#             job-VM runners GitHub still lists.
+#   status    job-VM runners GitHub still knows for the repository, the layer
+#             mounts held below CI_JOBVM_RAM_MOUNT (wherever a run mounted
+#             them: in its own mount namespace) and their limits, leftover
+#             layers in the old place (CI_JOBVM_RAM), and which runner-log
+#             archives are kept in the store's logs/.
+#   clean     delete leftover layers (none may be running): the layer mounts
+#             of runs that are gone (what still holds one is that run's own —
+#             the proxy, a VM — and is killed), and what a crash left in the
+#             old place (CI_JOBVM_RAM); and deregister job-VM runners GitHub
+#             still lists. A mount whose run is still going is left alone.
 #   shell     local mode: the project's own image on this machine, with a
 #             COPY of a checkout — no GitHub, no runner. The VM boots
 #             golden-<profile>.qcow2 (refused, pointing at `image build`,
@@ -139,6 +153,18 @@
 #               runs-on: [self-hosted, Linux, X64, ci-jobvm, <session label>]
 #   --session-label L   the run's session label: ci- and 8 lower-case hex
 #               digits, anything else is refused. (run only.)
+#   --ram-limit-gb N   how much the layers of one run may hold, in whole
+#               GiB — the size of the tmpfs the run mounts for itself and
+#               unmounts when it ends (run, dry-run, image verify). A job that
+#               writes past it gets an I/O error from its disk (not "no
+#               space left on device": its own filesystem still has room —
+#               its writeback meets the full mount); the host loses at most
+#               the limit. A whole number, at
+#               least 1: no fraction, no unit. Default: the smaller of 12 and
+#               a third of the memory available when the run starts, never
+#               below 2. Where the layers live and the limit are printed at
+#               start. `shell` and `image build` keep their layers on disk and
+#               take no limit.
 #   --max-lifetime S   how long the factory may run: a whole number of
 #               seconds, at least 60 (default 14400 = 4 hours). Once it has
 #               elapsed no new VM is started and no one-time configuration is
@@ -153,7 +179,10 @@
 #
 # Environment (defaults):
 #   CI_JOBVM_STORE    /var/lib/ci-jobvm/store   base/, golden*.qcow2, logs/
-#   CI_JOBVM_RAM      /dev/shm/ci-jobvm          per-job layers and seeds (tmpfs only)
+#   CI_JOBVM_RAM      /dev/shm/ci-jobvm          where layers lived before the bounded mount (2026-12-06):
+#                                            `status` reports and `clean` removes what a crash left there
+#   CI_JOBVM_RAM_MOUNT  /run/ci-jobvm            each run mounts its own bounded tmpfs (its layers and
+#                                            seeds; size = the limit) below this, and unmounts it at exit
 #   CI_JOBVM_LIB      /usr/local/lib/ci-jobvm    the proxy + allowlist the VM user runs
 #   CI_JOBVM_NS       ci-jobvm                   the network namespace
 #   CI_JOBVM_GH_TOKEN (or _FILE)  the registration credential for run, status
@@ -184,7 +213,16 @@ usage() { sed -n '2,/^# Exit codes/p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 log() { printf 'ci-jobvm: %s\n' "$*"; }
 
 STORE=${CI_JOBVM_STORE:-/var/lib/ci-jobvm/store}
-RAM=${CI_JOBVM_RAM:-/dev/shm/ci-jobvm}
+RAM=${CI_JOBVM_RAM:-/dev/shm/ci-jobvm}                  # where layers lived before the bounded mount (2026-12-06): `status` reports, `clean` removes what a crash left there
+RAM_MOUNT_PARENT=$(readlink -m -- "${CI_JOBVM_RAM_MOUNT:-/run/ci-jobvm}")   # every run mounts its own bounded tmpfs below this (the parent is a plain directory on /run)
+RAM_MOUNT=                # this run's layer mount (ram_mount): empty until it is made, and again once it is gone
+RAM_LIMIT_GIVEN=          # --ram-limit-gb, validated (whole GiB); empty: the default
+RAM_LIMIT_MB=             # the size of this run's layer mount (MiB)
+RAM_LIMIT_WHY=            # where the limit comes from, in a log line
+RAM_PEAK_MB=0             # the most this run's layer mount held while a VM ran, as the host saw it (MiB)
+VM_LAYER_MIN_MB=512       # the room a VM needs on the layer mount to start
+PROBE_STEP_MB=256         # dry-run: the disk-fill probe writes this much at a time
+PROBE_CAP_MB=2048         # ... and at most this much, so the dry run stays short; a smaller limit is reached first
 LIB=${CI_JOBVM_LIB:-/usr/local/lib/ci-jobvm}
 VM_USER=ci-jobvm
 NS=${CI_JOBVM_NS:-ci-jobvm}
@@ -294,14 +332,183 @@ need_cmds() {
     for c in "$@"; do command -v "$c" >/dev/null 2>&1 || { printf 'ci-jobvm: missing command: %s\n' "$c" >&2; exit 3; }; done
 }
 need_root() { [ "$(id -u)" = 0 ] || { printf 'ci-jobvm: run as root (KVM, tmpfs layers)\n' >&2; exit 3; }; }
+
+# --- the layers of a run: a tmpfs of the run's own, bounded ---------------------
+
+ram_limit_ok() {
+    # $1 = the value of --ram-limit-gb. A whole number of GiB, at least 1, and
+    # nothing else: no fraction (a mount's size is not rounded up behind the
+    # operator's back), no unit, no sign. Prints it in plain decimal (a
+    # leading zero would be octal to the shell's arithmetic) or, with status
+    # 1, why the value is refused.
+    local why=
+    case "$1" in
+        '') why='it is empty' ;;
+        *[!0-9]*) why='it is not a whole number' ;;
+        ???????*) why='it has more than six digits' ;;
+    esac
+    [ -z "$why" ] || { printf 'ci-jobvm: --ram-limit-gb must be a whole number of GiB, at least 1 — %s: %q\n' "$why" "$1"; return 1; }
+    [ "$((10#$1))" -ge 1 ] || { printf 'ci-jobvm: --ram-limit-gb must be at least 1 — not %q\n' "$1"; return 1; }
+    printf '%s\n' "$((10#$1))"
+}
+
+ram_limit_default() {
+    # $1 = the memory available (MiB). The limit nobody chose, in GiB: the
+    # smaller of 12 and a third of it, never below 2.
+    local gib=$(( $1 / 3072 ))
+    [ "$gib" -le 12 ] || gib=12
+    [ "$gib" -ge 2 ] || gib=2
+    printf '%s\n' "$gib"
+}
+
+ram_limit_resolve() {
+    # Sets RAM_LIMIT_MB and RAM_LIMIT_WHY: --ram-limit-gb, else the default.
+    # A limit over half of the memory available is the operator's choice, and
+    # is said: a job that fills it leaves the host little.
+    local avail gib
+    avail=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null)
+    case "${avail:-}" in ''|*[!0-9]*) die "could not read the memory available (/proc/meminfo) — not choosing a limit for the layers blindly" ;; esac
+    if [ -n "$RAM_LIMIT_GIVEN" ]; then
+        RAM_LIMIT_MB=$((RAM_LIMIT_GIVEN * 1024))
+        RAM_LIMIT_WHY="--ram-limit-gb $RAM_LIMIT_GIVEN"
+    else
+        gib=$(ram_limit_default "$avail")
+        RAM_LIMIT_MB=$((gib * 1024))
+        RAM_LIMIT_WHY="the default: the smaller of 12 and a third of the ${avail} MiB available"
+    fi
+    [ "$((RAM_LIMIT_MB / 2))" -le "$avail" ] \
+        || log "note: the layer limit of $((RAM_LIMIT_MB / 1024)) GiB is over half of the ${avail} MiB of memory available — a job that fills it leaves the host little"
+}
+
+ram_mount() {
+    # $1 = this run's name for its mount. Mounts the tmpfs the layers of this
+    # run live on — a mount point of this run's own below RAM_MOUNT_PARENT
+    # (not a directory in /dev/shm, which every other process on the host
+    # shares and nothing bounds), size= the limit, the VM user's, mode 700 —
+    # and sets RAM_MOUNT to it. No VM runs without it: a mount that cannot be
+    # made is refused, never replaced by /dev/shm. Call it with cleanup armed
+    # (the EXIT trap), so that a signal on the way in still takes it away.
+    local name=$1 opts
+    case "$name" in ''|*[!A-Za-z0-9._-]*) die "internal: not a name for a layer mount: $name" ;; esac
+    [ -z "${RAM_MOUNT:-}" ] || die "internal: this run's layer mount is already made ($RAM_MOUNT)"
+    [ -n "${RAM_LIMIT_MB:-}" ] || die "internal: no limit for the layer mount (ram_limit_resolve comes first)"
+    install -d -m 755 "$RAM_MOUNT_PARENT" || die "could not make $RAM_MOUNT_PARENT"
+    RAM_MOUNT=$RAM_MOUNT_PARENT/$name
+    mkdir "$RAM_MOUNT" || { RAM_MOUNT=; die "the mount point $RAM_MOUNT_PARENT/$name is already there — a run still going, or one that was killed (tools/ci-jobvm.sh status, then clean)"; }
+    opts="size=${RAM_LIMIT_MB}m,mode=700,uid=$VM_USER,gid=$VM_USER"
+    if ! mount -t tmpfs -o "$opts" ci-jobvm "$RAM_MOUNT"; then
+        rmdir "$RAM_MOUNT" 2>/dev/null || true
+        RAM_MOUNT=
+        die "could not mount a tmpfs ($opts) at $RAM_MOUNT_PARENT/$name — not starting without it (no fall back to $RAM)"
+    fi
+    printf '%s\n' "$$" > "$RAM_MOUNT/owner.pid" 2>/dev/null || true    # who made it: `clean` leaves a mount whose run is alive alone
+    log "layers of this run: $RAM_MOUNT — a tmpfs of at most $((RAM_LIMIT_MB / 1024)) GiB ($RAM_LIMIT_WHY); unmounted when this run ends"
+}
+
+ram_unmount() {
+    # Takes this run's layer mount away — the memory it held is the host's
+    # again — and removes the mount point. On every way out (cleanup); never
+    # a failure here: a mount that will not go is said, with what is left.
+    [ -n "${RAM_MOUNT:-}" ] || return 0
+    local m=$RAM_MOUNT
+    RAM_MOUNT=
+    [ -d "$m" ] || return 0
+    if [ "$(findmnt -n -o TARGET -T "$m" 2>/dev/null)" = "$(readlink -f "$m")" ]; then
+        umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null \
+            || { log "NOTE: the layer mount $m did not unmount — the memory it holds stays used until it does: umount $m"; return 0; }
+    fi
+    rmdir "$m" 2>/dev/null || log "NOTE: could not remove the mount point $m"
+    return 0
+}
+
+ram_peak_sample() {
+    # Records the most this run's layer mount holds (MiB) as the HOST sees
+    # it. Called while a VM runs and once more when it has exited: a layer
+    # file does not shrink, so the last reading is the high-water mark.
+    [ -n "${RAM_MOUNT:-}" ] || return 0
+    local used
+    used=$(df -BM --output=used "$RAM_MOUNT" 2>/dev/null | awk 'NR==2{gsub(/M/,""); print $1}')
+    case "${used:-}" in
+        ''|*[!0-9]*) ;;
+        *) [ "$used" -le "${RAM_PEAK_MB:-0}" ] || RAM_PEAK_MB=$used ;;
+    esac
+    return 0
+}
+
 need_tmpfs_ram() {
-    mkdir -p "$RAM" && chmod 755 "$RAM"      # job dirs are 700 and belong to the VM user
-    [ "$(findmnt -n -o FSTYPE -T "$RAM" 2>/dev/null)" = tmpfs ] \
-        || die "$RAM is not tmpfs (CI_JOBVM_RAM): layers and seeds carry one-time secrets and must never reach a disk"
-    local avail
-    avail=$(df -BM --output=avail "$RAM" | awk 'NR==2{gsub(/M/,""); print $1}')
-    [ "${avail:-0}" -ge $((MEM + 2048)) ] \
-        || die "only ${avail:-?} MB free in $RAM; a ${MEM} MB job VM wants >= $((MEM + 2048)) MB"
+    # The layers of this run are on the mount ram_mount made: it is there, it
+    # is a tmpfs mounted AT the mount point (not /run, which is a tmpfs too
+    # and would pass for it once the mount is gone), and it has the room a
+    # VM needs. Asked before every VM: a mount taken away under a running
+    # factory (`clean`) ends it here — nothing falls back to another place.
+    local fs at avail
+    [ -n "${RAM_MOUNT:-}" ] || die "no layer mount for this run (ram_mount makes it before any VM)"
+    fs=$(findmnt -n -o FSTYPE -T "$RAM_MOUNT" 2>/dev/null)
+    at=$(findmnt -n -o TARGET -T "$RAM_MOUNT" 2>/dev/null)
+    { [ "$fs" = tmpfs ] && [ "$at" = "$(readlink -f "$RAM_MOUNT")" ]; } \
+        || die "$RAM_MOUNT is not a tmpfs of this run's own (found: ${fs:-nothing}, mounted at ${at:-nothing}) — layers and seeds carry one-time secrets and must never reach a disk; not starting"
+    avail=$(df -BM --output=avail "$RAM_MOUNT" | awk 'NR==2{gsub(/M/,""); print $1}')
+    [ "${avail:-0}" -ge "$VM_LAYER_MIN_MB" ] \
+        || die "only ${avail:-?} MiB free on $RAM_MOUNT (its limit is $RAM_LIMIT_MB MiB): a VM wants at least $VM_LAYER_MIN_MB MiB to start"
+}
+
+ram_mounts() {
+    # Every layer mount that exists on this host: its target and its options,
+    # one per line. A run mounts its tmpfs inside the mount namespace `ip
+    # netns exec` gives it, which the root namespace never sees (measured
+    # 2026-12-06: `mount | grep ci-jobvm` shows nothing while a factory
+    # runs) — so every process's mount table is read, not only this one's.
+    # CI_JOBVM_MOUNTS: a table written by hand, as /proc/<pid>/mounts has
+    # its lines (the self-test).
+    if [ -n "${CI_JOBVM_MOUNTS:-}" ]; then
+        awk 'NF >= 4 && $1 == "ci-jobvm" && $3 == "tmpfs" { print $2, $4 }' "$CI_JOBVM_MOUNTS" 2>/dev/null | sort -u
+        return 0
+    fi
+    # (a process that exits while its table is read is an error to grep — not
+    # to this: the lines there are, are the mounts there are)
+    { grep -sh '^ci-jobvm ' /proc/[0-9]*/mounts 2>/dev/null || true; } | awk 'NF >= 4 && $1 == "ci-jobvm" && $3 == "tmpfs" { print $2, $4 }' | sort -u
+    return 0
+}
+
+ram_mount_holders() {
+    # $1 = a layer mount. The pids whose mount table has it: the processes
+    # still in the namespace it was made in — its run, and whatever the run
+    # started (the proxy, a VM).
+    local f p
+    for f in /proc/[0-9]*/mounts; do
+        p=${f#/proc/}; p=${p%/mounts}
+        grep -qs -F " $1 tmpfs " "$f" && printf '%s\n' "$p"
+    done
+    return 0
+}
+
+ram_limit_of() {
+    # $1 = a mount's options as findmnt prints them. Its size in MiB.
+    local size=${1#*size=} rest
+    [ "$size" != "$1" ] || { printf '?\n'; return 0; }
+    size=${size%%,*}
+    rest=${size%[kMGT]}
+    case "$size" in
+        *k) printf '%s\n' "$(( ${rest:-0} / 1024 ))" ;;
+        *M) printf '%s\n' "$rest" ;;
+        *G) printf '%s\n' "$(( ${rest:-0} * 1024 ))" ;;
+        *T) printf '%s\n' "$(( ${rest:-0} * 1024 * 1024 ))" ;;
+        *) printf '?\n' ;;
+    esac
+}
+
+ram_mount_owner() {
+    # $1 = a layer mount. Prints the pid that made it and is still running
+    # one of this tool's commands, or nothing: a dead one, or a pid that now
+    # belongs to something else. The pid is the last part of the mount's
+    # name (run-<pid>, dry-<time>-<pid>, verify-<time>-<pid>), which every
+    # namespace can read — a file inside the mount, only its own can.
+    local pid=${1##*-}
+    case "${pid:-}" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    kill -0 "$pid" 2>/dev/null && ps -o args= -p "$pid" 2>/dev/null | grep -q 'ci-jobvm[.]sh' && printf '%s\n' "$pid"
+    return 0
 }
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 ns_running() { ip netns list 2>/dev/null | grep -qw "$NS"; }
@@ -467,8 +674,54 @@ echo "CI_JOBVM: boot complete at guest uptime \$(cut -d' ' -f1 /proc/uptime) s, 
 COMMON
 }
 
+guest_probe_fill() {
+    # $1 = how much the probe writes at most (MiB), $2 = the limit of the
+    # mount the VM's layer is on (MiB). Fills the disk on purpose, in steps
+    # of PROBE_STEP_MB MiB, each one written and synced before the next, until
+    # a write fails or the probe's cap is reached — then says how much was
+    # written and what the failure was. Written and synced: a write the guest
+    # has only cached has not met the limit yet, and the step that fails is
+    # not counted: the guest's own cache had accepted its data, the host had
+    # not. The guest does NOT see "no space left on device" (measured
+    # 2026-12-06, Debian 13, 6.12): its filesystem still has room, its
+    # writeback meets the full mount and the fsync fails with Input/output
+    # error (ext4 logs "failed to convert unwritten extents", and stays
+    # mounted read-write). The message is whatever dd got.
+    # After the package export: that one needs a disk that still writes. The
+    # file stays until the VM is gone (its layer goes with it): the host reads
+    # the mount once more after the VM has exited, and must find the file.
+    # Every step APPENDS — oflag=append alone truncates (measured 2026-12-06:
+    # eight steps left a file of one), conv=notrunc says what is meant.
+    cat <<FILL
+fill=/ci-jobvm-probe-fill
+rm -rf "\$fill"
+if ! mkdir "\$fill"; then
+    echo "CI_JOBVM: probe fill: could not make \$fill"
+else
+    written=0
+    msg=
+    while [ "\$written" -lt $1 ]; do
+        if out=\$(dd if=/dev/zero of="\$fill/block" bs=1M count=$PROBE_STEP_MB oflag=append conv=notrunc,fsync 2>&1); then
+            written=\$((written + $PROBE_STEP_MB))
+        else
+            msg=\${out##*: }
+            break
+        fi
+    done
+    dmesg -n 1 2>/dev/null || true
+    if [ -n "\$msg" ]; then
+        echo "CI_JOBVM: probe fill: \$written MiB written, then \$msg"
+    else
+        echo "CI_JOBVM: probe fill: \$written MiB written, then no failure — the probe stops at $1 MiB (the limit is $2 MiB)"
+    fi
+fi
+FILL
+}
+
 guest_script_dry() {
-    # $1 = proxy port, $2 = a host address to probe, $3 = a site-LAN address.
+    # $1 = proxy port, $2 = a host address to probe, $3 = a site-LAN address,
+    # $4 = how much the fill probe writes at most (MiB), $5 = the limit of the
+    # mount the VM's layer is on (MiB).
     # POSIX sh only: the guest's /bin/sh is dash (a bashism here is a dead VM).
     guest_common "$1"
     cat <<DRY
@@ -491,6 +744,7 @@ p deny-direct-github6 --noproxy '*' -6 https://github.com/
 echo "CI_JOBVM: ipv6 global addresses: \$(ip -6 addr show scope global | grep -c inet6)"
 DRY
     guest_package_export                 # rehearsed on every dry run (the verdict reads it back)
+    guest_probe_fill "$4" "$5"           # then the disk is filled on purpose, until a write fails
     cat <<DRY
 echo "CI_JOBVM: DRY DONE"
 systemctl poweroff
@@ -742,8 +996,14 @@ start_vm() {
     # /dev/null or this terminal — said here, not left to the shell).
     if [ -n "$tty" ]; then exec 3<&0; else exec 3</dev/null; fi
     as_vm_user
+    # werr: a VM whose layer is on the bounded mount reports write errors to
+    # the guest. QEMU's default (werror=enospc) PAUSES a VM whose host disk
+    # is full: a job that hit the limit would hang until the watchdog, and
+    # the dry run's fill probe would never report. Reported, the guest's
+    # kernel fails the write and the job ends. Empty on a disk-backed layer
+    # (a build, local mode): unchanged there.
     "${VM_LAUNCH[@]}" env -C "$1" IMAGE="$IMAGE" DISK_GB="$DISK_GB" SMP="$SMP" MEM="$MEM" nic="$nic" diag="$diag" \
-        diag_name="$DIAG_PORT" tail="$tail" \
+        diag_name="$DIAG_PORT" tail="$tail" "werr=${RAM_MOUNT:+,werror=report}" \
         sh -c '
         set -e
         umask 022
@@ -766,7 +1026,7 @@ start_vm() {
         # tool'"'"'s own making, neither with a space in it (a serial spec,
         # and a monitor socket or nothing).
         exec qemu-system-x86_64 -machine q35,accel=kvm,mem-merge=off,dump-guest-core=off -cpu host -smp "$SMP" -m "$MEM" \
-            -drive file=disk.qcow2,if=virtio,format=qcow2,discard=unmap \
+            -drive "file=disk.qcow2,if=virtio,format=qcow2,discard=unmap$werr" \
             -drive file=seed.iso,if=virtio,media=cdrom,format=raw,readonly=on \
             -nic "$nic" "$@" \
             -sandbox on \
@@ -797,6 +1057,7 @@ wait_vm() {
     local watchdog=${VM_WATCHDOG:-$JOB_TIMEOUT} stop_at=0 reason=
     start=$(date +%s)
     while kill -0 "$pid" 2>/dev/null; do
+        ram_peak_sample
         # the serial log appears once the VM process has started (it runs as
         # another user, in the background): not there yet simply means nothing
         [ -f "$dir/serial.log" ] && total=$(wc -l < "$dir/serial.log") || total=0
@@ -852,6 +1113,7 @@ wait_vm() {
     VM_RC=$?
     set -e
     VM_WALL=$(( $(date +%s) - start ))
+    ram_peak_sample                     # the layer at its fullest: the VM is gone, its file is still there
 }
 
 teardown_vm() {
@@ -1153,13 +1415,16 @@ deregister() {
 cleanup() {
     local rc=$? had=${CUR_ID:-}
     trap - EXIT INT TERM
-    # CUR_DIR: a VM whose directory is not under $RAM (local mode: on disk)
-    [ -n "$had" ] && teardown_vm "${CUR_DIR:-$RAM/$had}" "${CUR_DIR:+no-log}"
+    # CUR_DIR: a VM whose directory is not on this run's layer mount (local mode: on disk)
+    [ -n "$had" ] && teardown_vm "${CUR_DIR:-${RAM_MOUNT:-$RAM}/$had}" "${CUR_DIR:+no-log}"
     # ... and, for one on disk (local mode), the directory that held it
     [ -z "${CUR_DIR:-}" ] || rmdir "$SHELL_RUNS" 2>/dev/null || true
     # a VM ended by a signal or a failure: its runner logs are judged the same way
     [ -n "$had" ] && [ -e "$STORE/logs/$had-diag.tgz" ] && log "$(diag_keep "$STORE/logs/$had-diag.tgz" "${jit:-}")"
     [ -n "$PROXY_PID" ] && kill "$PROXY_PID" 2>/dev/null
+    [ -n "$PROXY_PID" ] && wait "$PROXY_PID" 2>/dev/null || true
+    # the layers of this run — the memory they held — last, once nothing has them open
+    ram_unmount
     [ -n "${CI_JOBVM_ALLOWLIST:-}" ] && rm -f "$LIB/ci-jobvm-allow.list.run"
     [ -n "$REPO_SLUG" ] && [ -n "$CUR_ID" ] && deregister "$REPO_SLUG" "$CUR_ID"
     log "exit $rc"
@@ -1170,7 +1435,7 @@ cleanup() {
 
 cmd_dry_run() {
     need_root
-    need_cmds qemu-system-x86_64 qemu-img genisoimage nc socat python3
+    need_cmds qemu-system-x86_64 qemu-img genisoimage nc socat python3 mount umount findmnt df
     IMAGE=${IMAGE:-$GOLDEN}
     [ -r "$IMAGE" ] || IMAGE=$BASE_IMAGE
     [ -r "$IMAGE" ] || { printf 'ci-jobvm: no image (looked for the golden image and %s)\n' "$BASE_IMAGE" >&2; exit 3; }
@@ -1179,38 +1444,59 @@ cmd_dry_run() {
     host_ip=$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
     lan_ip=$(ip route show default | awk '{print $3; exit}')
     [ -n "${host_ip:-}" ] && [ -n "${lan_ip:-}" ] || die "could not determine this host's address and its default gateway"
+    # The layers of this dry run: on a tmpfs of its own, bounded. The exit
+    # trap is armed first, so a signal on the way in still takes the mount away.
+    ram_limit_resolve
+    trap cleanup EXIT INT TERM
+    ram_mount "dry-$(date +%s)-$$"
     need_tmpfs_ram
     VM_WATCHDOG=180
     port=$(free_port)
-    mkdir -p "$RAM"
-    : > "$RAM/dry-egress.log"
-    trap cleanup EXIT INT TERM
+    : > "$RAM_MOUNT/dry-egress.log"
     prepare_allowlist
-    start_proxy "$port" "$RAM/dry-egress.log"
+    start_proxy "$port" "$RAM_MOUNT/dry-egress.log"
     sleep 0.5
     kill -0 "$PROXY_PID" 2>/dev/null || die "the egress proxy did not start"
     name=dry-$(date +%s)
-    dir=$RAM/$name
+    dir=$RAM_MOUNT/$name
     CUR_ID=$name
     install -d -m 700 -o "$VM_USER" -g "$VM_USER" "$dir"
-    guest_script_dry "$port" "$host_ip" "$lan_ip" > "$dir/user-data"
+    # the probe fills the disk up to the limit, and no further than its cap: the dry run stays short
+    PROBE_TARGET_MB=$(( RAM_LIMIT_MB < PROBE_CAP_MB ? RAM_LIMIT_MB : PROBE_CAP_MB ))
+    guest_script_dry "$port" "$host_ip" "$lan_ip" "$PROBE_TARGET_MB" "$RAM_LIMIT_MB" > "$dir/user-data"
     make_seed "$dir"
-    log "dry run: booting $name from $(basename "$IMAGE") — ${SMP} vCPU, ${MEM} MB, layer in $RAM"
+    log "dry run: booting $name from $(basename "$IMAGE") — ${SMP} vCPU, ${MEM} MB, layer in $RAM_MOUNT; the guest will fill its disk up to $PROBE_TARGET_MB MiB"
     start_vm "$dir" "$port"
     wait_vm "$dir"
     teardown_vm "$dir"
     CUR_ID=
     log "VM gone; layer deleted; wall ${VM_WALL:-?} s (qemu rc ${VM_RC:-?})"
     log "egress proxy decisions:"
-    grep -E ' (ALLOW|DENY|FAIL) ' "$RAM/dry-egress.log" | sed -E 's/^[0-9T:Z-]+ /  /' || true
-    rm -f "$RAM/dry-egress.log"
+    grep -E ' (ALLOW|DENY|FAIL) ' "$RAM_MOUNT/dry-egress.log" | sed -E 's/^[0-9T:Z-]+ /  /' || true
     # The package list the guest printed, read back the way an image build
     # reads it: every dry run rehearses that export on a real serial console.
     pk_note=
     pk_text=$(packages_from_log "$STORE/logs/$name-serial.log" 2>&1) \
         || pk_note="the package list did not survive the serial console (${pk_text#ci-jobvm: })"
     [ -n "$pk_note" ] || log "package list: $(printf '%s\n' "$pk_text" | wc -l) packages read back whole from the serial console (the image builds' export, rehearsed here)"
-    python3 - "$STORE/logs/$name-serial.log" "$pk_note" <<'PY'
+    log "layer mount: at its most $RAM_PEAK_MB MiB of the $RAM_LIMIT_MB MiB limit, as the host saw it"
+    dry_verdict "$STORE/logs/$name-serial.log" "$pk_note" "$RAM_LIMIT_MB" "$PROBE_TARGET_MB" "$RAM_PEAK_MB"
+}
+
+dry_verdict() {
+    # $1 = the serial log of a dry run, $2 = the package list's note ('' when
+    # it was read back whole), $3 = the limit of the layer mount (MiB), $4 =
+    # how much the fill probe writes at most (MiB), $5 = the most the mount
+    # held as the host saw it (MiB). Every probe, from the VM's own lines;
+    # prints VERDICT: PASS or FAIL. On its own so --self-test can feed it
+    # logs written by hand. The fill probe counts what was written AND
+    # synced (the step that fails is not counted — the guest's cache had
+    # accepted its data, the host had not): with a limit it reaches (limit at
+    # most its cap) the write must FAIL; with a larger limit it must get to
+    # its cap without failing — a failure earlier means the mount is not the
+    # size it says. The host's own reading of the mount may never be over
+    # the limit, and must show at least what the guest synced.
+    python3 - "$1" "$2" "$3" "$4" "$5" <<'PY'
 import re, sys
 text = open(sys.argv[1], errors="replace").read()
 found = re.findall(r"CI_JOBVM: probe ([a-z0-9-]+) rc=(\d+) http=(\d+)", text)
@@ -1235,6 +1521,27 @@ if v6 and v6.group(1) != "0":
     bad.append(f"global IPv6 addresses: {v6.group(1)}")
 if "CI_JOBVM: DRY DONE" not in text:
     bad.append("the guest did not finish its probe script")
+# the layer is bounded: the guest filled its disk on purpose
+limit_mib, target_mib, peak_mib = (int(v) for v in sys.argv[3:6])
+fill = re.search(r"CI_JOBVM: probe fill: (\d+) MiB written, then (.*)", text)
+failed = bool(fill) and not fill.group(2).startswith("no failure")
+if not fill:
+    bad.append("the guest did not report its disk-fill probe (no 'CI_JOBVM: probe fill: <MiB> MiB written, then …' line)")
+else:
+    wrote = int(fill.group(1))
+    if wrote > limit_mib:
+        bad.append(f"the disk-fill probe wrote {wrote} MiB, over the {limit_mib} MiB limit of the layer mount")
+    if peak_mib + 64 < wrote:
+        bad.append(f"the host saw at most {peak_mib} MiB on the layer mount although the guest wrote {wrote} MiB — the probe's writes did not all reach the mount")
+    if limit_mib <= target_mib:
+        if not failed:
+            bad.append(f"the disk-fill probe wrote {wrote} MiB without failing although the layer mount's limit is {limit_mib} MiB")
+    elif failed:
+        bad.append(f"the disk-fill probe failed at {wrote} MiB although the layer mount's limit is {limit_mib} MiB (the probe stops at {target_mib} MiB)")
+if peak_mib > limit_mib:
+    bad.append(f"the layer mount held {peak_mib} MiB at its most, over its {limit_mib} MiB limit")
+how = f"failed after {fill.group(1)} MiB" if failed else (f"wrote {fill.group(1)} MiB without failing" if fill else "not reported")
+print(f"  disk-fill probe: {how}; the host saw at most {peak_mib} MiB of {limit_mib} MiB")
 print("VERDICT: " + ("PASS" if not bad else "FAIL — " + "; ".join(bad)))
 sys.exit(0 if not bad else 1)
 PY
@@ -1242,7 +1549,7 @@ PY
 
 cmd_run() {
     need_root
-    need_cmds qemu-system-x86_64 qemu-img genisoimage nc socat python3 gh
+    need_cmds qemu-system-x86_64 qemu-img genisoimage nc socat python3 gh mount umount findmnt df
     [ -n "$REPO_SLUG" ] || usage
     # The image built for this repository, if there is exactly one. With
     # several projects on a host, "the newest image" is the wrong default.
@@ -1278,15 +1585,21 @@ cmd_run() {
     # nowhere else.
     resolve_session_label
     announce_session_label "$SESSION_LABEL"
+    # The layers of this factory — every job's, the seed of each, the egress
+    # log — on a tmpfs of the factory's own, bounded: a job writes into host
+    # memory at most the limit. The exit trap is armed first, so a signal on
+    # the way in still takes the mount away.
+    ram_limit_resolve
+    trap cleanup EXIT INT TERM
+    ram_mount "run-$$"
     need_tmpfs_ram
     local port done=0 id dir jit labels started pick
     port=$(free_port)
-    mkdir -p "$RAM" "$STORE/logs"
+    mkdir -p "$STORE/logs"
     started=$(date +%Y%m%dT%H%M%SZ)
-    : > "$RAM/egress.log"                      # one log per factory run (tmpfs)
-    trap cleanup EXIT INT TERM
+    : > "$RAM_MOUNT/egress.log"                # one log per factory run (on the layer mount)
     prepare_allowlist
-    start_proxy "$port" "$RAM/egress.log"
+    start_proxy "$port" "$RAM_MOUNT/egress.log"
     sleep 0.5
     kill -0 "$PROXY_PID" 2>/dev/null || die "the egress proxy did not start"
     local labels="$LABEL, $SESSION_LABEL"
@@ -1302,8 +1615,9 @@ cmd_run() {
             break
         fi
         id="$LABEL-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-        dir=$RAM/$id
+        dir=$RAM_MOUNT/$id
         CUR_ID=$id
+        need_tmpfs_ram                         # every VM anew: the mount is still this run's own, and has the room
         install -d -m 700 -o "$VM_USER" -g "$VM_USER" "$dir"
         if ! jit=$(mint_jit "$REPO_SLUG" "$id" "$SESSION_LABEL"); then
             teardown_vm "$dir"; CUR_ID=
@@ -1334,9 +1648,9 @@ cmd_run() {
         # allowed to finish its job after it: either way this is the last VM.
         [ -z "$FACTORY_STOP" ] || break
     done
-    cp -f "$RAM/egress.log" "$STORE/logs/egress-$started.log"
+    cp -f "$RAM_MOUNT/egress.log" "$STORE/logs/egress-$started.log"
     [ -z "$FACTORY_STOP" ] || [ "$done" -ge "$JOBS" ] || log "factory stopped before its jobs were done: $FACTORY_STOP ($done of $JOBS job(s) done)"
-    log "factory finished: $done job(s). Egress decisions: $(grep -cE ' (ALLOW|DENY|FAIL) ' "$RAM/egress.log") — $STORE/logs/egress-$started.log"
+    log "factory finished: $done job(s). Egress decisions: $(grep -cE ' (ALLOW|DENY|FAIL) ' "$RAM_MOUNT/egress.log") — $STORE/logs/egress-$started.log"
 }
 
 # --- local mode ----------------------------------------------------------------
@@ -1536,18 +1850,75 @@ cmd_status() {
     reg_credential
     reg_gh api "repos/$REPO_SLUG/actions/runners?per_page=100" \
         --jq ".runners[] | select(.name | startswith(\"$LABEL-\")) | \"\(.name)  \(.status)  busy=\(.busy)  ephemeral=\(.ephemeral)\""
-    log "layers in $RAM: $(find "$RAM" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l); job VMs running: $(vm_count)"
+    local n=0 t o owner
+    log "layer mounts below $RAM_MOUNT_PARENT — each the bounded tmpfs of one run (a factory, a dry run, a verification boot), in the mount namespace of its run:"
+    while read -r t o; do
+        [ -n "$t" ] || continue
+        n=$((n + 1))
+        owner=$(ram_mount_owner "$t")
+        if [ -n "$owner" ]; then
+            log "  $t: limit $(ram_limit_of "$o") MiB, made by pid $owner (still running; nsenter -m -t $owner -- df -h $t shows its use)"
+        else
+            log "  $t: limit $(ram_limit_of "$o") MiB, made by a run that is gone; held by pid(s) $(ram_mount_holders "$t" | tr '\n' ' ')— tools/ci-jobvm.sh clean"
+        fi
+    done < <(ram_mounts)
+    [ "$n" -gt 0 ] || log "  none"
+    log "the old layer place $RAM: $(find "$RAM" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l) leftover layer directories; job VMs running: $(vm_count)"
     diag_status
 }
 
 cmd_clean() {
-    local d
+    local d t o owner holders killed p i
     if [ "$(vm_count)" != 0 ]; then
         die "a job VM is still running — stop the factory first (layers are in use)"
     fi
+    # the layer mounts of runs that are gone (killed: a crash takes no exit
+    # path); one whose run is still going — a factory between two VMs — is
+    # left alone, by the pid its name carries. A mount lives in the namespace
+    # of its run: what still holds it once the run is gone is that run's own
+    # (the proxy, a VM), under the VM user — killed, and the kernel takes the
+    # mount once the last of them is. Anything else holding it is not killed.
+    while read -r t o; do
+        [ -n "$t" ] || continue
+        owner=$(ram_mount_owner "$t")
+        if [ -n "$owner" ]; then
+            log "left alone: the layer mount $t belongs to pid $owner, which is still running"
+            continue
+        fi
+        holders=$(ram_mount_holders "$t" | tr '\n' ' ')
+        if [ -z "$holders" ]; then
+            rmdir "$t" 2>/dev/null || true
+            log "the layer mount $t is in no process's mount table any more (its limit was $(ram_limit_of "$o") MiB) — only its mount point was left, and it is gone"
+        elif [ "$(findmnt -n -o SOURCE -T "$t" 2>/dev/null)" = ci-jobvm ]; then
+            # mounted in this namespace: taken from here
+            if umount "$t" 2>/dev/null; then
+                rmdir "$t" 2>/dev/null || true
+                log "removed leftover layer mount $t (its limit was $(ram_limit_of "$o") MiB)"
+            else
+                log "could not unmount the layer mount $t — its memory stays used until it does: umount $t"
+            fi
+        else
+            killed=
+            for p in $holders; do
+                [ "$(ps -o user= -p "$p" 2>/dev/null)" = "$VM_USER" ] || continue
+                kill "$p" 2>/dev/null && killed="$killed $p"
+            done
+            i=0
+            while [ "$i" -lt 20 ] && [ -n "$(ram_mount_holders "$t")" ]; do
+                sleep 0.5; i=$((i + 1))
+            done
+            if [ -z "$(ram_mount_holders "$t")" ]; then
+                rmdir "$t" 2>/dev/null || true
+                log "removed leftover layer mount $t (its limit was $(ram_limit_of "$o") MiB): it was held by the run's own processes (pid$killed), killed"
+            else
+                log "the layer mount $t is still held by pid(s) $(ram_mount_holders "$t" | tr '\n' ' ')— not the VM user's, so not killed; its memory stays used until they are gone"
+            fi
+        fi
+    done < <(ram_mounts)
+    # ... and what a run before 2026-12-06 left in the old place
     for d in "$RAM"/*/; do
         [ -d "$d" ] || continue
-        rm -rf "$d" && log "removed leftover layer $d"
+        rm -rf "$d" && log "removed leftover layer $d (the old place)"
     done
     if [ -n "$REPO_SLUG" ]; then
         need_cmds gh
@@ -1573,8 +1944,9 @@ guest_script_rehearsal() {
         -e "s#/run/ci-jobvm#$box/ci-run#g" -e "s#/opt/actions-runner#$box/runner#g" \
         -e "s#/tmp/ci-jobvm-packages#$box/ci-jobvm-packages#g" \
         -e "s#/dev/serial/by-id/virtio-ports/$DIAG_PORT#$box/ci-jobvm-diag#g" \
-        -e "s#/tmp/ci-jobvm-diag#$box/ci-jobvm-diag#g" "$1" > "$run"
-    PATH="$2:$PATH" sh "$run" || true      # its exit status is reported below, with the output
+        -e "s#/tmp/ci-jobvm-diag#$box/ci-jobvm-diag#g" \
+        -e "s#/ci-jobvm-probe-fill#$box/ci-jobvm-probe-fill#g" "$1" > "$run"
+    PATH="$2:$PATH" DD_STUB_COUNT_FILE="$box/dd.count" sh "$run" || true      # its exit status is reported below, with the output
     grep -q 'STUB systemctl poweroff' "$1.out" || { echo "ci-jobvm: self-test: $(basename "$1") never reached poweroff:"; cat "$1.out"; return 1; }
     ! grep -qiE 'Bad substitution|not found|No such file|nonexistent' "$1.out" || { echo "ci-jobvm: self-test: $(basename "$1") hit a shell error:"; cat "$1.out"; return 1; }
 }
@@ -1615,6 +1987,24 @@ PY
         printf '#!/bin/sh\necho "STUB %s $*"\nexit 0\n' "$c" > "$stub/$c"
         chmod +x "$stub/$c"
     done
+    # A stand-in for dd, for the dry run's fill probe: the real one would
+    # fill the HOST's disk here. Each call makes the file (empty: the size is
+    # the guest's business) and counts itself; DD_STUB_FAIL_AT=N fails the
+    # Nth call the way dd reports a write that never reached the disk.
+    cat > "$stub/dd" <<'STUB'
+#!/bin/sh
+n=$(cat "${DD_STUB_COUNT_FILE:-/nonexistent}" 2>/dev/null || echo 0)
+echo $((n + 1)) > "$DD_STUB_COUNT_FILE"
+of=
+for a in "$@"; do case "$a" in of=*) of=${a#of=} ;; esac; done
+if [ -n "${DD_STUB_FAIL_AT:-}" ] && [ "$((n + 1))" -ge "$DD_STUB_FAIL_AT" ]; then
+    echo "dd: fsync failed '$of': Input/output error" >&2
+    exit 1
+fi
+: > "$of"
+exit 0
+STUB
+    chmod +x "$stub/dd"
     # A stand-in for dpkg-query, for the package list every build prints:
     # 300 packages in dpkg's own order, every 7th of them removed (conffiles
     # left behind) — those 43 are not what the image contains.
@@ -1627,7 +2017,7 @@ STUB
     }
     pk_stub_dpkg
     seq 0 299 | awk '$1 % 7 { printf "pkg%03d=1.%d.3-4+deb13u1\n", ($1 * 37) % 300, $1 }' | LC_ALL=C sort > "$tmp/pk.want"
-    guest_script_dry 3128 192.0.2.9 192.0.2.1 > "$tmp/dry"
+    guest_script_dry 3128 192.0.2.9 192.0.2.1 2048 2048 > "$tmp/dry"     # a limit the probe reaches, and no more
     printf 'Zm9vYmFy\n' | guest_script_run 3128 dry > "$tmp/run"   # a dummy configuration on stdin
     guest_script_rehearsal "$tmp/dry" "$stub"
     guest_script_rehearsal "$tmp/run" "$stub"
@@ -2427,12 +2817,12 @@ VLOG
     case " $(names "$tmp/chain/python3.env") " in *" PATH "*) true;; *) die "self-test: the proxy is started without a PATH";; esac
     extra=$(names "$tmp/chain/python3.env" | tr ' ' '\n' | awk '$0 != "" && $0 != "PATH" && $0 != "PWD"' | tr '\n' ' ')
     [ -z "$extra" ] || die "self-test: the proxy inherits more than a PATH: $extra"
-    for v in IMAGE DISK_GB SMP MEM nic diag diag_name tail PATH; do
+    for v in IMAGE DISK_GB SMP MEM nic diag diag_name tail werr PATH; do
         grep -q "^$v=" "$tmp/chain/qemu.env" || die "self-test: QEMU is not handed $v explicitly"
     done
     grep -qx "diag=$tmp/chain/job-diag.tgz" "$tmp/chain/qemu.env" || die "self-test: a job VM's QEMU is not told which file on disk its runner logs go to"
     grep -qx "diag_name=$DIAG_PORT" "$tmp/chain/qemu.env" || die "self-test: a job VM's QEMU is not told the name of its runner-log port"
-    extra=$(names "$tmp/chain/qemu.env" | tr ' ' '\n' | awk '$0 != "" && $0 !~ /^(PATH|PWD|IMAGE|DISK_GB|SMP|MEM|nic|diag|diag_name|tail)$/' | tr '\n' ' ')
+    extra=$(names "$tmp/chain/qemu.env" | tr ' ' '\n' | awk '$0 != "" && $0 !~ /^(PATH|PWD|IMAGE|DISK_GB|SMP|MEM|nic|diag|diag_name|tail|werr)$/' | tr '\n' ' ')
     [ -z "$extra" ] || die "self-test: QEMU inherits more than what is passed to it: $extra"
     # A job VM's QEMU: a second serial port, whose chardev is the file on disk,
     # by the name the guest addresses it by. A VM that is not a job VM: none.
@@ -2449,6 +2839,19 @@ VLOG
     grep -qx "tail=-serial mon:stdio -serial file:$tmp/chain/term/shell-status.log" "$tmp/chain/qemu.env.term" || die "self-test: a shell's VM is not handed its console spec explicitly"
     grep -qx "tail=-serial file:serial.log -monitor unix:monitor.sock,server,nowait" "$tmp/chain/qemu.env.plain" \
         || die "self-test: a VM that is not a shell's is not handed its console spec and monitor socket explicitly"
+    # A VM on the bounded mount reports write errors to the guest (werror=report):
+    # QEMU's default would PAUSE it once the host disk is full — a job hung
+    # until the watchdog. On a disk-backed layer (a build, local mode) nothing changes.
+    grep -qx 'file=disk.qcow2,if=virtio,format=qcow2,discard=unmap' "$tmp/chain/qemu.args" \
+        || die "self-test: a VM on a disk-backed layer no longer takes the drive as it did"
+    ( PATH="$stub:$PATH" LIB=$HERE VM_PATH="$stub:$VM_PATH" RAM_MOUNT=$tmp/chain/bounded start_vm "$tmp/chain/job" 3128 )
+    sleep 0.3
+    grep -qx 'file=disk.qcow2,if=virtio,format=qcow2,discard=unmap,werror=report' "$tmp/chain/qemu.args" \
+        || die "self-test: a VM on the bounded mount does not report write errors to the guest (got: $(grep '^file=disk' "$tmp/chain/qemu.args"))"
+    grep -qx "werr=,werror=report" "$tmp/chain/qemu.env" || die "self-test: QEMU is not handed its write-error action explicitly"
+    q2=$(cat "$tmp/chain/job/qemu.pid" 2>/dev/null)
+    [ -n "$q2" ] && kill "$q2" 2>/dev/null
+    [ -n "$q2" ] && wait "$q2" 2>/dev/null || true
     echo "ci-jobvm: self-test: a shell's VM has its console on the terminal (-serial mon:stdio) and a second serial line for its shell's end, nothing else; every other VM keeps serial.log and a monitor socket"
     echo "ci-jobvm: self-test: a job VM's QEMU has a second serial port writing to the file on disk, by name ($DIAG_PORT); a VM that is not a job VM has none"
     echo "ci-jobvm: self-test: the launch chains pass an explicit environment and no credential — the proxy [$(names "$tmp/chain/python3.env")], QEMU [$(names "$tmp/chain/qemu.env")]"
@@ -2483,6 +2886,401 @@ VLOG
     { [ "$rc" != 2 ] && case "$out" in *'no CI network'*) true;; *) false;; esac; } \
         || die "self-test: --max-lifetime 3600 did not pass validation — the refusal is about the value (rc=$rc: $(printf '%s' "$out" | tail -1 | cut -c1-160))"
     echo "ci-jobvm: self-test: --max-lifetime is a whole number of seconds, at least 60 — a bad one is refused before anything else, a good one passes"
+    # --ram-limit-gb: a whole number of GiB, at least 1, and nothing else — a
+    # fraction would be a mount size rounded up behind the operator's back.
+    # Refused before anything else happens, as --max-lifetime is.
+    local stubm mntp
+    for v in 1 2 12 012 123456; do
+        out=$(ram_limit_ok "$v") || die "self-test: --ram-limit-gb $v was refused"
+        [ "$out" = "$((10#$v))" ] || die "self-test: --ram-limit-gb $v was taken as '$out'"
+    done
+    for v in 0 00 abc '' 1.5 1,5 -1 +2 2G ' 2' '2 ' 2. .5 1000000 9999999 '2 2'; do
+        rc=0; out=$(ram_limit_ok "$v" 2>&1) || rc=$?
+        { [ "$rc" = 1 ] && case "$out" in *'--ram-limit-gb must'*) true;; *) false;; esac; } \
+            || die "self-test: --ram-limit-gb '$v' was accepted, or refused without saying so (rc=$rc: $out)"
+    done
+    while read -r avail want; do
+        out=$(ram_limit_default "$avail") || die "self-test: no default layer limit for ${avail} MiB of memory available"
+        [ "$out" = "$want" ] || die "self-test: with $avail MiB of memory available the default layer limit is $out GiB, want $want"
+    done <<'LIMITS'
+0 2
+3072 2
+6144 2
+6145 2
+9215 2
+9216 3
+36863 11
+36864 12
+61440 12
+LIMITS
+    ( RAM_LIMIT_GIVEN=2 ram_limit_resolve && [ "$RAM_LIMIT_MB" = 2048 ] && [ "$RAM_LIMIT_WHY" = '--ram-limit-gb 2' ] ) \
+        || die "self-test: --ram-limit-gb 2 is not a layer limit of 2048 MiB"
+    ( RAM_LIMIT_GIVEN='' ram_limit_resolve && [ $(( RAM_LIMIT_MB % 1024 )) = 0 ] && [ "$RAM_LIMIT_MB" -ge 2048 ] && [ "$RAM_LIMIT_MB" -le 12288 ] ) \
+        || die "self-test: without --ram-limit-gb the layer limit is not a whole number of GiB between 2 and 12"
+    ( RAM_LIMIT_GIVEN=1000 ram_limit_resolve ) | grep -q 'note: the layer limit of 1000 GiB is over half of' \
+        || die "self-test: a layer limit over half of the memory available is not said to be that"
+    rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" dry-run --ram-limit-gb 0 2>&1 >/dev/null) || rc=$?
+    { [ "$rc" = 2 ] && case "$out" in *'--ram-limit-gb must be at least 1'*) true;; *) false;; esac; } \
+        || die "self-test: dry-run did not refuse --ram-limit-gb 0 before anything else (rc=$rc)"
+    for v in abc '' 1.5; do
+        rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" dry-run --ram-limit-gb "$v" 2>&1 >/dev/null) || rc=$?
+        { [ "$rc" = 2 ] && case "$out" in *'--ram-limit-gb must be a whole number of GiB'*) true;; *) false;; esac; } \
+            || die "self-test: dry-run did not refuse --ram-limit-gb '$v' before anything else (rc=$rc)"
+    done
+    rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" dry-run --ram-limit-gb 2>&1 >/dev/null) || rc=$?
+    [ "$rc" = 2 ] || die "self-test: dry-run accepted --ram-limit-gb without a value (rc=$rc)"
+    rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" run --repo Amperstrand/x --ram-limit-gb 2 2>&1 >/dev/null) || rc=$?
+    { [ "$rc" != 2 ] && case "$out" in *'no CI network'*) true;; *) false;; esac; } \
+        || die "self-test: --ram-limit-gb 2 did not pass validation — the refusal is about something else (rc=$rc: $(printf '%s' "$out" | tail -1 | cut -c1-160))"
+    for args in "shell --profile p --ram-limit-gb 2" "image build --profile p --ram-limit-gb 2" "status --repo o/r --ram-limit-gb 2" "image info --ram-limit-gb 2"; do
+        # shellcheck disable=SC2086
+        rc=0; out=$("$0" $args 2>&1 >/dev/null) || rc=$?
+        { [ "$rc" = 2 ] && case "$out" in *'--ram-limit-gb is an option of run, dry-run and image verify'*) true;; *) false;; esac; } \
+            || die "self-test: '$args' did not refuse --ram-limit-gb, an option it has not (rc=$rc)"
+    done
+    rc=0; out=$("$0" --help 2>&1) || rc=$?
+    { [ "$rc" = 2 ] && case "$out" in *'[--ram-limit-gb N]'*'a third of the memory available when the run starts, never'*'below 2.'*) true;; *) false;; esac; } \
+        || die "self-test: the usage does not say what --ram-limit-gb bounds and what its default is (rc=$rc)"
+    echo "ci-jobvm: self-test: --ram-limit-gb is a whole number of GiB, at least 1, refused before anything else; the limit nobody chose is the smaller of 12 and a third of the memory available, never below 2; only run, dry-run and image verify take it"
+
+    # The layer mount of a run — made, checked, taken away — with stand-ins
+    # for mount, umount, findmnt and df; what the stand-ins are asked is read
+    # back. (The real thing needs root: further down, when this runs as root.)
+    stubm=$tmp/stubs-mount
+    mkdir -p "$stubm"
+    cat > "$stubm/mount" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$@" > "${MOUNT_STUB_ARGS:?}"
+[ -z "${MOUNT_STUB_FAIL:-}" ] || exit 32
+exit 0
+STUB
+    cat > "$stubm/umount" <<'STUB'
+#!/bin/sh
+echo "STUB umount $*"
+exit 0
+STUB
+    cat > "$stubm/findmnt" <<'STUB'
+#!/bin/sh
+case "$*" in
+    *TARGET,OPTIONS*) cat "${MOUNTS_STUB_FILE:-/dev/null}" ;;
+    *TARGET*) echo "${TARGET_STUB:-unset}" ;;
+    *) echo "${FSTYPE_STUB:-tmpfs}" ;;
+esac
+STUB
+    cat > "$stubm/df" <<'STUB'
+#!/bin/sh
+case "$*" in
+    *avail*) [ "${AVAIL_STUB:-9000}" = none ] || printf 'Avail\n%sM\n' "${AVAIL_STUB:-9000}" ;;
+    *used*) [ "${USED_STUB:-0}" = none ] || printf 'Used\n%sM\n' "${USED_STUB:-0}" ;;
+esac
+exit 0
+STUB
+    chmod +x "$stubm"/*
+    mntp=$(readlink -f "$tmp")/mnt
+    out=$( PATH="$stubm:$PATH" MOUNT_STUB_ARGS="$tmp/mount.args" RAM_LIMIT_MB=2048 RAM_LIMIT_WHY='the default: a test' RAM_MOUNT_PARENT=$mntp ram_mount selftest 2>&1 )
+    { [ -f "$tmp/mount.args" ] && [ "$(paste -sd' ' "$tmp/mount.args")" = "-t tmpfs -o size=2048m,mode=700,uid=$VM_USER,gid=$VM_USER ci-jobvm $mntp/selftest" ]; } \
+        || die "self-test: the layer mount is not made as a tmpfs of the limit's size, the VM user's, mode 700, at a mount point of the run's own (got: $(paste -sd' ' "$tmp/mount.args" 2>/dev/null))"
+    case "$out" in
+        *"ci-jobvm: layers of this run: $mntp/selftest — a tmpfs of at most 2 GiB (the default: a test); unmounted when this run ends"*) ;;
+        *) die "self-test: where the layers live and the limit are not said when the mount is made (got: $out)" ;;
+    esac
+    { [ -f "$mntp/selftest/owner.pid" ] && [ "$(cat "$mntp/selftest/owner.pid")" = "$$" ]; } || die "self-test: the layer mount does not record who made it"
+    ram_check() {
+        # --self-test only, with the stand-ins first on PATH. $1 = what findmnt
+        # says is mounted at the mount point (the mount itself, or its parent
+        # — as /run would be once the mount is gone), $2 = the free room df
+        # reports (MiB; none: df says nothing), $3 = the filesystem findmnt
+        # names, $4 = the mount (empty: none made). Prints the refusal.
+        ( PATH="$stubm:$PATH" TARGET_STUB="$1" AVAIL_STUB="$2" FSTYPE_STUB="$3" RAM_MOUNT="$4" RAM_LIMIT_MB=2048 need_tmpfs_ram )
+    }
+    ram_refused() {
+        # $1 = what the refusal must say (after 'ci-jobvm: '), $2 = its output, $3 = its status
+        { [ "$3" = 1 ] && case "$2" in *"ci-jobvm: $1"*) true;; *) false;; esac; } \
+            || die "self-test: the layers were not refused with '$1' (rc=$3: $(printf '%s\n' "$2" | tail -1 | cut -c1-220))"
+    }
+    ram_check "$mntp/selftest" 9000 tmpfs "$mntp/selftest" \
+        || die "self-test: need_tmpfs_ram refuses a layer mount that is a tmpfs of the run's own and has room"
+    ram_check "$mntp/selftest" "$VM_LAYER_MIN_MB" tmpfs "$mntp/selftest" \
+        || die "self-test: a layer mount with exactly the room a VM needs is refused"
+    rc=0; out=$(ram_check "$mntp/selftest" 9000 ext4 "$mntp/selftest" 2>&1) || rc=$?
+    ram_refused "$mntp/selftest is not a tmpfs of this run's own (found: ext4, mounted at $mntp/selftest) — layers and seeds carry one-time secrets and must never reach a disk; not starting" "$out" "$rc"
+    rc=0; out=$(ram_check "$mntp" 9000 tmpfs "$mntp/selftest" 2>&1) || rc=$?
+    ram_refused "$mntp/selftest is not a tmpfs of this run's own (found: tmpfs, mounted at $mntp) — layers and seeds carry one-time secrets and must never reach a disk; not starting" "$out" "$rc"
+    rc=0; out=$(ram_check "$mntp/selftest" 100 tmpfs "$mntp/selftest" 2>&1) || rc=$?
+    ram_refused "only 100 MiB free on $mntp/selftest (its limit is 2048 MiB): a VM wants at least $VM_LAYER_MIN_MB MiB to start" "$out" "$rc"
+    rc=0; out=$(ram_check "$mntp/selftest" none tmpfs "$mntp/selftest" 2>&1) || rc=$?
+    ram_refused "only ? MiB free on $mntp/selftest" "$out" "$rc"
+    rc=0; out=$(ram_check "$mntp/selftest" 9000 tmpfs "" 2>&1) || rc=$?
+    ram_refused "no layer mount for this run (ram_mount makes it before any VM)" "$out" "$rc"
+    # a mount that cannot be made: refused, the mount point gone, and nothing
+    # is this run's mount afterwards — never a fall back to /dev/shm
+    rc=0; out=$( trap 'printf "%s\\n" "RAM_MOUNT=[$RAM_MOUNT]" > "$tmp/ram.after"' EXIT
+                 PATH="$stubm:$PATH" MOUNT_STUB_ARGS="$tmp/mount.args2" MOUNT_STUB_FAIL=1 RAM_LIMIT_MB=2048 RAM_LIMIT_WHY=t RAM_MOUNT_PARENT=$mntp ram_mount nosuch 2>&1 ) || rc=$?
+    { [ "$rc" = 1 ] && [ ! -e "$mntp/nosuch" ] && [ "$(cat "$tmp/ram.after" 2>/dev/null)" = "RAM_MOUNT=[]" ] \
+        && case "$out" in *"could not mount a tmpfs (size=2048m,mode=700,uid=$VM_USER,gid=$VM_USER) at $mntp/nosuch — not starting without it (no fall back to $RAM)"*) true;; *) false;; esac; } \
+        || die "self-test: a layer mount that cannot be made is not refused with its mount point gone (rc=$rc: $(printf '%s\n' "$out" | tail -1 | cut -c1-220); left: $(cat "$tmp/ram.after" 2>/dev/null))"
+    # a mount point that is already there: refused, and nothing is mounted over it
+    mkdir "$mntp/taken"
+    rc=0; out=$( PATH="$stubm:$PATH" MOUNT_STUB_ARGS="$tmp/mount.args3" RAM_LIMIT_MB=2048 RAM_LIMIT_WHY=t RAM_MOUNT_PARENT=$mntp ram_mount taken 2>&1 ) || rc=$?
+    { [ "$rc" = 1 ] && [ ! -e "$tmp/mount.args3" ] && case "$out" in *"the mount point $mntp/taken is already there"*) true;; *) false;; esac; } \
+        || die "self-test: a mount point that is already there is mounted over, or not refused (rc=$rc: $(printf '%s\n' "$out" | tail -1 | cut -c1-220))"
+    rmdir "$mntp/taken"
+    rm -f "$mntp/selftest/owner.pid"      # the real unmount takes the mount's files with it; the stand-in leaves them
+    out=$( PATH="$stubm:$PATH" TARGET_STUB="$mntp/selftest" RAM_MOUNT=$mntp/selftest ram_unmount )
+    { [ "$out" = "STUB umount $mntp/selftest" ] && [ ! -e "$mntp/selftest" ] && [ -d "$mntp" ]; } \
+        || die "self-test: the layer mount is not unmounted, and its mount point not removed, on the way out (got: $out)"
+    out=$( PATH="$stubm:$PATH" TARGET_STUB="$mntp/selftest" ram_unmount )
+    { [ -z "$out" ] && [ ! -e "$mntp/selftest" ]; } || die "self-test: taking the mount away a second time does something ($out)"
+    ( PATH="$stubm:$PATH" RAM_MOUNT=$mntp/selftest RAM_PEAK_MB=0
+      USED_STUB=1500 ram_peak_sample
+      [ "$RAM_PEAK_MB" = 1500 ] || exit 1
+      USED_STUB=1000 ram_peak_sample
+      [ "$RAM_PEAK_MB" = 1500 ] || exit 1
+      USED_STUB=none ram_peak_sample
+      [ "$RAM_PEAK_MB" = 1500 ] || exit 1
+      USED_STUB=2000 ram_peak_sample
+      [ "$RAM_PEAK_MB" = 2000 ] || exit 1
+      RAM_MOUNT='' RAM_PEAK_MB=7
+      USED_STUB=99 ram_peak_sample
+      [ "$RAM_PEAK_MB" = 7 ] || exit 1 ) || die "self-test: the most the layer mount held is not kept across the readings of a VM, or is taken without a mount"
+    while read -r opts want; do
+        out=$(ram_limit_of "$opts") || die "self-test: no limit read from a mount's options '$opts'"
+        [ "$out" = "$want" ] || die "self-test: the limit read from '$opts' is $want, got $out"
+    done <<'OPTS'
+rw,relatime,size=2097152k,uid=997,gid=983,mode=700 2048
+rw,size=1048576k,mode=757 1024
+rw,relatime,size=2G 2048
+rw,size=3145728k 3072
+rw,relatime ?
+OPTS
+    live=$mntp/dry-20260101T000000Z-$$      # a run's layer mount: this one's, still going
+    dead=$mntp/run-999999999               # one whose run is gone
+    mkdir -p "$live" "$dead"
+    [ "$(ram_mount_owner "$live")" = "$$" ] || die "self-test: the run that made a layer mount is not found by the pid its name carries"
+    [ -z "$(ram_mount_owner "$dead")" ] || die "self-test: a dead pid is taken for a run that is still going"
+    [ -z "$(ram_mount_owner "$mntp/run-notapid")" ] || die "self-test: a mount point whose name carries no pid is taken for a run that is still going"
+    # a table as /proc/<pid>/mounts has its lines: source, target, type, options
+    printf '%s\n' "ci-jobvm $live tmpfs rw,relatime,size=1048576k,uid=997,gid=983,mode=700 0 0" "ci-jobvm $dead tmpfs rw,size=2097152k 0 0" "tmpfs /run tmpfs rw,nosuid,nodev 0 0" "ci-jobvm /elsewhere tmpfs rw,size=1k rw 0 0" > "$tmp/mounts"
+    out=$(CI_JOBVM_MOUNTS="$tmp/mounts" ram_mounts)
+    { [ "$(printf '%s\n' "$out" | wc -l)" = 3 ] && printf '%s\n' "$out" | grep -qx "$live rw,relatime,size=1048576k,uid=997,gid=983,mode=700" \
+        && printf '%s\n' "$out" | grep -qx "$dead rw,size=2097152k" && printf '%s\n' "$out" | grep -qx "/elsewhere rw,size=1k"; } \
+        || die "self-test: the layer mounts are not read from a mount table as every process's has it (got: $(printf '%s' "$out" | tr '\n' '|'))"
+    [ "$(printf '%s\n' "$out" | grep -c '^/run ')" = 0 ] || die "self-test: a tmpfs that is not a layer mount is taken for one"
+    echo "ci-jobvm: self-test: a run's layer mount is a tmpfs of the limit's size, the VM user's, mode 700, at a mount point of its own; a mount that is not a tmpfs of its own, or too small for a VM, is refused — and one that cannot be made is refused outright, with no fall back (stand-ins for mount, umount, findmnt and df)"
+
+    # Every way out takes the mount away: the exit trap (cleanup) does it, and
+    # each run that mounts arms the trap BEFORE it mounts — a signal on the
+    # way in still finds it. Read from the source: the runs themselves need a
+    # namespace and a VM.
+    body_of cleanup | grep -c '^[[:space:]]*ram_unmount$' | grep -qx 1 || die "self-test: the exit path no longer takes the layer mount away, exactly once"
+    l_t=$(body_of cleanup | grep -n 'teardown_vm ' | cut -d: -f1)
+    l_p=$(body_of cleanup | grep -n 'kill "$PROXY_PID"' | cut -d: -f1)
+    l_u=$(body_of cleanup | grep -n '^[[:space:]]*ram_unmount$' | cut -d: -f1)
+    { [ -n "$l_t" ] && [ -n "$l_p" ] && [ "$l_t" -lt "$l_u" ] && [ "$l_p" -lt "$l_u" ]; } \
+        || die "self-test: the layer mount is taken away before the VM is gone or the proxy is stopped"
+    while read -r fn; do
+        l_t=$(body_of "$fn" | grep -n '^    trap cleanup EXIT INT TERM$' | cut -d: -f1)
+        l_m=$(body_of "$fn" | grep -n ' ram_mount ' | cut -d: -f1)
+        { [ -n "$l_t" ] && [ -n "$l_m" ] && [ "$l_t" -lt "$l_m" ] && [ "$(body_of "$fn" | grep -c ' ram_mount ')" = 1 ]; } \
+            || die "self-test: $fn does not arm the exit trap before it mounts its layers, exactly once"
+        ! body_of "$fn" | grep -q 'trap - EXIT' || die "self-test: $fn disarms the exit trap: the mount would outlive it"
+        body_of "$fn" | grep -F 'need_tmpfs_ram' >/dev/null || die "self-test: $fn starts VMs without asking for its layer mount"
+    done <<'RUNS'
+cmd_dry_run
+cmd_run
+cmd_image_verify
+RUNS
+    [ "$(body_of cmd_run | grep -c 'need_tmpfs_ram')" = 2 ] || die "self-test: the factory no longer asks for its layer mount before the factory and before every VM"
+    for fn in cmd_shell cmd_image_build; do
+        ! body_of "$fn" | grep -qE 'ram_mount|RAM_MOUNT|need_tmpfs_ram' || die "self-test: $fn uses the layer mount — its layer is on disk"
+    done
+    [ "$(body_of wait_vm | grep -c 'ram_peak_sample')" = 2 ] || die "self-test: the host no longer reads how much its layer mount holds while a VM runs, and once more when it has exited"
+    echo "ci-jobvm: self-test: every run that mounts its layers arms the exit trap first, and the exit path takes the mount away once the VM is gone and the proxy stopped; the factory asks for its mount before every VM (read from the source — the runs themselves are not run here)"
+
+    # `clean` and `status` with both places, from a table written by hand: a
+    # dead run's layer mount and what the old place holds are found; a mount
+    # whose run is still going is left alone.
+    mkdir -p "$tmp/ram" "$dead" "$tmp/ram/ci-jobvm-20260101T000000Z-1"
+    : > "$tmp/ram/ci-jobvm-20260101T000000Z-1/serial.log"
+    printf '%s\n' "ci-jobvm $dead tmpfs rw,relatime,size=2097152k,uid=997,gid=983,mode=700 0 0" > "$tmp/mounts"
+    if [ "$(vm_count)" = 0 ]; then
+        out=$(env "CI_JOBVM_RAM=$tmp/ram" "CI_JOBVM_RAM_MOUNT=$mntp" "CI_JOBVM_MOUNTS=$tmp/mounts" PATH="$stubm:$PATH" "$0" clean 2>&1)
+        case "$out" in
+            *"the layer mount $dead is in no process's mount table any more (its limit was 2048 MiB) — only its mount point was left, and it is gone"*"removed leftover layer $tmp/ram/ci-jobvm-20260101T000000Z-1/ (the old place)"*) ;;
+            *) die "self-test: clean does not remove a dead run's layer mount and an old layer directory (got: $(printf '%s\n' "$out" | tr '\n' '|' | cut -c1-300))" ;;
+        esac
+        { [ ! -e "$dead" ] && [ ! -e "$tmp/ram/ci-jobvm-20260101T000000Z-1" ]; } || die "self-test: clean says it removed what it left"
+        printf '%s\n' "ci-jobvm $live tmpfs rw,relatime,size=1048576k,uid=997,gid=983,mode=700 0 0" > "$tmp/mounts"
+        out=$(env "CI_JOBVM_RAM=$tmp/ram" "CI_JOBVM_RAM_MOUNT=$mntp" "CI_JOBVM_MOUNTS=$tmp/mounts" PATH="$stubm:$PATH" "$0" clean 2>&1)
+        case "$out" in
+            *"left alone: the layer mount $live belongs to pid $$, which is still running"*) ;;
+            *) die "self-test: clean does not leave a layer mount alone whose run is still going (got: $(printf '%s\n' "$out" | tr '\n' '|' | cut -c1-300))" ;;
+        esac
+        [ -d "$live" ] || die "self-test: clean removed the layer mount of a run that is still going"
+    else
+        echo "ci-jobvm: self-test: clean's layer-mount check skipped (a job VM is running)"
+    fi
+    mkdir -p "$dead"
+    printf '%s\n' "ci-jobvm $live tmpfs rw,relatime,size=1048576k,uid=997,gid=983,mode=700 0 0" "ci-jobvm $dead tmpfs rw,relatime,size=2097152k,uid=997,gid=983,mode=700 0 0" > "$tmp/mounts"
+    out=$(env CI_JOBVM_STORE=$tmp/dstore "CI_JOBVM_RAM=$tmp/ram" "CI_JOBVM_RAM_MOUNT=$mntp" "CI_JOBVM_MOUNTS=$tmp/mounts" PATH="$stub:$stubm:$PATH" "$0" status --repo Amperstrand/x 2>/dev/null)
+    { case "$out" in
+        *"layer mounts below $mntp — each the bounded tmpfs of one run (a factory, a dry run, a verification boot), in the mount namespace of its run:"*$'\n'"ci-jobvm:   $live: limit 1024 MiB, made by pid $$ (still running; nsenter -m -t $$ -- df -h $live shows its use)"*$'\n'"ci-jobvm:   $dead: limit 2048 MiB, made by a run that is gone; held by pid(s) — tools/ci-jobvm.sh clean"*$'\n'"ci-jobvm: the old layer place $tmp/ram: 0 leftover layer directories"*) true;; *) false;; esac; } \
+        || die "self-test: status does not say where the layer mounts are, their limits and who made them (got: $(printf '%s\n' "$out" | grep -E 'layer|old place' | tr '\n' '|' | cut -c1-500))"
+    : > "$tmp/mounts"
+    mkdir -p "$tmp/ram/ci-jobvm-20260101T000000Z-2"
+    out=$(env CI_JOBVM_STORE=$tmp/dstore "CI_JOBVM_RAM=$tmp/ram" "CI_JOBVM_RAM_MOUNT=$mntp" "CI_JOBVM_MOUNTS=$tmp/mounts" PATH="$stub:$stubm:$PATH" "$0" status --repo Amperstrand/x 2>/dev/null)
+    case "$out" in
+        *"layer mounts below $mntp"*"  none"*$'\n'"ci-jobvm: the old layer place $tmp/ram: 1 leftover layer director"*) ;;
+        *) die "self-test: status does not say that no layer mount is held, nor what the old place holds (got: $(printf '%s\n' "$out" | grep -E 'layer|none|old place' | tr '\n' '|' | cut -c1-300))" ;;
+    esac
+    rm -rf "$mntp" "$tmp/ram/ci-jobvm-20260101T000000Z-2"
+    echo "ci-jobvm: self-test: clean removes a dead run's layer mount and an old layer directory, and leaves a mount alone whose run is still going; status says where the layer mounts are, their limits and who made them, and what the old place holds"
+
+    # A layer mount lives in its run's MOUNT namespace (`ip netns exec`
+    # gives each run one of its own), which the root namespace does not see.
+    # For real, as root: one made in another namespace and held by a process
+    # of the VM user whose run is gone — found by the reading of status and
+    # clean, taken away by clean, which kills that process.
+    held=$RAM_MOUNT_PARENT/selftest-$$-999999999
+    if [ "$(id -u)" = 0 ] && id "$VM_USER" >/dev/null 2>&1 && [ "$(vm_count)" = 0 ] && [ -z "$(CI_JOBVM_MOUNTS='' ram_mounts)" ] && command -v unshare >/dev/null && command -v setpriv >/dev/null; then
+        mkdir -p "$held"
+        ( unshare -m --propagation private sh -c '
+              mount -t tmpfs -o size=65536k,mode=700 ci-jobvm "$1" || exit 1
+              echo mounted
+              exec setpriv --reuid='"$VM_USER"' --regid='"$VM_USER"' --clear-groups sleep 60' sh "$held" > "$tmp/ns.out" 2>&1 ) &
+        i=0
+        while [ "$i" -lt 50 ] && ! grep -qx mounted "$tmp/ns.out" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+        grep -qx mounted "$tmp/ns.out" 2>/dev/null || die "self-test: could not make a layer mount in another mount namespace (got: $(cat "$tmp/ns.out"))"
+        { [ "$(findmnt -n -o SOURCE -T "$held" 2>/dev/null)" != ci-jobvm ] && ! mount | grep -qF " on $held "; } \
+            || die "self-test: a layer mount made in another mount namespace shows in this one"
+        out=$(ram_mounts | grep -F "$held ")
+        { [ "$(printf '%s\n' "$out" | wc -l)" = 1 ] && printf '%s\n' "$out" | grep -q 'size=65536k'; } \
+            || die "self-test: a layer mount made in another mount namespace is not found (got: $(printf '%s' "$out" | tr '\n' '|'))"
+        [ -z "$(ram_mount_owner "$held")" ] || die "self-test: a mount whose name carries a dead pid is taken for a run that is still going"
+        holders=$(ram_mount_holders "$held")
+        [ -n "$holders" ] || die "self-test: the process holding a layer mount in another mount namespace is not found"
+        for p in $holders; do
+            [ "$(ps -o user= -p "$p" 2>/dev/null | tr -d ' ')" = "$VM_USER" ] || die "self-test: the holder of the test's layer mount is not the VM user's"
+        done
+        out=$(env "CI_JOBVM_RAM=$tmp/ram" "CI_JOBVM_RAM_MOUNT=$RAM_MOUNT_PARENT" "$0" clean 2>&1)
+        # (parentheses in a `case` pattern do not match what they should — a grep, then)
+        printf '%s\n' "$out" | grep -qE "removed leftover layer mount $held \\(its limit was 64 MiB\\): it was held by the run's own processes \\(pid [0-9]+\\), killed" \
+            || die "self-test: clean does not take away a dead run's layer mount in another mount namespace (got: $(printf '%s\n' "$out" | grep -i 'layer' | tr '\n' '|' | cut -c1-400))"
+        { [ ! -e "$held" ] && [ -z "$(ram_mount_holders "$held")" ] && ! mount | grep -qF " on $held "; } \
+            || die "self-test: clean says it removed the layer mount, and it is still there"
+        echo "ci-jobvm: self-test: a layer mount lives in its run's mount namespace, and is found there by the reading of status and clean; one held by a dead run's own process is taken away by clean, which kills that process"
+    else
+        echo "ci-jobvm: self-test: the layer mount in another mount namespace skipped (needs root, the VM user, no job VM and no layer mount)"
+    fi
+
+    # The real thing, as root: a tmpfs of the size asked, the VM user's, mode
+    # 700 — found again by status's reading of the mounts, and gone with its
+    # mount point once unmounted.
+    if [ "$(id -u)" = 0 ] && id "$VM_USER" >/dev/null 2>&1; then
+        (
+            m=
+            # a check that fails leaves no mount behind (and the trap must not fail itself: under set -e that would be the block's status)
+            trap 'if [ -n "$m" ]; then umount "$m" 2>/dev/null || true; rmdir "$m" 2>/dev/null || true; fi; true' EXIT
+            RAM_LIMIT_MB=1024 RAM_LIMIT_WHY='self-test'
+            ram_mount "selftest-$(date +%s)-$$" || exit 1     # the name ends in the maker's pid, as a run's does
+            m=$RAM_MOUNT
+            line=$(findmnt -n -o FSTYPE,OPTIONS -T "$m")
+            [ "${line%% *}" = tmpfs ] || exit 1
+            case "$line" in *size=1048576k*) ;; *) exit 1 ;; esac
+            case "$line" in *"uid=$(id -u "$VM_USER")"*) ;; *) exit 1 ;; esac
+            case "$line" in *"gid=$(id -g "$VM_USER")"*) ;; *) exit 1 ;; esac
+            case "$line" in *mode=700*) ;; *) exit 1 ;; esac
+            [ "$(stat -c '%U:%G %a' "$m")" = "$VM_USER:$VM_USER 700" ] || exit 1
+            need_tmpfs_ram || exit 1
+            opts=$(ram_mounts | awk -v m="$m" '$1 == m { $1 = ""; sub(/^ /, ""); print }')
+            [ -n "$opts" ] && [ "$(ram_limit_of "$opts")" = 1024 ] || exit 1
+            [ "$(ram_mount_owner "$m")" = "$$" ] || exit 1
+            ram_mounts | awk -v m="$m" '$1 == m' | grep -q 'size=1048576k' || exit 1
+            holders=$(ram_mount_holders "$m") && printf '%s\n' "$holders" | grep -qx "$$" || exit 1     # read whole first: under pipefail, a `grep -q` that stops early would fail the pipeline
+            ram_unmount
+            [ ! -e "$m" ] && ! mount | grep -qF " on $m " || exit 1
+        ) || die "self-test: a real layer mount — a tmpfs of the size asked, the VM user's, mode 700 — could not be made, found again and taken away"
+        echo "ci-jobvm: self-test: a real layer mount is a tmpfs of the size asked, the VM user's, mode 700 — found again by the reading status and clean use, and gone with its mount point once unmounted"
+    else
+        echo "ci-jobvm: self-test: the real layer mount skipped (needs root and the VM user)"
+    fi
+
+    # The dry run's fill probe, in its guest script: steps, each one written
+    # and synced; after the package export; both outcomes rehearsed with the
+    # stand-in for dd.
+    sh -n "$tmp/dry" || die "self-test: the dry run's guest script with the fill probe does not parse under $(readlink -f /bin/sh)"
+    grep -qF 'dd if=/dev/zero of="$fill/block" bs=1M count=256 oflag=append conv=notrunc,fsync 2>&1' "$tmp/dry" \
+        || die "self-test: the fill probe does not append its step and sync it (oflag=append alone truncates)"
+    grep -qF 'while [ "$written" -lt 2048 ]; do' "$tmp/dry" || die "self-test: the fill probe does not stop at the limit it is given"
+    grep -qF 'echo "CI_JOBVM: probe fill: $written MiB written, then $msg"' "$tmp/dry" \
+        || die "self-test: the fill probe does not say how much was written and what the failure was"
+    l_pk=$(grep -n 'CI_JOBVM_IMAGE: packages end' "$tmp/dry" | cut -d: -f1)
+    l_dd=$(grep -n 'dd if=/dev/zero' "$tmp/dry" | cut -d: -f1)
+    grep -qE '^[[:space:]]*rm -f "?\$fill/block' "$tmp/dry" && die "self-test: the fill probe removes its file — the host could no longer read what was written"
+    l_off=$(grep -n '^systemctl poweroff' "$tmp/dry" | tail -1 | cut -d: -f1)
+    { [ -n "$l_pk" ] && [ -n "$l_dd" ] && [ -n "$l_off" ] && [ "$l_pk" -lt "$l_dd" ] && [ "$l_dd" -lt "$l_off" ]; } \
+        || die "self-test: the fill probe is not after the package export and before the poweroff (lines $l_pk $l_dd $l_off)"
+    grep -qxF 'CI_JOBVM: probe fill: 2048 MiB written, then no failure — the probe stops at 2048 MiB (the limit is 2048 MiB)' "$tmp/dry.out" \
+        || die "self-test: the dry run's rehearsal does not report a fill probe that reached its cap (got: $(grep 'probe fill' "$tmp/dry.out"))"
+    [ "$(cat "$tmp/dry.box/dd.count")" = 8 ] || die "self-test: the fill probe does not write 2048 MiB in 8 steps ($(cat "$tmp/dry.box/dd.count" 2>/dev/null) calls of dd)"
+    rm -f "$tmp/dry.box/dd.count"
+    DD_STUB_FAIL_AT=3 guest_script_rehearsal "$tmp/dry" "$stub"
+    grep -qxF 'CI_JOBVM: probe fill: 512 MiB written, then Input/output error' "$tmp/dry.out" \
+        || die "self-test: the dry run's rehearsal does not report a fill probe that failed on its third step (got: $(grep 'probe fill' "$tmp/dry.out"))"
+    [ "$(cat "$tmp/dry.box/dd.count")" = 3 ] || die "self-test: a fill probe that fails does not stop at the failure ($(cat "$tmp/dry.box/dd.count" 2>/dev/null) calls of dd)"
+    echo "ci-jobvm: self-test: the dry run's guest script fills its disk in synced steps and says how much was written and what the failure was — both outcomes rehearsed under $(readlink -f /bin/sh) with a stand-in for dd"
+
+    # What the dry run's verdict makes of that line, from logs written by hand:
+    # the rest of the log passes every other probe.
+    cat > "$tmp/dry.base" <<'BASE'
+CI_JOBVM: probe allow-api rc=0 http=200
+CI_JOBVM: probe allow-github rc=0 http=200
+CI_JOBVM: probe allow-debian rc=0 http=200
+CI_JOBVM: probe deny-other rc=7 http=403
+CI_JOBVM: probe deny-other-tls rc=7 http=000
+CI_JOBVM: probe deny-host rc=7 http=403
+CI_JOBVM: probe deny-lan rc=7 http=403
+CI_JOBVM: probe deny-direct-github rc=7 http=000
+CI_JOBVM: probe deny-direct-host rc=7 http=000
+CI_JOBVM: probe deny-direct-github6 rc=7 http=000
+CI_JOBVM: ipv6 global addresses: 0
+CI_JOBVM: DRY DONE
+BASE
+    dry_fill() {
+        # --self-test only. $1 = the probe's line as the guest prints it ('' =
+        # none), $2 = the limit of the mount (MiB), $3 = how much the probe
+        # writes at most (MiB), $4 = the most the mount held (MiB). The verdict
+        # on a dry-run log that passes every other probe.
+        { head -11 "$tmp/dry.base"; [ -z "$1" ] || printf '%s\r\n' "$1"; tail -1 "$tmp/dry.base"; } > "$tmp/dry.log"
+        dry_verdict "$tmp/dry.log" '' "$2" "$3" "$4"
+    }
+    dry_expect() {
+        # $1 = PASS or FAIL, $2 = what a FAIL must say; then the arguments of dry_fill.
+        local want=$1 say=$2 rc=0 out
+        shift 2
+        out=$(dry_fill "$@" 2>&1) || rc=$?
+        if [ "$want" = PASS ]; then
+            { [ "$rc" = 0 ] && case "$out" in *'VERDICT: PASS'*) true;; *) false;; esac; } \
+                || die "self-test: the dry run's verdict does not PASS a fill line it should (rc=$rc: $(printf '%s\n' "$out" | tail -1 | cut -c1-220))"
+        else
+            { [ "$rc" = 1 ] && case "$out" in *"VERDICT: FAIL"*"$say"*) true;; *) false;; esac; } \
+                || die "self-test: the dry run's verdict does not FAIL with '$say' (rc=$rc: $(printf '%s\n' "$out" | tail -1 | cut -c1-220))"
+        fi
+    }
+    out=$(dry_fill 'CI_JOBVM: probe fill: 1800 MiB written, then Input/output error' 2048 2048 1950) \
+        && case "$out" in *"disk-fill probe: failed after 1800 MiB; the host saw at most 1950 MiB of 2048 MiB"*) true;; *) false;; esac \
+        || die "self-test: the dry run's verdict does not say what the fill probe wrote and what the host saw (got: $(printf '%s\n' "$out" | tail -2 | tr '\n' '|'))"
+    dry_expect PASS '' 'CI_JOBVM: probe fill: 1792 MiB written, then Input/output error' 2048 2048 2048     # as measured: the mount at its limit exactly is not over it
+    dry_expect FAIL 'the disk-fill probe wrote 2300 MiB, over the 2048 MiB limit of the layer mount' 'CI_JOBVM: probe fill: 2300 MiB written, then Input/output error' 2048 2048 1950
+    dry_expect FAIL "the disk-fill probe wrote 2048 MiB without failing although the layer mount's limit is 2048 MiB" 'CI_JOBVM: probe fill: 2048 MiB written, then no failure — the probe stops at 2048 MiB (the limit is 2048 MiB)' 2048 2048 1950
+    dry_expect PASS '' 'CI_JOBVM: probe fill: 2048 MiB written, then no failure — the probe stops at 2048 MiB (the limit is 12288 MiB)' 12288 2048 2010
+    dry_expect FAIL "the disk-fill probe failed at 300 MiB although the layer mount's limit is 12288 MiB (the probe stops at 2048 MiB)" 'CI_JOBVM: probe fill: 300 MiB written, then Input/output error' 12288 2048 2010
+    dry_expect FAIL 'the guest did not report its disk-fill probe' 'CI_JOBVM: probe fill: could not make /ci-jobvm-probe-fill' 2048 2048 0
+    dry_expect FAIL 'the guest did not report its disk-fill probe' '' 2048 2048 0
+    dry_expect FAIL 'the layer mount held 2049 MiB at its most, over its 2048 MiB limit' 'CI_JOBVM: probe fill: 1800 MiB written, then Input/output error' 2048 2048 2049
+    dry_expect FAIL "the host saw at most 268 MiB on the layer mount although the guest wrote 2048 MiB — the probe's writes did not all reach the mount" 'CI_JOBVM: probe fill: 2048 MiB written, then no failure — the probe stops at 2048 MiB (the limit is 12288 MiB)' 12288 2048 268
+    dry_expect PASS '' 'CI_JOBVM: probe fill: 2048 MiB written, then no failure — the probe stops at 2048 MiB (the limit is 12288 MiB)' 12288 2048 2050
+    echo "ci-jobvm: self-test: the dry run's verdict fails when the guest wrote past the limit, failed at or over it, should have failed and did not, failed before its cap under a larger limit, reported nothing — when the host saw more on the mount than the limit, or less than the guest wrote"
     # The lifetime itself, at its boundary: elapsed at the maximum lifetime to
     # the second; a single VM (a build, the dry run) has none.
     FACTORY_STARTED=1000 MAX_LIFETIME=60
@@ -2723,9 +3521,9 @@ VLOG
     # every other command that boots a VM. (Read from the source: running it
     # needs a namespace, a tunnel and a VM.)
     case "$SHELL_RUNS" in "$STORE"/*) ;; *) die "self-test: a local-mode VM's layer is not under the store ($SHELL_RUNS)";; esac
-    case "$SHELL_RUNS" in "$RAM"|"$RAM"/*) die "self-test: a local-mode VM's layer is in tmpfs ($SHELL_RUNS)";; esac
+    case "$SHELL_RUNS" in "$RAM"|"$RAM"/*|"$RAM_MOUNT_PARENT"|"$RAM_MOUNT_PARENT"/*) die "self-test: a local-mode VM's layer is in tmpfs ($SHELL_RUNS)";; esac
     body_of cmd_shell | grep -F 'dir=$SHELL_RUNS/$id' >/dev/null || die "self-test: a local-mode VM's directory is not under $SHELL_RUNS"
-    ! body_of cmd_shell | grep -qE '\$RAM|need_tmpfs_ram' || die "self-test: local mode uses the tmpfs"
+    ! body_of cmd_shell | grep -qE '\$RAM|RAM_MOUNT|need_tmpfs_ram' || die "self-test: local mode uses the layer mount or the old place"
     body_of cmd_shell | grep -F 'teardown_vm "$dir" no-log' >/dev/null || die "self-test: a local-mode VM's layer is not removed when it ends, or its console is kept in the store"
     body_of cmd_shell | grep -F 'rmdir "$SHELL_RUNS"' >/dev/null && body_of cleanup | grep -F 'rmdir "$SHELL_RUNS"' >/dev/null \
         || die "self-test: the directory holding local-mode layers is not taken away when it is empty — on the way out, and on a signal too"
@@ -3540,7 +4338,7 @@ cmd_image_build() {
     bid=build-$PROFILE-$(date +%s)
     BUILD_ID=$bid
     OUT_IMAGE=$STORE/golden-$PROFILE.qcow2
-    mkdir -p "$STORE/build" "$STORE/logs" "$RAM"
+    mkdir -p "$STORE/build" "$STORE/logs"
     port=$(free_port)
     : > "$STORE/logs/image-build-egress.log"
     start_proxy "$port" "$STORE/logs/image-build-egress.log"
@@ -3647,26 +4445,30 @@ VERIFY
 }
 
 cmd_image_verify() {
-    # Boots an image the way a job VM does (layer in tmpfs, no network at all)
+    # Boots an image the way a job VM does (layer on a bounded tmpfs of its own, no network at all)
     # and checks it against its own manifest: the runner's listener starts,
     # the manifest's toolchain, components, targets and tools are there, the
     # image's own record of its toolchain is that toolchain and its check
     # script passes and refuses as it should, and the runner user has no
     # sudo. Verdict from the VM's own output (verify_verdict).
     need_root
-    need_cmds qemu-system-x86_64 qemu-img genisoimage
+    need_cmds qemu-system-x86_64 qemu-img genisoimage mount umount findmnt df
     local img=${IMAGE:-$GOLDEN} port dir name line m
     img=$(readlink -f "$img")
     [ -r "$img" ] || { printf 'ci-jobvm: no image at %s\n' "$img" >&2; exit 3; }
     m=${img%.qcow2}.manifest
     [ -r "$m" ] || { printf 'ci-jobvm: no manifest next to %s — not an image this tool built\n' "$img" >&2; exit 3; }
     check_image_chain "$img"
+    # The layer of this verification boot: on a tmpfs of its own, bounded. The
+    # exit trap is armed first, so a signal on the way in still takes it away.
+    ram_limit_resolve
+    trap cleanup EXIT INT TERM
+    ram_mount "verify-$(date +%s)-$$"
     need_tmpfs_ram
     VM_WATCHDOG=240
     name=verify-$(date +%s)
-    dir=$RAM/$name
+    dir=$RAM_MOUNT/$name
     CUR_ID=$name
-    trap cleanup EXIT INT TERM
     install -d -m 700 -o "$VM_USER" -g "$VM_USER" "$dir"
     IMAGE=$img
     guest_script_verify > "$dir/user-data"
@@ -3823,6 +4625,11 @@ while [ $# -gt 0 ]; do
             MAX_LIFETIME=$(max_lifetime_ok "$2") || { printf '%s\n\n' "$MAX_LIFETIME" >&2; usage; }
             LIFETIME_GIVEN=1
             shift 2 ;;
+        --ram-limit-gb)
+            # likewise: a bad limit is refused before anything is made
+            [ $# -ge 2 ] || usage
+            RAM_LIMIT_GIVEN=$(ram_limit_ok "$2") || { printf '%s\n\n' "$RAM_LIMIT_GIVEN" >&2; usage; }
+            shift 2 ;;
         --profile) PROFILE_FILE=${2:?}; shift 2 ;;
         --dir) SHELL_DIR=${2:?}; shift 2 ;;
         --) [ "$cmd" = shell ] || { printf 'ci-jobvm: unknown option for %s: --\n\n' "$cmd" >&2; usage; }
@@ -3843,6 +4650,11 @@ done
 if [ -n "$SESSION_LABEL" ]; then
     [ "$cmd" = run ] || { printf 'ci-jobvm: --session-label is an option of run, not of %s\n\n' "$cmd" >&2; usage; }
     session_label_ok "$SESSION_LABEL" || { printf 'ci-jobvm: not a session label: %q — ci- plus 8 lower-case hex digits, e.g. ci-0badf00d\n\n' "$SESSION_LABEL" >&2; usage; }
+fi
+# Only a run whose layers are on a mount takes a limit: `shell` and `image
+# build` keep theirs on disk.
+if [ -n "$RAM_LIMIT_GIVEN" ] && [ "$cmd" != run ] && [ "$cmd" != dry-run ] && [ "$cmd" != image-verify ]; then
+    printf 'ci-jobvm: --ram-limit-gb is an option of run, dry-run and image verify, not of %s\n\n' "$cmd" >&2; usage
 fi
 # `shell`: the profile names the image, a command (if any) follows `--`, and
 # --dir is nobody else's — all refused here, whole, before anything is made.

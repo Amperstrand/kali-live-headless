@@ -32,6 +32,7 @@ What a job cannot do, by construction:
 | reach anything not on the allowlist | the only way out is `tools/ci-jobvm-egress.py` (QEMU `guestfwd`): HTTP CONNECT / absolute-URI proxy, host-name allowlist, every decision logged | `https://example.com` through the proxy: refused (403 over http, failed tunnel over https); `metadata.ftp-master.debian.org`: refused 44 times inside a build |
 | become root in the VM | the runner user is in no privileged group | `image verify`: `runner groups runner`, `sudo group 0` |
 | leave anything behind for the next job | layer and seed live in tmpfs and are deleted at exit; the one-time registration deregisters itself | after every job: 0 layers, 0 VMs, GitHub lists 0 runners |
+| fill the host's memory with what it writes | the layers, the seed and the logs of a run live on a tmpfs of the run's own, `size=`-limited (`--ram-limit-gb`; default: the smaller of 12 and a third of the memory available, never below 2), unmounted on every exit path; nothing falls back to an unbounded place | dry run (2026-12-06): the guest fills its disk on purpose — 1792 MiB written and synced, then `Input/output error`; the host saw 2048 MiB of its 2048 MiB at the most |
 | carry the runner's own logs off the VM unchecked | a job VM's `_diag` leaves as **data**, through a second serial port, into a file the factory owns — after the one-time configuration is gone; kept only if it is gzip and tar, every entry under `_diag/`, at most 64 MB, without the configuration; never extracted | `--self-test`: the guest's own lines, rehearsed, send one archive the check takes and none over 64 MB; thirteen hand-made archives refused, each with its reason |
 | use IPv6 | `ipv6=off` on the NIC | `ipv6 global addresses: 0` |
 | get a name on the allowlist to mean an address on the site network | the proxy resolves first, keeps public addresses only, and connects to an address it checked | `localhost` / `127.0.0.1` deliberately allowlisted: refused, "resolves to no public address" |
@@ -122,7 +123,7 @@ whole or not at all: every value is read first, and the file appears by one
 rename, so `run` never finds half of one.
 
 Every build ends with `image verify`: the captured image is booted the way
-a job boots it (layer in tmpfs, no network at all) and checked against
+a job boots it (layer on the run's bounded tmpfs, no network at all) and checked against
 its own manifest — the runner's listener starts; the toolchain,
 components, targets and tools are there, each cargo tool at exactly the
 version the manifest names; the runner user has no sudo.
@@ -256,6 +257,36 @@ that is running a job may finish it; then the factory tears down,
 deregisters and exits 0, saying why — the same teardown a SIGTERM starts.
 Without it a run nobody dispatches to would replace its idle VM — and mint
 a configuration — for as long as the terminal stays open.
+
+How much a job may write: `--ram-limit-gb N` (`run`, `dry-run`, `image
+verify`) is a whole number of GiB, at least 1, the size of the tmpfs a run
+mounts for itself at `/run/ci-jobvm/<run>` — the VM user's, mode 700 — and
+unmounts when it ends, on every exit path; if the mount cannot be made the
+run refuses to start, it never falls back to `/dev/shm`. Default: the
+smaller of 12 and a third of the memory available when the run starts,
+never below 2 (on a host with 7 GiB available: 2); a limit over half of
+what is available is said to be. The first lines of a run say where the
+layers live and the limit. A job that writes past the limit gets an I/O
+error from its disk — *not* `no space left on device`: its own filesystem
+still has room, its writeback meets the full mount (measured 2026-12-06:
+`dd` reports `Input/output error`, ext4 logs `failed to convert unwritten
+extents … error -5` and stays mounted read-write). QEMU is told
+`werror=report` for these VMs — its default would *pause* the VM until the
+watchdog. The mount lives in the run's own mount namespace (the one `ip
+netns exec` gives it), so `mount | grep ci-jobvm` shows nothing while a
+factory runs: `status` reads every process's mount table and lists each
+mount with its limit and the run that made it; after the run it is gone.
+`clean` takes away the mount of a run that is gone (what still holds it is
+that run's own — its proxy, a VM — and is killed) and leaves a running
+run's alone. `shell` and `image build` keep their layer on disk and take no
+limit.
+
+The dry run's fill probe writes its disk in synced steps of 256 MiB, up to
+the limit and no further than 2 GiB: with a limit it reaches the write must
+fail under the limit (only what was written *and synced* counts — the step
+that fails does not), with a larger limit it must get to 2 GiB without
+failing; the host's own reading of the mount may never be over the limit
+and must show what the guest synced. The verdict fails on any of these.
 
 `dry-run` also rehearses what an image build does with the package list:
 the guest prints it on the serial console, the host reads it back whole,
@@ -427,7 +458,7 @@ exports to the job.
 | dry run: boot → probes → poweroff → layer deleted | 12 s |
 | job `micronuts` firmware-build (273 crate compilations, release build 33 s, clippy) | 74 s job, 120 s VM wall |
 | golden image | 1.26 GiB on disk, 24 GiB virtual; build 6 min |
-| layer cost per job | tens of MB in tmpfs |
+| layer cost per job | tens of MB on the run's bounded tmpfs (at most `--ram-limit-gb`; a job that fills it: the limit) |
 | runner online → job assigned | < 30 s when a job is already queued |
 | job with all traffic through the hub (same firmware-build job) | 78 s; GitHub stored its log (535 lines); the hub's CI-tunnel counters moved ~6.7 MB |
 | core image (system, runner, Rust 1.99.0 + rustfmt + clippy, the Cortex-M target) | 0.94 GiB, build 5 min, once |
@@ -558,7 +589,7 @@ its pieces directly on a host instead of through the stick's tools.
 | VM network | QEMU user networking, `restrict=on` | `virbr0` + `kali-live-kvm-firewall` (guest → LAN dropped, DNS/DHCP to host only, no IPv6) + egress through the WireGuard tunnel |
 | egress allowlist | the proxy, wired with `guestfwd` | the same proxy on the host; the VM's only route out leads to it (or, simpler: the VM network is the stick's and the proxy is its gateway) |
 | golden image | `$CI_JOBVM_STORE/golden-*.qcow2` on a disk | the VM store (`vm-store.conf`) or rebuilt by `ci-vm-bootstrap` |
-| layers | tmpfs | tmpfs (`ram-store`) |
+| layers | tmpfs of the run's own, `size=`-limited (`--ram-limit-gb`) | tmpfs (`ram-store`) |
 | registration token | the operator's `gh` login | a fine-grained token for the one repository, entered at boot, never persisted |
 | the tunnel | `wgci` inside a namespace: created and brought up in the host's namespace (its UDP socket reaches the hub over the site uplink), then moved in; this host's key is `/etc/wireguard/wgci.key` | the same shape with a key derived per boot; the stick's own `wg0` stays what it is |
 | VM lifecycle | QEMU command line | `virsh` (`vm-deploy`'s domain shape), one domain per job |
@@ -570,6 +601,14 @@ registration, deny-by-default egress with a log.
 
 - One job at a time; a warm pool (one idle VM plus one starting) is not
   implemented.
+- The bound on what a job writes is per factory (2026-12-06): each `run` on
+  a host mounts its own limited tmpfs, and nothing adds the limits of
+  several runs up against the host's memory — the default takes a third of
+  what is available *when the run starts*. One factory at a time per host
+  stays the operator's rule — the tool itself does not refuse a second
+  `run`. And a job that hits the limit gets an I/O error, not `ENOSPC`
+  (its filesystem still has room): a scratch disk sized to the limit would
+  give a job the ordinary "disk full"; not built.
 - Without `CI_JOBVM_GH_TOKEN` the factory registers runners with whatever `gh`
   is logged in as — on the prototype that is the operator's own login, which
   is far more than a factory needs. The token is the right credential; it is
