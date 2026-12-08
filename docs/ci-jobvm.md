@@ -596,6 +596,8 @@ evening (section 4). Everything the first machine does, from nothing:
 | factory `run --repo Amperstrand/tollgate-s3-rs --jobs 1`, default limit | `about 1409 MiB is known … and the limit of 9216 MiB holds it`; job `audit (VM)`: layer 100 MiB, VM wall 84 s, Succeeded; the mount at its most 100 of 9216 MiB; the run's other four jobs cancelled by hand |
 | factory `run --repo Amperstrand/cdk-walletd --jobs 5`, default limit | `about 1750 MiB is known … holds it`; deny 404 MiB (VM wall 165 s), targets 14 MiB (36 s), build x86_64 993 MiB (167 s), mipsel 1747 MiB (261 s), aarch64 992 MiB (185 s); the mount at its most 1825 of 9216 MiB; exit 0, nothing left behind |
 | the registry afterwards | one runner per job, removed with its VM: both repositories show only the two old, offline `legion-vm` registrations of the removed fleet, untouched |
+| `micronuts` (2026-12-08, from a snapshot of `main` `bfe0515`): its layer on the core, `image build --profile tools/ci-jobvm-profiles/micronuts.sh` | 0.35 GiB, build and `image verify` PASS in 2 min 20 s; the crates cache is from `72587d25`, the repository's `main` of that hour |
+| factory `run --repo Amperstrand/micronuts --jobs 1`, default limit — the profile's first measurement | `what the jobs of this run write is not measured — no row for profile micronuts`, and it started as before; job `firmware build (ephemeral VM)` (the dispatch-only `vm-lane.yml`, run 48076820637 on `72587d25`): layer 1568 MiB, VM wall 111 s, Succeeded; the mount at its most 1568 of 9216 MiB; exit 0, nothing left behind |
 
 The layers are the first machine's rows within a few MiB (1750 → 1747 for
 the heaviest cdk-walletd job, 101 → 100 for the audit job) on different
@@ -604,6 +606,12 @@ The three cdk-walletd build jobs still end at `upload-artifact` (the
 account's storage quota — the repositories' own). The runs were 47926697410
 and 47927487870; with the account's three-day retention their pages are gone
 three days later — these lines and the factory logs are the record.
+
+The micronuts row is the table's third and the first measurement of a profile
+that had none: the run said so before its first VM and started as before,
+and its layer line is now the row — 1568 MiB, all but a few MiB of it the
+copy-on-write layer. The first machine had run the same job on 2026-12-05
+(74 s job, 120 s VM wall) without measuring what it wrote.
 
 ## 6. The egress allowlist
 
@@ -746,9 +754,10 @@ registration, deny-by-default egress with a log.
   `run`. And a job that hits the limit gets an I/O error, not `ENOSPC`
   (its filesystem still has room): a scratch disk sized to the limit would
   give a job the ordinary "disk full"; not built.
-- What a job writes is known for two profiles only, from one run each
-  (2026-12-07, section 5): `tools/ci-jobvm-need.tsv` holds `cdk-walletd`
-  (1750 MiB) and `tollgate-s3-rs` (1409 MiB); every other profile is said to
+- What a job writes is known for three profiles only, from one run each
+  (2026-12-07 and 2026-12-08, section 5): `tools/ci-jobvm-need.tsv` holds
+  `cdk-walletd` (1750 MiB), `tollgate-s3-rs` (1409 MiB) and `micronuts`
+  (1568 MiB, measured on the second machine); every other profile is said to
   be unmeasured and starts as before. A row is one measurement, not a bound:
   a job can write more on another day (other dependencies, other inputs, a
   longer release build). When one does — the layer line says how much —
