@@ -228,6 +228,10 @@ tools/ci-jobvm.sh clean --repo Amperstrand/micronuts        # after a crash
 tools/ci-jobvm.sh net-down                                 # when no VM and no factory is running
 ```
 
+On a machine other than the first, two values are its own and are given in
+the environment of every call: `CI_JOBVM_WG_ADDR` (its `/32` in the tunnel)
+and `CI_JOBVM_WG_KEY` (its key) — section 4, "A second CI machine".
+
 ### A job on the lane: two steps, both by hand
 
 ```sh
@@ -450,6 +454,32 @@ and nothing else changes in the job: `cargo`, `rustc`, `git`, `curl` work
 through the proxy via the standard `https_proxy` variables the runner process
 exports to the job.
 
+### A second CI machine
+
+The hub holds one peer per CI machine, each with a single `/32`
+(`10.99.2.2` is the first machine's). A second machine brings nothing of the
+first: its own key, its own address, its own images. By hand, once each:
+
+| Where | What |
+|---|---|
+| the machine | the runbook's needs above, and `wireguard-tools`; a checkout of this repository; `sudo tools/ci-jobvm.sh install` |
+| the machine | its key: `sudo sh -c 'install -d -m 700 /etc/wireguard && wg genkey > /etc/wireguard/wgci.key && chmod 600 /etc/wireguard/wgci.key'`; the public key the hub needs: `sudo wg pubkey < /etc/wireguard/wgci.key` |
+| the hub | that public key as the peer for the machine's own address — `wg set wgci peer <public key> allowed-ips 10.99.2.3/32` — and the same peer in `/etc/wireguard/wgci.conf`, or it is gone at the hub's next boot |
+| the machine | `sudo CI_JOBVM_WG_ADDR=10.99.2.3 tools/ci-jobvm.sh net-pin` (once) and `… net-up` (per boot, by hand), then `net-status`: a handshake, one route, the hub's address |
+| the machine | the credential the factory will use: it runs as root, and root has no `gh` login of its own — `run` refuses with `no registration credential` until `CI_JOBVM_GH_TOKEN` or `CI_JOBVM_GH_TOKEN_FILE` names one. The login of that machine's user, in a root-only file: `gh auth token` piped into `sudo -n sh -c 'umask 077; cat > /etc/ci-jobvm/gh-token'`, then `CI_JOBVM_GH_TOKEN_FILE=/etc/ci-jobvm/gh-token`; or a token minted for one repository. A token is never an argument: an argument is every user's to read in `ps` |
+| the hub | no firewall change for a new peer: the rules are per interface (`wgci` out to `eth0` only, replies only, nothing into the hub itself) and masquerade the whole `10.99.2.0/24` |
+
+Nothing of it sits in the tool's defaults: the address and the key's path are
+read from the environment (`CI_JOBVM_WG_ADDR`, `CI_JOBVM_WG_KEY`), and
+`net-up` refuses an address that is not an IPv4 address before it makes
+anything. `--self-test` (as root) runs `net-up` through stand-ins for `ip`,
+`wg` and `curl` and reads back what it would have done. Two machines are two
+factories with one exit address, the hub's; the GitHub budget behind them is
+still the account's one (a host's `gh` budget guard counts what runs on that
+host — nothing counts it where no guard is installed). A lane's label still
+names one session, so a job still lands only on the machine whose factory
+started it. One factory per machine at a time, by hand.
+
 ## 5. Measurements (ai-legion, i9-10900KF, 2026-12-05)
 
 | | |
@@ -467,6 +497,29 @@ exports to the job.
 | second project, `tollgate-s3-rs` (its first image, standalone: 1.1 GiB, build 10 min incl. `cargo-deny` + `cargo-audit`) | 5 jobs (fmt, clippy, test, deny, audit), one VM each, 11–69 s job time, 30–88 s VM lifetime; all five in ~5 min, one at a time, cold caches; afterwards 0 layers / 0 VMs / 0 runners |
 | the session label (2026-12-06): `run --repo Amperstrand/tollgate-s3-rs --jobs 1 --idle-timeout 30`, nothing dispatched | the factory printed `session label: ci-5c5cad04 — dispatch the lane workflow with input lane=ci-5c5cad04` before the first VM; GitHub listed the run's job-VM runners `online` with exactly `[self-hosted, Linux, X64, ci-jobvm, ci-5c5cad04]`, every VM of the run alike; six VMs came and went at the 30 s idle timeout (wall 32 s each), no job ran; after `kill -TERM` of the factory: 0 VMs, 0 layers, 0 job-VM runners |
 | third project, `cdk-walletd` (layer on the core: two musl targets, `musl-tools`, the aarch64 cross gcc and binutils, `gh`, `cargo-deny` compiled; 2026-12-06) | 0.24 GiB, build 4 min 21 s at 4 vCPU / 3072 MB; `image verify` PASS after the build and again by hand; no job of this project has run yet |
+
+### The second machine (ai-legion-small, 16 threads, 2026-12-07)
+
+Brought up by hand from a fresh checkout, the hub's peer added the same
+evening (section 4). Everything the first machine does, from nothing:
+
+| | |
+|---|---|
+| base image | downloaded and verified against the pinned SHA-512 in 74 s, through the tunnel |
+| core image | 4 min 33 s, 394 packages; `image verify` PASS |
+| project layers on the core: `tollgate-s3-rs` / `cdk-walletd` | 0.13 GiB in 4 min 16 s / 0.25 GiB in 4 min; verify PASS each |
+| dry run at the default limit (9 GiB: a third of 27 GiB available) | PASS: 2048 MiB written, the host saw 2060 MiB |
+| factory `run --repo Amperstrand/tollgate-s3-rs --jobs 1`, default limit | `about 1409 MiB is known … and the limit of 9216 MiB holds it`; job `audit (VM)`: layer 100 MiB, VM wall 84 s, Succeeded; the mount at its most 100 of 9216 MiB; the run's other four jobs cancelled by hand |
+| factory `run --repo Amperstrand/cdk-walletd --jobs 5`, default limit | `about 1750 MiB is known … holds it`; deny 404 MiB (VM wall 165 s), targets 14 MiB (36 s), build x86_64 993 MiB (167 s), mipsel 1747 MiB (261 s), aarch64 992 MiB (185 s); the mount at its most 1825 of 9216 MiB; exit 0, nothing left behind |
+| the registry afterwards | one runner per job, removed with its VM: both repositories show only the two old, offline `legion-vm` registrations of the removed fleet, untouched |
+
+The layers are the first machine's rows within a few MiB (1750 → 1747 for
+the heaviest cdk-walletd job, 101 → 100 for the audit job) on different
+hardware: the rows in `tools/ci-jobvm-need.tsv` are not one host's accident.
+The three cdk-walletd build jobs still end at `upload-artifact` (the
+account's storage quota — the repositories' own). The runs were 47926697410
+and 47927487870; with the account's three-day retention their pages are gone
+three days later — these lines and the factory logs are the record.
 
 ## 6. The egress allowlist
 
