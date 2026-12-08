@@ -20,3 +20,4 @@
 # profile	MiB	job	run id	date
 cdk-walletd	1750	build (mipsel-unknown-linux-musl, mipsel_24kc, mipsel-linux-muslsf-gcc, true)	47834310873	2026-12-07
 tollgate-s3-rs	1409	test (VM)	47831509057	2026-12-07
+micronuts	1568	firmware build (ephemeral VM)	48076820637	2026-12-08
