@@ -18,7 +18,7 @@ tpl=$here/cmdline.template
 # defaults (QEMU constants — safe to have here)
 MANIFEST=${MANIFEST:?set MANIFEST (workspace wifi-env.sh)}
 NPUB=${NPUB:?set NPUB (workspace wifi-env.sh)}
-gateway=10.0.2.2
+gateway=${GATEWAY:-10.0.2.2}
 # NTP for dead-RTC machines: public pools by default; a LAN router (if
 # set in the workspace env) goes first — never in the repo template
 ntp_servers="pool.ntp.org,time.cloudflare.com"
@@ -77,6 +77,50 @@ case "$variant" in
 		extra="bb.d=bboot:m1"
 		server=$gateway:8443
 		;;
+	universal)
+		# the anything-card UKI: no manifest AND no d-tag — the wrapper
+		# derives the pointer tag from the RUNNING arch (x86_64 here;
+		# the Pi initrds map to pi:32/pi:64). One medium, every machine.
+		consoles="console=ttyS0,115200"
+		extra=""
+		server=$gateway:8443
+		;;
+	stall)
+		# watchdog-hang fixture: boots via the stall-proxy (10.0.2.2:8453)
+		# which serves the manifest then FREEZES mid-chunk — bbootd hangs
+		# without writing ready/failed, and bb.watchdog-sec must fire.
+		# bb.noremote keeps the wrapper silent (no announcer -> zero
+		# relay contact; the watchdog arms before the noremote gate).
+		consoles="console=ttyS0,115200"
+		extra="bb.noremote=1 bb.watchdog-sec=60"
+		server=$gateway:8453
+		;;
+	rescue)
+		# rescue medium (two-stick design, recovery report §4): PINNED
+		# manifest — never chases the pointer event, so a poisoned or
+		# missing pointer cannot brick the rescue path. Wifi + announcer
+		# off (wired-only boot, minimal dependency surface). The wrapper
+		# prints a serial banner so tests prove which medium booted.
+		consoles="console=ttyS0,115200"
+		extra="bb.rescue=1 bb.nowifi=1"
+		server=$gateway:8443
+		;;
+	rescue-local)
+		# OFFLINE rescue (rescue-v2): boot=klhrescue mounts the static
+		# rootfs.erofs from the stick's own ESP — no network, no bboot,
+		# no unlock. The line carries NO bb.* identity/relay/manifest
+		# parameters at all; bb.nowifi/bb.rescue only short-circuit the
+		# wifi premount script so nothing waits for radios or NICs.
+		# random.trust_cpu: a no-NIC no-input machine can starve the CRNG
+		# and wedge every entropy consumer (found live: boots hung at
+		# tmpfiles with zero crng lines). Rescue host keys are per-boot
+		# by design — trust RDRAND and boot.
+		# Rendered directly (not from the template) to keep it that way.
+		line="boot=klhrescue root=/dev/nbd0 console=ttyS0,115200 bb.rescue=1 bb.nowifi=1 random.trust_cpu=on"
+		printf '%s\n' "$line" > "$out"
+		echo "rendered $variant -> $out"
+		exit 0
+		;;
 	hwsafe)
 		# hw console + the remote-unlock wrapper DISABLED: identical to
 		# the long-proven pre-wrapper boot path (the wrapper stalls chunk
@@ -104,10 +148,16 @@ line=$(sed -e "s|@CONSOLES@|$consoles|" \
 	-e "s|@RELAYS@|wss://$server|" \
 	-e "s|@SERVERS@|${srv_list:-https://$server}|" \
 	-e "s|@NTP@|$ntp_servers|" "$tpl")
-if [ "$variant" = pointer ]; then
+if [ "$variant" = pointer ] || [ "$variant" = universal ]; then
 	line=$(printf '%s' "$line" | sed 's|bb.manifest=[^ ]* ||')
 fi
 line=$(echo "$line" | tr -s ' ' | sed 's| $||')
+
+# ops-time extras (bb.debug=<collector-ip> etc.) come from the
+# environment — never baked into the repo template
+if [ -n "${CMDLINE_EXTRA:-}" ]; then
+	line="$line $CMDLINE_EXTRA"
+fi
 
 # no placeholder may survive
 if echo "$line" | grep -q '@[A-Z]*@'; then

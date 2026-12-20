@@ -19,12 +19,19 @@ fi
 # boot counter and eventually falls back to the known-good entry.
 WATCHDOG_SEC=0
 REBOOT_ON_FAIL=0
+RESCUE=0
 for x in $(cat /proc/cmdline 2>/dev/null); do
 	case "$x" in
 		bb.reboot-on-fail=1) REBOOT_ON_FAIL=1 ;;
 		bb.watchdog-sec=*) WATCHDOG_SEC="${x#bb.watchdog-sec=}" ;;
+		bb.rescue=1) RESCUE=1 ;;
 	esac
 done
+if [ "$RESCUE" = 1 ]; then
+	# serial-identifiable: the e2e rescue stages grep for this line to
+	# prove WHICH medium booted (the rescue stick, not the primary)
+	echo "bboot-wifi: RESCUE MEDIUM — pinned manifest, wifi/announcer off" > /dev/console 2>&1
+fi
 if [ "$REBOOT_ON_FAIL" = 1 ]; then
 	# watch for bbootd's failure marker and reboot when it appears
 	(
@@ -39,11 +46,14 @@ if [ "$REBOOT_ON_FAIL" = 1 ]; then
 fi
 
 if [ "$WATCHDOG_SEC" -gt 0 ] 2>/dev/null; then
+	# BB_RUN_DIR is a test hook (AGENTS #31 pattern): unit.sh exercises
+	# the loop with a tmpdir and a mocked reboot instead of a VM hang
+	BB_RUN_DIR=${BB_RUN_DIR:-/run/bboot}
 	(
 		i=0
 		while [ $i -lt "$WATCHDOG_SEC" ]; do
-			[ -e /run/bboot/ready ] && exit 0
-			[ -e /run/bboot/failed ] && exit 0
+			[ -e "$BB_RUN_DIR/ready" ] && exit 0
+			[ -e "$BB_RUN_DIR/failed" ] && exit 0
 			sleep 1
 			i=$((i + 1))
 		done
@@ -56,9 +66,12 @@ fi
 : > /run/bboot.remote-done
 
 case " $(cat /proc/cmdline 2>/dev/null) " in
-*" bb.noremote=1 "*|*" bb.nowifi=1 "*)
+*" bb.noremote=1 "*|*" bb.nowifi=1 "*|*" bb.rescue=1 "*)
 	# bb.nowifi disables the whole wifi/remote machinery, this reader
-	# included — the nowifi stage caught it running anyway
+	# included — the nowifi stage caught it running anyway. bb.rescue
+	# implies the same: the rescue medium minimizes its dependency
+	# surface (wired-only, no announcer) and must never hang waiting
+	# for wifi or relays.
 	exec /sbin/bbootd.real "$@" ;;
 esac
 
@@ -129,4 +142,23 @@ fi
 ) &
 
 exec >/run/bboot.out 2>&1
-BBOOT_CONSOLE=stdout exec /sbin/bbootd.real "$@"
+
+# --- universal-card arch tag: when the cmdline pins no manifest and no
+# d-tag, derive the pointer tag from the RUNNING arch so one unpinned
+# card boots every board generation on its NATIVE userland:
+# Pi 1/2/Zero (armv6l/armv7l) chase pi:32, Pi 4/5 (aarch64) chase pi:64.
+# The owner publishes both pointers under one npub. bbootd takes the
+# synthesized cmdline via its -cmdline flag (never touches /proc).
+CM=$(cat /proc/cmdline 2>/dev/null)
+case "$CM" in
+*bb.manifest=*|*bb.d=*)
+	BBOOT_CONSOLE=stdout exec /sbin/bbootd.real "$@"
+	;;
+esac
+case "$(uname -m)" in
+armv6l|armv7l) TAG=pi:32 ;;
+aarch64)       TAG=pi:64 ;;
+x86_64)        TAG=x86_64 ;;
+*)             TAG=bboot:default ;;
+esac
+BBOOT_CONSOLE=stdout exec /sbin/bbootd.real "$@" -cmdline "$CM bb.d=$TAG"

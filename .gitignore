@@ -26,3 +26,7 @@ __pycache__/
 wifi-creds
 wifi-env
 test-host
+
+# labgrid coordinator rig-state snapshots — machine-generated, never source
+places.yaml
+resources.yaml

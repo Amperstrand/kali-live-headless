@@ -579,3 +579,39 @@ Collaborators with write: `c03rad0r`, `felixfelix-bot`. No license by choice
 norm; revisit if outside contributors appear). Cross-repo lane state lives in
 `~/src/ops/workspace-state.md` — keep the kali-live-headless section current
 when the lane changes state.
+
+47. **`dd of=/dev/sdX` is one enumeration swap from disaster** (2026-11-15,
+   the Legion remote flash): the machine's own 953G Windows NVMe sat one
+   letter from the stick while we streamed a raw image over ssh. ALL stick
+   flashes go through `tools/seedling-wifi/safe-flash.sh` now — usb transport
+   + removable flag + ≤33GB ceiling + image-fits + nothing-mounted +
+   never-the-live-root, each bypassed only by `--force` WITH a typed
+   device-name confirmation. It also installs stable aliases
+   (`/dev/klh-stick-<serial4>` via udev) so we stop typing bare sdX names
+   entirely. Related: the same session proved a remotely-written FAT can be
+   left dirty (the "would change RO state" mount warning) and the firmware
+   then fails to boot the stick — flash from the laptop with mtools on the
+   UNMOUNTED device, or fsck.vfat the partition after any in-machine edit.
+   **Corollary (same day):** the remote side gets the same discipline —
+   `remote-safe-flash.sh` (image on stdin) hard-blacklists nvme*/mmcblk*/
+   loop*/dm-*/md*/sr*, requires POSITIVE USB-tree resolution (a bare sdX
+   name proves nothing across enumerations), the ≤33GB ceiling, and the
+   live-root/mounted checks. All sticks — local or remote — go through
+   these two tools, never a raw dd again.
+48. **Every new network interface is a new attack surface** (found
+   2026-11-15, the FIPS proof): starting FIPS with `policy: open` silently
+   created fips0 and made every [::] listener reachable from mesh peers.
+   The laptop's SSH had password auth enabled BY DEFAULT — any mesh peer
+   could have attempted passwords. UFW's default-DROP saved us (by policy,
+   not by design), but the `ALLOW IN Anywhere` rules (53317, etc.) would
+   have covered fips0 too. The pattern: BEFORE starting any service that
+   creates an interface (FIPS, VPN, container networks):
+   1. Run `tools/seedling-wifi/security-audit.sh baseline`
+   2. Verify `PasswordAuthentication no` in sshd
+   3. Verify UFW has a DENY rule for the new interface
+   4. Start the service with the hardened config (NEVER policy: open)
+   5. Run `security-audit.sh check` — review the diff
+   FIPS specifically: `policy: open` + `rendezvous.nostr.enabled: true`
+   = GLOBALLY reachable (public relay adverts + NAT hole-punching).
+   The hardened template is `tools/seedling-wifi/fips-hardened.yaml`.
+   Standing UFW rules now deny fips0/tun0 ingress by default.
