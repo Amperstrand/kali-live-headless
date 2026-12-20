@@ -31,10 +31,14 @@ check_device() {
 	nvme*|mmcblk*|loop*|zd*|dm-*|md*|sr*|hd[a-z]*)
 		deny "$NAME — never a usb stick, never writable" ;;
 	esac
-	# positive USB proof that works even in the initramfs (no lsblk)
-	case "$REAL" in
+	# positive USB proof that works even in the initramfs (no lsblk):
+	# resolve the sysfs device tree — the /dev path itself never contains
+	# "usb", so matching it there could never pass (found by the landing
+	# review, 2026-12-20; the remote-safe-flash.sh pattern).
+	USBPATH=$(readlink -f "/sys/block/$NAME/device" 2>/dev/null)
+	case "$USBPATH" in
 	*/usb[0-9]*) : ;;
-	*) deny "$NAME device path has no USB node: $REAL" ;;
+	*) deny "$NAME does not resolve into a USB tree (${USBPATH:-unresolved}) — not provably a stick" ;;
 	esac
 	# never anything mounted (initramfs-safe mount check)
 	if grep -q "^$(basename "$REAL")" /proc/mounts 2>/dev/null; then

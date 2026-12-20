@@ -549,7 +549,7 @@ norm; revisit if outside contributors appear). Cross-repo lane state lives in
 `~/src/ops/workspace-state.md` — keep the kali-live-headless section current
 when the lane changes state.
 
-45. **`dd of=/dev/sdX` is one enumeration swap from disaster** (2026-11-15,
+47. **`dd of=/dev/sdX` is one enumeration swap from disaster** (2026-11-15,
    the Legion remote flash): the machine's own 953G Windows NVMe sat one
    letter from the stick while we streamed a raw image over ssh. ALL stick
    flashes go through `tools/seedling-wifi/safe-flash.sh` now — usb transport
@@ -567,7 +567,7 @@ when the lane changes state.
    name proves nothing across enumerations), the ≤33GB ceiling, and the
    live-root/mounted checks. All sticks — local or remote — go through
    these two tools, never a raw dd again.
-46. **Every new network interface is a new attack surface** (found
+48. **Every new network interface is a new attack surface** (found
    2026-11-15, the FIPS proof): starting FIPS with `policy: open` silently
    created fips0 and made every [::] listener reachable from mesh peers.
    The laptop's SSH had password auth enabled BY DEFAULT — any mesh peer

@@ -22,6 +22,8 @@ navigating the 30+ docs that accreted around it.
 - [`usb-media.md`](usb-media.md) — probing, classifying, quarantining (and the one-byte DataTraveler case); the medium matrix
 - [`reproducible-builds.md`](reproducible-builds.md) — what reproducibility means here; the apt-cache postmortem
 - [`remote-build.md`](remote-build.md) — building on a remote host
+- [`pi-appliance.md`](pi-appliance.md) — the Pi appliance card quickstart: one FAT32 partition, every Pi (1 or 2) plus any x86 UEFI box
+- [`pi-modes.md`](pi-modes.md) — the "make it work now for function X" playbook: a mode is a streamed rootfs selected by cmdline
 
 ## VM hosting & the runner fleet
 - [`ci-campaign-accounting.md`](ci-campaign-accounting.md) — what the hosted-CI reduction bought, measured
@@ -31,12 +33,17 @@ navigating the 30+ docs that accreted around it.
 - [`vm-deploy.md`](vm-deploy.md), [`vmhost-first-guest-bringup.md`](vmhost-first-guest-bringup.md) — deploying guests
 - [`vm-store-ntfs-research.md`](vm-store-ntfs-research.md), [`vm-store-hw-validation.md`](vm-store-hw-validation.md) — the NTFS store
 - [`vmhost-base-os-research.md`](vmhost-base-os-research.md) — why Kali-live and not Proxmox/CoreOS/NixOS
+- [`sub-units.md`](sub-units.md) — KVM VMs orchestrated by signed nostr events, reachable via FIPS; the self-assembly chain
+- [`vm-deployment-plan.md`](vm-deployment-plan.md) — the complete VM sub-units deployment plan
 
 ## Identity & network
 - [`wireguard-m1-enrollment.md`](wireguard-m1-enrollment.md) — mesh enrollment
 - [`fips-optionality-and-rescue-channel.md`](fips-optionality-and-rescue-channel.md), [`rescue-channel.md`](rescue-channel.md) — FIPS + rescue
 - [`klhconfig-design.md`](klhconfig-design.md) — the config partition contract
 - [`x280-test-host.md`](x280-test-host.md) — a stick as its own test host (measured)
+- [`fleet-security.md`](fleet-security.md) — the fleet security model: F1–F10 findings, keys, blabgrid BIP-340 auth, the pinned fleet CA, key rotation
+- [`fleet-strategy.md`](fleet-strategy.md) — the strategy interview answers + research synthesis (2026-11-15)
+- [`trust-anchor-analysis.md`](trust-anchor-analysis.md) — why pin the CA (the v8→v11 trust-model history)
 
 ## Seedling lane (the Wi-Fi UKI stick that streams its rootfs)
 - [`seedling-wifi-boot.md`](seedling-wifi-boot.md) — the Wi-Fi UKI stick: architecture, overlay, e2e proof
