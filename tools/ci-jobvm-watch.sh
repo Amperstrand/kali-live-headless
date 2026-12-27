@@ -232,6 +232,19 @@ is_factory_pid() {
         { prev = $0 }
         END { exit !(run && repo && kind) }'
 }
+is_watcher_pid() {
+    # $1 = a pid: status 0 when that process is a ci-jobvm-watch
+    [ -n "${1:-}" ] || return 1
+    cmdline_of "$1" | awk '$0 ~ /(^|\/)ci-jobvm-watch[.]sh$/ { ok = 1; exit } END { exit ok ? 0 : 1 }'
+}
+watcher_state() {
+    # $1 = the pid a file names: "dead", "alive" (a ci-jobvm-watch, running)
+    # or "other" — running, but not a watcher: a recycled pid. A signal goes
+    # to "alive" only: the watcher runs as root, and a pid file in /run
+    # outlives its watcher.
+    kill -0 "$1" 2>/dev/null || { printf 'dead'; return 0; }
+    is_watcher_pid "$1" && printf 'alive' || printf 'other'
+}
 # $1 = repository, $2 = kind: the lock and the log of that (repository, kind)
 lock_of() { printf '%s/%s.%s.lock' "$STATE_DIR" "${1//\//-}" "$2"; }
 log_of() { printf '%s/factory-%s.%s.log' "$LOG_DIR" "${1//\//-}" "$2"; }
@@ -498,7 +511,8 @@ poll_repo() {
     return 0
 }
 
-watcher_alive() { local pid; pid=$(head -n 1 "$PID_FILE" 2>/dev/null) || return 1; [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; }
+# "alive" only for a process that is a ci-jobvm-watch: a stale pid file may name a live process that is not one
+watcher_alive() { local pid; pid=$(head -n 1 "$PID_FILE" 2>/dev/null) || return 1; [ -n "$pid" ] && [ "$(watcher_state "$pid")" = alive ]; }
 
 on_term() {
     # The factories this watcher started are torn down by their own teardown:
@@ -517,7 +531,10 @@ on_term() {
     for key in $STARTED; do
         r=${key%/*}; k=${key#*/}
         fpid=$(head -n 1 "$(lock_of "$r" "$k").pid" 2>/dev/null) || fpid=
-        [ -n "$fpid" ] && kill -0 "$fpid" 2>/dev/null && kill -TERM "$fpid" || true
+        # only a pid that still is the factory for that (repository, kind):
+        # the file beside the lock outlives a factory that exited, and the
+        # pid may be another process's by now
+        if [ -n "$fpid" ] && is_factory_pid "$fpid" "$r" "$k"; then kill -TERM "$fpid" || true; fi
     done
     for _ in $(seq 1 90); do
         alive=
@@ -570,7 +587,8 @@ cmd_watch() {
 
 cmd_status() {
     local r why pid
-    if pid=$(head -n 1 "$PID_FILE" 2>/dev/null) && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    pid=$(head -n 1 "$PID_FILE" 2>/dev/null) || pid=
+    if [ -n "$pid" ] && [ "$(watcher_state "$pid")" = alive ]; then
         log "watcher: running — pid $pid, since $(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//')"
     else
         log "watcher: not running${pid:+ (a stale pid file names $pid)}"
@@ -590,16 +608,24 @@ cmd_status() {
 
 cmd_stop() {
     need_root
-    local pid left
-    if ! pid=$(head -n 1 "$PID_FILE" 2>/dev/null) || [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
-        log "watcher: not running"
-        rm -f "$PID_FILE"
-    else
-        log "stopping the watcher (pid $pid): it tears down the factories it started"
-        kill -TERM "$pid"
-        for _ in $(seq 1 120); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
-        kill -0 "$pid" 2>/dev/null && die "the watcher (pid $pid) is still running after 120 s"
-    fi
+    local pid left state
+    pid=$(head -n 1 "$PID_FILE" 2>/dev/null) || pid=
+    state=dead; [ -n "$pid" ] && state=$(watcher_state "$pid")
+    case "$state" in
+        alive)
+            log "stopping the watcher (pid $pid): it tears down the factories it started"
+            kill -TERM "$pid"
+            for _ in $(seq 1 120); do [ "$(watcher_state "$pid")" = alive ] || break; sleep 1; done
+            [ "$(watcher_state "$pid")" = alive ] && die "the watcher (pid $pid) is still running after 120 s"
+            rm -f "$PID_FILE"     # its own stop removes it; one that died on the way may not have
+            ;;
+        other)
+            # the pid was recycled: never a signal — as root — on a file's word alone
+            log "watcher: not running — the pid file names $pid, which is not a ci-jobvm-watch ($(cat "$PROC_DIR/$pid/comm" 2>/dev/null || printf 'an unknown process')): nothing was signalled; the stale pid file is removed"
+            rm -f "$PID_FILE"
+            ;;
+        *) log "watcher: not running${pid:+ (a stale pid file names $pid)}"; rm -f "$PID_FILE" ;;
+    esac
     # What is left of this machine's factories — the watcher's own, or by hand.
     left=$(pgrep -af 'ci-jobvm\.sh run ' || true)
     if [ -n "$left" ]; then
@@ -705,6 +731,18 @@ cmd_self_test() {
     stop_standin "$a" "$child"; wait "$a" 2>/dev/null || true; sleep 0.2      # a waited-for process that was signalled returns 128+signal: not a failure here
     echo "$$" > "$STATE_DIR/Amperstrand-x.rust.lock.pid"
     [ -z "$(our_factory_pids)" ] || die "self-test: a stale pid file made this shell one of our factories"
+    # A pid file is not an identity: stop and on_term — as root — signal a pid
+    # only when the process still is what the file says (a stale file in /run
+    # may name a live process that is not a watcher or a factory).
+    is_watcher_pid "$$" || die "self-test: this ci-jobvm-watch is not read back as one"
+    [ "$(watcher_state "$$")" = alive ] || die "self-test: a running watcher is not 'alive' ($(watcher_state "$$"))"
+    sleep 300 & s=$!; standins="$standins $s"; sleep 0.2
+    is_watcher_pid "$s" && die "self-test: a sleep is read back as a watcher"
+    [ "$(watcher_state "$s")" = other ] || die "self-test: a live process that is not a watcher is not 'other' ($(watcher_state "$s"))"
+    kill "$s"; wait "$s" 2>/dev/null || true
+    [ "$(watcher_state "$s")" = dead ] || die "self-test: a process that is gone is not 'dead'"
+    [ "$(watcher_state '')" = dead ] || die "self-test: no pid is not 'dead'"
+    echo "ci-jobvm-watch: self-test: a pid file is not an identity — a signal goes only to a process that still is the watcher, or the factory of that (repository, kind); another live process is 'other' and is never signalled"
     trap - EXIT
     echo "ci-jobvm-watch: self-test: a factory is ours only when its process says so — our own, for another kind, is not one started by hand; a subshell of ours is ours; one started by hand blocks every kind of its repository; a stale pid file names nothing"
     # GitHub's rate limit: the pause must reach the loop. The look runs in a
