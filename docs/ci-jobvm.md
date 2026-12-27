@@ -521,6 +521,54 @@ real task, 2026-12-27: section 5, "A development session with imports".
 would use, a look around in it. The copy takes no review with it. Nothing of
 a job's isolation is given up.
 
+### A licensed input: the Oracle kit
+
+Amperstrand's JavaCard virtual card farm runs Oracle's Java Card
+Development Kit 26.1 simulator inside a job VM: a 32-bit x86 `jcsl` with a
+bundled 32-bit OpenSSL 3.5.8, a 64-bit pcsc-lite IFD handler, and three
+client jars (socketprovider, amservice, Configurator), served through a
+private pcscd. The kit is proprietary, under the Oracle licence the owner
+accepted per host (2026-12-27; `Amperstrand/amperstrand-ops`,
+`reports/javacard-farm/kit.json`). It is never downloaded, committed or
+baked by anything in this repository. What the repository builds around it
+is `tools/ci-jobvm-profiles/javacard.sh`: the runtime the kit needs from the
+allowlisted hosts — `libc6:i386` (the simulator's one i386 need; its
+OpenSSL is its own), a headless OpenJDK 25, `pcscd`, `libpcsclite-dev` and
+the Python pysatochip names — and, from GitHub, GlobalPlatformPro v25.10.20
+at one digest. Its hook bakes in `/usr/local/bin/javacard-kit-check`: at
+boot, `JAVACARD_KIT=DIR` names the kit and the check hashes its eight
+entries (the six files and the two archives of `kit.json`) — every one
+present and equal: `javacard kit: ok <path>`, exit 0; anything else: every
+reason, exit 1; with `JAVACARD_KIT_REQUIRED=1` and no kit: exit 1. Nothing
+of a kit that fails is to be used. `test/javacard-hook/` runs the check
+against temporary directories, under dash and under bash.
+
+**Why `--import` does not fit.** An import is one regular file of at most
+4 MiB, sent after the boot into the runner's home, for a session's
+credentials, and it is a `shell` option: a job VM gets none. The kit is a
+directory: the simulator archive alone is 8,041,021 bytes (7.7 MiB), and
+the kit as staged on ai-legion is 30 MiB with its archives. And nothing of
+it belongs in an image, which every session of a profile boots.
+
+**The proposal: `--licensed NAME=DIR`.** A host directory attached to the
+VM read-only, as an import sends a file — after the boot, never on the seed
+disc, never in the image — with the VM's layer on the run's bounded tmpfs,
+as an import puts it. `NAME` would set `JAVACARD_KIT` for the session's
+command, and the start-up script would run the check before it. Local mode
+first: a by-hand session, the kit staged by sha256 on that host as
+`kit.json`'s rule says, attached for the life of the VM. A job VM would
+have it only when the broker lends it (section 10): a licensed place, held
+for the VM's life as a board's is, to a job that asks by label. Not built.
+Which mechanism carries the directory — virtiofs, 9p, or a read-only image
+made on the run's tmpfs — is the first thing to prove; none has been tried
+on the cloud kernel.
+
+**It is the owner's decision.** The licence names the hosts it was accepted
+for, and `kit.json`'s rule already allows a kit "imported into a VM after
+boot or attached read-only". Whether a job VM — untrusted code — may see
+the kit at all, and on which host, is not this tool's to answer; until it
+is answered, the kit reaches a VM in no way built here.
+
 ## 4. The hub end
 
 One WireGuard interface on the hub, separate in keys, port and subnet from
@@ -968,6 +1016,16 @@ registration, deny-by-default egress with a log.
   wall), driven through a pseudo-terminal by a script — not typed into by
   hand. A host that gives up midway was never run: the VM is then ended by
   the tool, a path `--self-test` reads from the source.
+- A licensed input — a host directory attached read-only after the boot
+  (`--licensed`, section 3, "A licensed input: the Oracle kit") — is a
+  proposal, not built: the kit reaches a VM in no way yet, and the
+  `javacard` image has not been built, so its packages are known from the
+  suite's index, not from a boot. `javacard-kit-check` has never seen the
+  real kit inside a VM (its digests are `kit.json`'s, read back from the
+  staged kit on ai-legion; its tests run it on temporary directories). The
+  kit's bundled OpenSSL (`libcrypto.so.3`, `libssl.so.3`, `legacy.so`) and
+  the CAPs beside it are not in `kit.json`'s list, so the check does not
+  cover them. What a javacard job writes is unmeasured.
 
 ## 10. Hardware through labgrid (design — not built, not verified on hardware)
 
