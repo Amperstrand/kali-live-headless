@@ -714,11 +714,23 @@ runners reference, "Accessible domains by function"):
 | job logs, summaries, artifacts, caches | `productionresultssa*.blob.core.windows.net` — see below |
 | Debian packages | `deb.debian.org` |
 | Rust: rustup, toolchains, crates | `rustup.rs`, `static.rust-lang.org`, `crates.io` |
+| Python packages: the index and the files | `pypi.org`, `files.pythonhosted.org` — see below |
 
 GitHub documents `*.blob.core.windows.net` for logs and artifacts: every
 storage account in Azure. The list names the one account family seen on the
 wire instead. Two jobs uploaded to two different accounts (`…ssa10`,
 `…ssa32`), so the family — not a single account — is the right size.
+
+**PyPI** (the owner's decision of 2026-12-27). Two suffixes: the simple index
+and the file host; either alone is useless. What it adds to what a job VM can
+do is the class `github.com` already has: a host where untrusted code fetches
+what another untrusted account published, which the code of a pull request can
+already do from GitHub, and no way to publish: an upload needs a token, and a
+job VM holds none unless a session imports one (D-39). The rule that goes with
+the entry: an image installs from PyPI by hash only (`pip install
+--require-hashes`), because an unpinned install makes an image irreproducible.
+The first use is pysatochip, the reference client of the Satochip and SeedKeeper
+applets, which Debian does not package.
 
 **A missing entry is visible, never silent.** The first real job succeeded
 but its logs were never stored: the runner's upload to the results storage

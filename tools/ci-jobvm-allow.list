@@ -29,4 +29,13 @@ rustup.rs
 static.rust-lang.org
 crates.io
 
-# JavaScript/Python/ESP hosts are NOT listed by default: add them per project.
+# Python packages: the simple index and the file host (owner decision,
+# 2026-12-27: "pypi goes on allowlist"). What it adds is the class github.com
+# already has: a host where untrusted code fetches what another untrusted
+# account published, and no way to publish. An image installs from it by hash
+# only (`pip install --require-hashes`); an unpinned install is not
+# reproducible. docs/ci-jobvm.md, section 6.
+pypi.org
+files.pythonhosted.org
+
+# JavaScript/ESP hosts are NOT listed by default: add them per project.
