@@ -206,6 +206,32 @@ org_refusal() {
 }
 kind_ok() { has_word "$KINDS" "$1"; }
 has_word() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
+# Where a process's command line and parent are read: /proc, or a directory
+# written by hand for the self-test (CI_JOBVM_PROC_DIR, as ci-jobvm.sh's
+# KLH_* fixture hooks).
+PROC_DIR=${CI_JOBVM_PROC_DIR:-/proc}
+cmdline_of() { # $1 = a pid: its command line, one word per line
+    tr '\0' '\n' < "$PROC_DIR/$1/cmdline" 2>/dev/null
+}
+ppid_of() { # $1 = a pid: its parent's pid, or nothing
+    # /proc/<pid>/stat is "pid (comm) state ppid …" and comm may hold spaces
+    # and parentheses: what follows the LAST ") " is state, then the parent.
+    sed -E 's/^.*\) [A-Za-z] +//' "$PROC_DIR/$1/stat" 2>/dev/null | awk 'NR == 1 && $1 ~ /^[0-9]+$/ { print $1 }'
+}
+is_factory_pid() {
+    # $1 = a pid, $2 = a repository, $3 = a kind: status 0 when that process
+    # is a factory for exactly that (repository, kind) — read from its own
+    # command line, never from a pid file alone. A pid is recycled: a file
+    # that outlived its factory must not make the watcher take another
+    # process for its own, or signal it at stop.
+    [ -n "${1:-}" ] || return 1
+    cmdline_of "$1" | awk -v r="$2" -v k="$3" '
+        prev ~ /(^|\/)ci-jobvm[.]sh$/ && $0 == "run" { run = 1 }
+        prev == "--repo" && $0 == r { repo = 1 }
+        prev == "--kind" && $0 == k { kind = 1 }
+        { prev = $0 }
+        END { exit !(run && repo && kind) }'
+}
 # $1 = repository, $2 = kind: the lock and the log of that (repository, kind)
 lock_of() { printf '%s/%s.%s.lock' "$STATE_DIR" "${1//\//-}" "$2"; }
 log_of() { printf '%s/factory-%s.%s.log' "$LOG_DIR" "${1//\//-}" "$2"; }
@@ -218,18 +244,44 @@ load_kinds() {
 }
 vm_count() { ps -eo user,comm --no-headers 2>/dev/null | awk -v u="$VM_USER" '$1 == u && $2 ~ /^qemu-system/' | wc -l; }
 our_factory_pids() {
-    # The pids of the factories this watcher (or an earlier one) started —
-    # the pids they wrote beside their locks — and of their flock holders,
-    # their parents. Everything else that runs ci-jobvm.sh run is by hand.
-    local f pid
-    for f in "$STATE_DIR"/*.lock.pid; do
-        [ -r "$f" ] || continue
-        pid=$(head -n 1 "$f" 2>/dev/null) || continue
-        case "$pid" in ''|*[!0-9]*) continue ;; esac
-        printf '%s\n' "$pid"
-        ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' '
+    # The pids of the factories this watcher (or an earlier one) started — the
+    # pids they wrote beside their locks — and of the flock holders that wait
+    # for them, their parents. Only a pid that reads back, from the process
+    # itself, as a factory for that (repository, kind) is listed: a pid is
+    # recycled. One per line.
+    local r k pid p
+    for r in "${REPOS[@]}"; do
+        for k in $KINDS; do
+            pid=$(head -n 1 "$(lock_of "$r" "$k").pid" 2>/dev/null) || continue
+            case "$pid" in ''|*[!0-9]*) continue ;; esac
+            is_factory_pid "$pid" "$r" "$k" || continue
+            printf '%s\n' "$pid"
+            # its flock holder, the process that waits for it — never init,
+            # which adopts a factory whose holder is gone and is nobody's
+            p=$(ppid_of "$pid") || p=
+            case "$p" in ''|0|1) ;; *) printf '%s\n' "$p" ;; esac
+        done
     done
     return 0
+}
+pid_is_ours() {
+    # $1 = a pid, $2 = our pids as words (" " the pids " ", space-separated).
+    # Status 0 when it is one of them or descends from one: a shell a factory
+    # forks shares its command line, and pgrep lists it beside the factory.
+    # has_word compares words — the list must be space-separated, not the
+    # lines our_factory_pids prints (2026-12-27: it was handed the lines, so
+    # no pid ever matched, and the watcher's own factory for one kind was
+    # taken for one started by hand: a repository's second kind waited for
+    # the first kind's factory to exit — the starvation one-factory-per-kind
+    # exists to prevent). The walk stops at init: everything descends from it.
+    local p=$1 up=0
+    while [ "$up" -lt 8 ]; do
+        case "$p" in ''|0|1) return 1 ;; esac
+        has_word "$2" "$p" && return 0
+        p=$(ppid_of "$p") || return 1
+        up=$((up + 1))
+    done
+    return 1
 }
 
 need_root() { [ "$(id -u)" = 0 ] || die "needs root — the factory does (KVM, netns, tmpfs), and this starts it"; }
@@ -320,9 +372,10 @@ factory_busy() {
         printf 'a factory for the kind %s holds the lock (pid %s)' "$2" "$pid"
         return 0
     fi
-    ours=$(our_factory_pids)
+    # our pids as WORDS (pid_is_ours reads them with has_word)
+    ours=" $(our_factory_pids | tr '\n' ' ')"
     for p in $(pgrep -f -- "ci-jobvm\.sh run .*--repo $1( |\$)" || true); do
-        has_word "$ours" "$p" && continue
+        pid_is_ours "$p" "$ours" && continue
         printf 'a factory started by hand is running for this repository (pid %s)' "$p"
         return 0
     done
@@ -573,6 +626,70 @@ cmd_self_test() {
     { ! org_allowed torvalds/linux && case "$out" in *torvalds/linux*"$ORGS_FILE"*OpenTollGate*Amperstrand*) ;; *) false ;; esac; } \
         || die "self-test: a repository outside the list was not refused naming it and the list ($out)"
     echo "ci-jobvm-watch: self-test: a repository outside tools/ci-jobvm-orgs.txt is refused naming itself and the list; a listed organisation passes in either case"
+    # Our own factory, for another kind, is not "one started by hand": the
+    # pid list is read as words, and a pid is ours only when the process
+    # itself says it is a factory for that (repository, kind) — or descends
+    # from one, as a forked subshell does. Stand-ins are sleeps with a
+    # factory's command line; the text lives in this script, never in this
+    # shell's own command line, so nothing here matches the pattern. No real
+    # factory, no root, no network.
+    local a b child cb why
+    standins=''      # NOT local: the EXIT trap reads it, and a function's locals are gone by then
+    standin() {
+        # $1 = seconds; then the words that follow ci-jobvm.sh on a factory's
+        # command line. A process whose command line is `bash -c … <words>`
+        # with one child sharing it (a `read` subshell of a pipeline — a fork
+        # that execs nothing, as a factory's forked subshells exec nothing).
+        # The words live in this script, never in this shell's own command
+        # line, so nothing here matches the watcher's pattern by accident.
+        bash -c 'sleep "$0" | read -t "$0"' "$@" &
+    }
+    stop_standin() { # each stand-in, with the sleep its pipeline holds
+        local s kids
+        for s in "$@"; do
+            read -r -a kids < <(pgrep -P "$s" -x sleep || true) || true
+            kill "$s" ${kids[@]+"${kids[@]}"} 2>/dev/null || true
+        done
+    }
+    mkdir -p "$tmp/state"; STATE_DIR=$tmp/state REPOS=(Amperstrand/x)
+    standin 61 ci-jobvm.sh run --repo Amperstrand/x --jobs 1 --kind rust --idle-timeout 600
+    a=$!; standins="$standins $a"
+    trap '[ -z "$standins" ] || stop_standin $standins' EXIT
+    sleep 0.3      # the fork is not there the instant the parent is
+    child=$(pgrep -P "$a" -f -- 'ci-jobvm[.]sh run ' | head -n 1 || true); standins="$standins $child $(pgrep -P "$a" -x sleep || true)"
+    [ -n "$child" ] || die "self-test: the stand-in factory forked no subshell"
+    echo "$a" > "$STATE_DIR/Amperstrand-x.rust.lock.pid"
+    is_factory_pid "$a" Amperstrand/x rust || die "self-test: a factory for (Amperstrand/x, rust) is not read back as one"
+    is_factory_pid "$child" Amperstrand/x rust || die "self-test: a subshell of a factory is not read back as a factory"
+    is_factory_pid "$a" Amperstrand/x python && die "self-test: a factory is read back as one of another kind"
+    is_factory_pid "$a" Amperstrand/y rust && die "self-test: a factory is read back as one of another repository"
+    is_factory_pid "$$" Amperstrand/x rust && die "self-test: this shell is read back as a factory"
+    is_factory_pid '' Amperstrand/x rust && die "self-test: no pid is read back as a factory"
+    [ "$(ppid_of "$a")" = "$$" ] || die "self-test: ppid_of does not read a process's parent (got '$(ppid_of "$a")', want $$)"
+    out=$(our_factory_pids)
+    printf '%s\n' "$out" | grep -qx "$a" && printf '%s\n' "$out" | grep -qx "$$" || die "self-test: our pids do not hold the factory and its parent ($out)"
+    pid_is_ours "$child" " $a $$ " || die "self-test: a subshell of our factory is not ours"
+    pid_is_ours "$child" " 999 $a $$ " || die "self-test: our pids as words do not hold a factory that is a whole word in them"
+    pid_is_ours "$child" " 9$a " && die "self-test: a pid matched inside a longer number (has_word without its word boundaries)"
+    if why=$(factory_busy Amperstrand/x python); then die "self-test: our own factory for rust was taken for one started by hand — python would have waited for it ($why)"; fi
+    if why=$(factory_busy Amperstrand/x rust); then die "self-test: our own factory is taken for one started by hand ($why)"; fi
+    # one for the same repository started by hand — no pid of ours beside a
+    # lock, and not a child of ours: started from a shell of its own, as an
+    # operator's is (the subshell that starts it is gone by the time we look)
+    ( standin 63 ci-jobvm.sh run --repo Amperstrand/x --jobs 1 --kind python ) &
+    sleep 0.5
+    b=$(pgrep -f -- 'ci-jobvm[.]sh run .*--kind python' | head -n 1 || true); [ -n "$b" ] || die "self-test: the by-hand stand-in did not start"
+    cb=$(pgrep -P "$b" -f -- 'ci-jobvm[.]sh run ' | head -n 1 || true); standins="$standins $b $cb $(pgrep -P "$b" -x sleep || true)"
+    why=$(factory_busy Amperstrand/x rust) || die "self-test: a factory started by hand for the repository does not block the kind rust"
+    case "$why" in *"pid $b"*|*"pid $cb"*) ;; *) die "self-test: the by-hand reason does not name the factory ($why)" ;; esac
+    why=$(factory_busy Amperstrand/x go) || die "self-test: a factory started by hand for the repository does not block the kind go"
+    stop_standin "$b" "$cb"; sleep 0.2
+    # a stale pid file never makes a live process ours: the factory gone, a file naming this shell
+    stop_standin "$a" "$child"; wait "$a" 2>/dev/null || true; sleep 0.2      # a waited-for process that was signalled returns 128+signal: not a failure here
+    echo "$$" > "$STATE_DIR/Amperstrand-x.rust.lock.pid"
+    [ -z "$(our_factory_pids)" ] || die "self-test: a stale pid file made this shell one of our factories"
+    trap - EXIT
+    echo "ci-jobvm-watch: self-test: a factory is ours only when its process says so — our own, for another kind, is not one started by hand; a subshell of ours is ours; one started by hand blocks every kind of its repository; a stale pid file names nothing"
     rm -rf "$tmp"
     echo "ci-jobvm-watch: self-test: the kinds read from the table; a lock and a log per (repository, kind); a job is ours with ci-jobvm and exactly one kind — counted by kind; no kind, or two, is odd and said; a hosted job is nothing"
     echo "ci-jobvm-watch: self-test finished"
