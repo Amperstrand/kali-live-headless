@@ -38,8 +38,9 @@
 #      the repository started by hand (one that holds none of this watcher's
 #      locks). At most --max-vm job VMs run on the host at once: beyond that
 #      a tick defers (the jobs wait in GitHub's queue) — two factories of
-#      different kinds may run side by side, within that cap. Every decision
-#      is logged.
+#      different kinds may run side by side, within that cap. A factory
+#      counts from the moment it is started: its VM takes seconds to appear
+#      in ps. Every decision is logged.
 #
 # It fails closed. Without a registration credential it says so and exits. An
 # API error is logged and the repository is left alone until the next tick —
@@ -407,6 +408,30 @@ factory_busy() {
     done
     return 1
 }
+factory_count() {
+    # The factories on this host — ours, or started by hand — one per
+    # factory, counted from the moment they exist: a factory's VM takes
+    # seconds to appear in ps (two repositories deciding within seconds of
+    # each other ran three VMs at once, 2026-12-27; a tick's own starts were
+    # counted after that, a factory started one tick earlier was not). The
+    # run processes are `ci-jobvm.sh run`; a factory's subshells share its
+    # command line, and so does the flock holder that started it, so the
+    # count is of those whose parent is none of them.
+    local -a pids=() roots=()
+    local p
+    mapfile -t pids < <(pgrep -f -- 'ci-jobvm\.sh run ' 2>/dev/null || true)
+    for p in "${pids[@]}"; do
+        has_word " ${pids[*]-} " "$(ppid_of "$p")" || roots+=("$p")
+    done
+    printf '%s\n' "${#roots[@]}"
+}
+cap_basis() {
+    # What --max-vm is held against: the larger of the job VMs in ps and the
+    # factories that will have one.
+    local v f
+    v=$(vm_count) f=$(factory_count)
+    [ "$v" -ge "$f" ] && printf '%s' "$v" || printf '%s' "$f"
+}
 
 start_factory() {
     # $1 = repo, $2 = kind, $3 = jobs. Detached: its own session, no terminal,
@@ -485,10 +510,11 @@ poll_repo() {
     printf '%s\n' "$sorted" | awk -F'\t' '$1 == "odd" { print "  " $3 }' | while IFS= read -r l; do
         [ -n "$l" ] && log "$r: a queued job names ci-jobvm but no one kind this host knows ($(printf '%s' "$KINDS" | tr ' ' ',')) — not started for; its labels: $l"
     done
-    # the VMs on the host now, plus the factories this tick has already started
-    # (their VMs are not in ps for a few seconds: two repositories decided
-    # within seconds of each other ran three VMs at once, 2026-12-27)
-    running=$(( $(vm_count) + ${TICK_STARTED:-0} ))
+    # what --max-vm is held against: the VMs on the host now, and the
+    # factories that will have one — their VMs are not in ps for seconds
+    # (the count is read again for each repository: what an earlier
+    # repository of this tick started is in it)
+    running=$(cap_basis)
     while IFS=$'\t' read -r k count names; do
         [ -n "$k" ] && [ "$k" != odd ] || continue
         log "$r: $count queued job(s) ask for the kind $k — $names"
@@ -497,7 +523,7 @@ poll_repo() {
             continue
         fi
         if [ "$running" -ge "$MAX_VM" ]; then
-            log "$r: deferring the factory for the kind $k — $running job VM(s) running on this host, at most $MAX_VM (--max-vm); the jobs wait in GitHub's queue"
+            log "$r: deferring the factory for the kind $k — $running job VM(s) running or starting on this host, at most $MAX_VM (--max-vm); the jobs wait in GitHub's queue"
             continue
         fi
         if [ "$count" -gt "$MAX_JOBS" ]; then
@@ -506,7 +532,6 @@ poll_repo() {
         fi
         start_factory "$r" "$k" "$count"
         running=$((running + 1))
-        TICK_STARTED=$(( ${TICK_STARTED:-0} + 1 ))
     done <<< "$sorted"
     return 0
 }
@@ -575,7 +600,6 @@ cmd_watch() {
     local r
     while :; do
         RATE_PAUSED=
-        TICK_STARTED=0
         for r in "${REPOS[@]}"; do
             poll_repo "$r" || { log "$r: the tick failed — nothing started"; continue; }
         done
@@ -695,12 +719,15 @@ cmd_self_test() {
         done
     }
     mkdir -p "$tmp/state"; STATE_DIR=$tmp/state REPOS=(Amperstrand/x)
+    n0=$(factory_count)     # what is on this host already (a real factory may be: the counts below are relative to it)
     standin 61 ci-jobvm.sh run --repo Amperstrand/x --jobs 1 --kind rust --idle-timeout 600
     a=$!; standins="$standins $a"
     trap '[ -z "$standins" ] || stop_standin $standins' EXIT
     sleep 0.3      # the fork is not there the instant the parent is
     child=$(pgrep -P "$a" -f -- 'ci-jobvm[.]sh run ' | head -n 1 || true); standins="$standins $child $(pgrep -P "$a" -x sleep || true)"
     [ -n "$child" ] || die "self-test: the stand-in factory forked no subshell"
+    # one factory, though two processes carry its command line (the holder and the factory, or a factory and its subshell)
+    [ "$(factory_count)" = $((n0 + 1)) ] || die "self-test: a factory whose subshell shares its command line counts as $(factory_count), want $((n0 + 1))"
     echo "$a" > "$STATE_DIR/Amperstrand-x.rust.lock.pid"
     is_factory_pid "$a" Amperstrand/x rust || die "self-test: a factory for (Amperstrand/x, rust) is not read back as one"
     is_factory_pid "$child" Amperstrand/x rust || die "self-test: a subshell of a factory is not read back as a factory"
@@ -723,12 +750,16 @@ cmd_self_test() {
     sleep 0.5
     b=$(pgrep -f -- 'ci-jobvm[.]sh run .*--kind python' | head -n 1 || true); [ -n "$b" ] || die "self-test: the by-hand stand-in did not start"
     cb=$(pgrep -P "$b" -f -- 'ci-jobvm[.]sh run ' | head -n 1 || true); standins="$standins $b $cb $(pgrep -P "$b" -x sleep || true)"
+    [ "$(factory_count)" = $((n0 + 2)) ] || die "self-test: two factories on the host count as $(factory_count), want $((n0 + 2))"
     why=$(factory_busy Amperstrand/x rust) || die "self-test: a factory started by hand for the repository does not block the kind rust"
     case "$why" in *"pid $b"*|*"pid $cb"*) ;; *) die "self-test: the by-hand reason does not name the factory ($why)" ;; esac
     why=$(factory_busy Amperstrand/x go) || die "self-test: a factory started by hand for the repository does not block the kind go"
     stop_standin "$b" "$cb"; sleep 0.2
+    [ "$(factory_count)" = $((n0 + 1)) ] || die "self-test: a factory that is gone still counts ($(factory_count), want $((n0 + 1)))"
     # a stale pid file never makes a live process ours: the factory gone, a file naming this shell
     stop_standin "$a" "$child"; wait "$a" 2>/dev/null || true; sleep 0.2      # a waited-for process that was signalled returns 128+signal: not a failure here
+    [ "$(factory_count)" = "$n0" ] || die "self-test: with the stand-ins gone the count is $(factory_count), want $n0"
+    echo "ci-jobvm-watch: self-test: a factory counts toward --max-vm from the moment it exists — one per factory, whatever processes share its command line, gone when it is"
     echo "$$" > "$STATE_DIR/Amperstrand-x.rust.lock.pid"
     [ -z "$(our_factory_pids)" ] || die "self-test: a stale pid file made this shell one of our factories"
     # A pid file is not an identity: stop and on_term — as root — signal a pid
