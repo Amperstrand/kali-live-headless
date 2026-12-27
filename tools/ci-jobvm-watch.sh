@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 # ci-jobvm-watch.sh — the just-in-time watcher: polls GitHub for queued jobs
-# that name this machine's standing label, and starts one ci-jobvm factory per
-# repository for them — one VM per job, as ever.
+# that ask for a ci-jobvm VM of a KIND, and starts one factory per repository
+# per kind for them — one VM per job, as ever.
+#
+# Labels name the KIND of VM a job needs, never a machine (owner decision
+# 2026-12-27). A workflow writes
+#     runs-on: [self-hosted, ci-jobvm, rust]        (python, go, ...)
+# and this watcher, seeing such a job queued, starts `ci-jobvm.sh run --kind
+# rust` for its repository: the kind picks the image and is registered on the
+# runner beside the session label. No workflow names a machine. The machine
+# may still carry its own label (--standing-label) for debugging.
 #
 # Owner decision 2026-12-27 (Amperstrand/ops state/decisions.tsv): on an
 # always-on private CI machine the factory is no longer started by hand. This
@@ -17,15 +25,21 @@
 # Every --interval seconds, for each --repo:
 #   1. list the repository's workflow runs that are queued or in progress,
 #      and each such run's queued jobs, with their labels (gh api);
-#   2. count the queued jobs whose labels include the standing label;
-#   3. if that count is over 0 and no factory is running for the repository,
-#      start ONE, detached:
-#         ci-jobvm.sh run --repo R --jobs <count> --standing-label L
+#   2. a job is ours when its labels include ci-jobvm AND exactly one kind
+#      this host knows (tools/ci-jobvm-kinds.tsv); count those, by kind;
+#   3. for each kind with jobs and no factory running for (repository, kind),
+#      start ONE, detached — one factory per repository PER KIND, so jobs of
+#      different kinds in one repository never starve each other:
+#         ci-jobvm.sh run --repo R --jobs <count> --kind K [--standing-label L]
 #                        --idle-timeout S --max-lifetime S
-#      and never a second while one runs. "Running" is a lock the factory
-#      itself holds (flock, for its whole life — a watcher that dies and
-#      comes back finds it) or a `ci-jobvm.sh run` process for the repository
-#      started by hand. Every decision is logged.
+#      and never a second for the same (repository, kind) while one runs.
+#      "Running" is a lock the factory itself holds (flock, for its whole
+#      life — a watcher that dies and comes back finds it) or a factory for
+#      the repository started by hand (one that holds none of this watcher's
+#      locks). At most --max-vm job VMs run on the host at once: beyond that
+#      a tick defers (the jobs wait in GitHub's queue) — two factories of
+#      different kinds may run side by side, within that cap. Every decision
+#      is logged.
 #
 # It fails closed. Without a registration credential it says so and exits. An
 # API error is logged and the repository is left alone until the next tick —
@@ -38,18 +52,20 @@
 # Usage:
 #   tools/ci-jobvm-watch.sh [--repo OWNER/NAME]... [--standing-label L]
 #                    [--interval S] [--idle-timeout S] [--max-lifetime S]
-#                    [--max-jobs N] [--scratch-dir DIR --scratch-gb N
-#                    [--disk-gb N]] [--once] [--dry-run]
+#                    [--max-jobs N] [--max-vm N]
+#                    [--scratch-dir DIR --scratch-gb N [--disk-gb N]]
+#                    [--once] [--dry-run]
 #   tools/ci-jobvm-watch.sh status
 #   tools/ci-jobvm-watch.sh stop
-#
+#   tools/ci-jobvm-watch.sh --self-test   no root, no network: the kinds, the
+#                   sort of queued jobs by kind, the locks' and logs' names#
 #   --repo          a private repository of ours (repeatable); default:
 #                   Amperstrand/ops
-#   --standing-label  the machine's runner label — the one the factory
-#                   registers every VM with, and the one a job names:
-#                   runs-on: [self-hosted, Linux, X64, hp-tg01]. Required:
-#                   a watcher without one starts nothing. Same rule as
-#                   ci-jobvm.sh --standing-label, checked here first.
+#   --standing-label  optional: the machine's own runner label, registered on
+#                   every VM beside the kind, for debugging — a job can ask
+#                   for the machine, but no workflow has to. Same rule as
+#                   ci-jobvm.sh --standing-label. The watcher keys on kinds,
+#                   never on this.
 #   --interval      seconds between polls (default 15). Two REST calls per
 #                   repository per poll, plus one per run queued or in
 #                   progress (at most --max-runs): the budget is the
@@ -59,6 +75,9 @@
 #                   first, the whole run ends at the second)
 #   --max-jobs      the most jobs one factory is started for (default 10)
 #   --max-runs      the most runs looked into per poll (default 10)
+#   --max-vm        the most job VMs this host runs for the watcher at once
+#                   (default 2): each takes its VM memory (--mem, 4 GB), and
+#                   factories of different kinds may run side by side
 #   --scratch-dir DIR, --scratch-gb N, --disk-gb N   passed to every factory
 #                   the watcher starts, as they are: the job VMs' layers on a
 #                   capped scratch on a disk instead of the RAM mount (for jobs
@@ -74,6 +93,9 @@
 #   stop            SIGTERM the watcher; it tears down the factories it
 #                   started (the factory's own teardown: VM, layer, runner)
 #                   and waits for them, then exits
+#
+#   tools/ci-jobvm-kinds.tsv (beside this script) names the kinds and the
+#   profile whose image serves each; ci-jobvm.sh --kind does the same by hand.
 #
 # Environment (as ci-jobvm.sh): CI_JOBVM_GH_TOKEN_FILE (or _GH_TOKEN) is the
 # registration credential — read from the file and handed to each gh call in
@@ -107,7 +129,10 @@ LOG_DIR=${CI_JOBVM_WATCH_LOGS:-$STORE/logs/watch}
 CI_JOBVM=${CI_JOBVM:-$HERE/ci-jobvm.sh}
 PID_FILE=$STATE_DIR/watch.pid
 MAX_RUNS=10
+MAX_VM=2
 RATE_PAUSE=60
+KINDS_TSV=$HERE/ci-jobvm-kinds.tsv
+KINDS=
 
 REPOS=()
 STANDING_LABEL=
@@ -124,8 +149,9 @@ CMD=${1:-}
 TOK=
 API_ERR=$STATE_DIR/last-api-error
 RATE_PAUSED=
-declare -A FACTORY_PID=()   # per repository: the lock holder this watcher started (flock's pid)
-STARTED=                    # the repositories this watcher started a factory for, still to be torn down at stop
+declare -A FACTORY_PID=()   # per "repository/kind": the lock holder this watcher started (flock's pid)
+STARTED=                    # the "repository/kind" this watcher started a factory for, still to be torn down at stop
+VM_USER=${CI_JOBVM_VM_USER:-ci-jobvm}
 
 standing_label_ok() {
     # The same rule as ci-jobvm.sh's, so a watcher never names a machine the
@@ -148,8 +174,33 @@ standing_label_ok() {
 }
 
 repo_ok() { [[ $1 =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; }
-lock_of() { printf '%s/%s.lock' "$STATE_DIR" "${1//\//-}"; }
-log_of() { printf '%s/factory-%s.log' "$LOG_DIR" "${1//\//-}"; }
+kind_ok() { has_word "$KINDS" "$1"; }
+has_word() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
+# $1 = repository, $2 = kind: the lock and the log of that (repository, kind)
+lock_of() { printf '%s/%s.%s.lock' "$STATE_DIR" "${1//\//-}" "$2"; }
+log_of() { printf '%s/factory-%s.%s.log' "$LOG_DIR" "${1//\//-}" "$2"; }
+load_kinds() {
+    # The kinds this host knows, from the table beside this script — the
+    # factory's own. None: the watcher starts nothing and says why.
+    KINDS=$(awk -F'\t' '!/^[[:space:]]*#/ && NF >= 2 { print $1 }' "$KINDS_TSV" 2>/dev/null | tr '\n' ' ')
+    [ -n "$KINDS" ] || die "no kinds in $KINDS_TSV — the watcher would start nothing; it is the factory's own table (tools/ci-jobvm-kinds.tsv)"
+    KINDS=${KINDS% }
+}
+vm_count() { ps -eo user,comm --no-headers 2>/dev/null | awk -v u="$VM_USER" '$1 == u && $2 ~ /^qemu-system/' | wc -l; }
+our_factory_pids() {
+    # The pids of the factories this watcher (or an earlier one) started —
+    # the pids they wrote beside their locks — and of their flock holders,
+    # their parents. Everything else that runs ci-jobvm.sh run is by hand.
+    local f pid
+    for f in "$STATE_DIR"/*.lock.pid; do
+        [ -r "$f" ] || continue
+        pid=$(head -n 1 "$f" 2>/dev/null) || continue
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        printf '%s\n' "$pid"
+        ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' '
+    done
+    return 0
+}
 
 need_root() { [ "$(id -u)" = 0 ] || die "needs root — the factory does (KVM, netns, tmpfs), and this starts it"; }
 need_cmds() { local c; for c in "$@"; do command -v "$c" >/dev/null 2>&1 || { printf 'ci-jobvm-watch: needs %s\n' "$c" >&2; exit 3; }; done; }
@@ -198,108 +249,149 @@ api_error() {
 }
 
 queued_jobs() {
-    # $1 = repo. Prints the queued jobs whose labels include the standing
-    # label — one per line: run id, job id, job name, run name. Every call is
-    # checked: one that fails makes the whole look fail (status 1), and the
-    # caller leaves the repository alone — nothing is decided on part of the
-    # picture.
-    local r=$1 runs more id run jobs jid name labels x found seen=0
+    # $1 = repo. Prints every queued job of the repository — one per line:
+    # run id, job id, job name, run name, labels (comma-joined) — and the
+    # caller sorts them by kind. Every call is checked: one that fails makes
+    # the whole look fail (status 1), and the caller leaves the repository
+    # alone — nothing is decided on part of the picture.
+    local r=$1 runs more id jobs jid name labels seen=0
     runs=$(gh_api "repos/$r/actions/runs?status=queued&per_page=100" '.workflow_runs[] | [.id, .name] | @tsv' 2>"$API_ERR") || { api_error "$r" "runs?status=queued"; return 1; }
     more=$(gh_api "repos/$r/actions/runs?status=in_progress&per_page=100" '.workflow_runs[] | [.id, .name] | @tsv' 2>"$API_ERR") || { api_error "$r" "runs?status=in_progress"; return 1; }
     [ -z "$more" ] || runs+="${runs:+$'\n'}$more"
-    while IFS=$'\t' read -r id run || [ -n "$id" ]; do
+    while IFS=$'\t' read -r id _run || [ -n "$id" ]; do
         [ -n "$id" ] || continue
         seen=$((seen + 1))
         if [ "$seen" -gt "$MAX_RUNS" ]; then
             log "note: more than $MAX_RUNS runs queued or in progress for $r — the first $MAX_RUNS were looked into this tick"
             break
         fi
-        jobs=$(gh_api "repos/$r/actions/runs/$id/jobs?per_page=100" '.jobs[] | select(.status == "queued") | [.id, .name, (.labels | join(","))] | @tsv' 2>"$API_ERR") || { api_error "$r" "runs/$id/jobs"; return 1; }
-        while IFS=$'\t' read -r jid name labels || [ -n "$jid" ]; do
+        jobs=$(gh_api "repos/$r/actions/runs/$id/jobs?per_page=100" '.jobs[] | select(.status == "queued") | [.id, .name, (.labels | join(",")), .run_id] | @tsv' 2>"$API_ERR") || { api_error "$r" "runs/$id/jobs"; return 1; }
+        while IFS=$'\t' read -r jid name labels _rid || [ -n "$jid" ]; do
             [ -n "$jid" ] || continue
-            found=
-            IFS=, read -r -a l <<< "$labels"
-            for x in "${l[@]}"; do [ "$x" = "$STANDING_LABEL" ] && found=1; done
-            [ -n "$found" ] || continue
-            printf '%s\t%s\t%s\t%s\n' "$id" "$jid" "$name" "$run"
+            printf '%s\t%s\t%s\t%s\n' "$id" "$jid" "$name" "$labels"
         done <<< "$jobs"
     done <<< "$runs"
 }
 
 factory_busy() {
-    # $1 = repo. Status 0 and a reason if a factory is running for it: the
-    # lock (held by the factory itself, through flock, for its whole life) or
-    # a `ci-jobvm.sh run` process for the repository that holds no lock —
-    # started by hand. The pattern is matched against the factory's own
-    # command line; this watcher's never contains "ci-jobvm.sh run ".
-    local lock pid
+    # $1 = repo, $2 = kind. Status 0 and a reason if a factory is running for
+    # that (repository, kind): the lock — held by the factory itself, through
+    # flock, for its whole life — or a factory for the repository started by
+    # hand (one that holds none of this watcher's locks). The watcher's own
+    # factories for OTHER kinds of the same repository are not "busy" for
+    # this one: one factory per repository per kind, and they must not starve
+    # each other. The pattern is matched against the factory's own command
+    # line; this watcher's never contains "ci-jobvm.sh run ".
+    local lock pid ours p
     mkdir -p "$STATE_DIR"
-    lock=$(lock_of "$1")
+    lock=$(lock_of "$1" "$2")
     if [ -e "$lock" ] && ! flock -n "$lock" true 2>/dev/null; then
         pid=$(head -n 1 "$lock.pid" 2>/dev/null || printf '?')
-        printf 'a factory holds the lock (pid %s)' "$pid"
+        printf 'a factory for the kind %s holds the lock (pid %s)' "$2" "$pid"
         return 0
     fi
-    pid=$(pgrep -f -- "ci-jobvm\.sh run .*--repo $1( |\$)" | head -n 1) || true
-    if [ -n "$pid" ]; then
-        printf 'a factory started by hand is running (pid %s)' "$pid"
+    ours=$(our_factory_pids)
+    for p in $(pgrep -f -- "ci-jobvm\.sh run .*--repo $1( |\$)" || true); do
+        has_word "$ours" "$p" && continue
+        printf 'a factory started by hand is running for this repository (pid %s)' "$p"
         return 0
-    fi
+    done
     return 1
 }
 
 start_factory() {
-    # $1 = repo, $2 = jobs. Detached: its own session, no terminal, its
-    # output appended to the repository's factory log; flock holds the lock
-    # for the factory's whole life, so it is found after this watcher dies.
-    # The factory's own teardown (and ci-jobvm.sh's EXIT trap) does the rest.
-    local r=$1 n=$2 lock plog holder pass=()
-    lock=$(lock_of "$r")
-    plog=$(log_of "$r")
+    # $1 = repo, $2 = kind, $3 = jobs. Detached: its own session, no terminal,
+    # its output appended to the (repository, kind)'s factory log; flock holds
+    # the lock for the factory's whole life, so it is found after this watcher
+    # dies. The factory's own teardown (and ci-jobvm.sh's EXIT trap) does the
+    # rest.
+    local r=$1 k=$2 n=$3 key=$1/$2 lock plog holder pass=()
+    lock=$(lock_of "$r" "$k")
+    plog=$(log_of "$r" "$k")
     # the scratch, as given (ci-jobvm.sh validates and makes it)
     [ -z "$SCRATCH_DIR$SCRATCH_GB" ] || pass=(--scratch-dir "$SCRATCH_DIR" --scratch-gb "$SCRATCH_GB")
     [ -z "$DISK_GB" ] || pass+=(--disk-gb "$DISK_GB")
     mkdir -p "$LOG_DIR" "$STATE_DIR"
     if [ -n "$DRY_RUN" ]; then
-        log "dry run: would start a factory for $r — jobs $n, --standing-label $STANDING_LABEL, --idle-timeout $IDLE_TIMEOUT, --max-lifetime $MAX_LIFETIME${pass:+ (${pass[*]})}, log $plog"
+        log "dry run: would start a factory for $r, kind $k — jobs $n, ${STANDING_LABEL:+--standing-label $STANDING_LABEL, }--idle-timeout $IDLE_TIMEOUT, --max-lifetime $MAX_LIFETIME${pass:+ (${pass[*]})}, log $plog"
         return 0
     fi
     rm -f "$lock.pid"
     setsid nohup flock -n "$lock" sh -c 'echo $$ > "$1.pid"; shift; exec "$@"' _ "$lock" \
-        bash "$CI_JOBVM" run --repo "$r" --jobs "$n" --standing-label "$STANDING_LABEL" \
+        bash "$CI_JOBVM" run --repo "$r" --jobs "$n" --kind "$k" ${STANDING_LABEL:+--standing-label "$STANDING_LABEL"} \
             --idle-timeout "$IDLE_TIMEOUT" --max-lifetime "$MAX_LIFETIME" ${pass[@]+"${pass[@]}"} >> "$plog" 2>&1 < /dev/null &
     holder=$!
-    FACTORY_PID[$r]=$holder
-    STARTED="${STARTED:+$STARTED }$r"
-    log "started a factory for $r — jobs $n, --standing-label $STANDING_LABEL, --idle-timeout $IDLE_TIMEOUT, --max-lifetime $MAX_LIFETIME${pass:+ (${pass[*]})}; lock holder pid $holder; factory log $plog"
+    FACTORY_PID[$key]=$holder
+    STARTED="${STARTED:+$STARTED }$key"
+    log "started a factory for $r, kind $k — jobs $n${STANDING_LABEL:+, --standing-label $STANDING_LABEL}, --idle-timeout $IDLE_TIMEOUT, --max-lifetime $MAX_LIFETIME${pass:+ (${pass[*]})}; lock holder pid $holder; factory log $plog"
     sleep 2
     if ! kill -0 "$holder" 2>/dev/null; then
         log "note: the lock holder for $r is gone 2 s after starting — the factory exited at once; its log says why: $(tail -n 2 "$plog" 2>/dev/null | tr '\n' ' ')"
     fi
 }
 
+sort_jobs() {
+    # $1 = repo, $2 = the queued jobs (one per line: run id, job id, job name,
+    # labels). Prints, per line, "kind<TAB>count<TAB>the jobs" for every kind
+    # the jobs name — ours are those with ci-jobvm and exactly one known kind
+    # — and sets ODD to what was left out and why (jobs that name ci-jobvm
+    # with no kind this host knows, or two kinds: never started for, always
+    # said).
+    local k nk kind labels
+    printf '%s\n' "$2" | while IFS=$'\t' read -r _rid jid name labels_raw; do
+        [ -n "$jid" ] || continue
+        labels=$(printf '%s' "$labels_raw" | tr ',' ' ')      # GitHub joins a job's labels with commas
+        has_word "$labels" ci-jobvm || continue
+        kind=; nk=0
+        for k in $KINDS; do has_word "$labels" "$k" && { kind=$k; nk=$((nk + 1)); }; done
+        if [ "$nk" != 1 ]; then
+            printf 'ci-jobvm-nokind\t%s\t%s\n' "$jid" "$name"
+            continue
+        fi
+        printf '%s\t%s\t%s\n' "$kind" "$jid" "$name"
+    done | awk -F'\t' '
+        $1 == "ci-jobvm-nokind" { odd = (odd ? odd "; " : "") $3 " (job " $2 ")"; next }
+        { n[$1]++; j[$1] = (j[$1] ? j[$1] "; " : "") $3 " (job " $2 ")" }
+        END { for (k in n) printf "%s\t%d\t%s\n", k, n[k], j[k]; if (odd) printf "odd\t0\t%s\n", odd }'
+}
+
 poll_repo() {
-    # $1 = repo. One tick for one repository: look, decide, log.
-    local r=$1 jobs n why
+    # $1 = repo. One tick for one repository: look, sort by kind, decide, log.
+    local r=$1 jobs n why k count names running
     if ! jobs=$(queued_jobs "$r"); then
         log "$r: left alone this tick (an API call failed)"
         return 0
     fi
     n=$(printf '%s' "$jobs" | grep -c . || true)
     if [ "$n" = 0 ]; then
-        log "$r: no queued job names $STANDING_LABEL — nothing to start"
+        log "$r: no job queued — nothing to start"
         return 0
     fi
-    log "$r: $n queued job(s) name $STANDING_LABEL — $(printf '%s\n' "$jobs" | awk -F'\t' '{printf "%s%s (run %s, job %s)", sep, $3, $1, $2; sep="; "}')"
-    if why=$(factory_busy "$r"); then
-        log "$r: not starting a second factory — $why"
-        return 0
-    fi
-    if [ "$n" -gt "$MAX_JOBS" ]; then
-        log "$r: capping $n jobs at --max-jobs $MAX_JOBS for this factory; the next tick decides again"
-        n=$MAX_JOBS
-    fi
-    start_factory "$r" "$n"
+    # the jobs that are ours, by kind, and those that name ci-jobvm but no kind (or two)
+    sorted=$(sort_jobs "$r" "$jobs")
+    printf '%s\n' "$sorted" | awk -F'\t' '$1 == "odd" { print "  " $3 }' | while IFS= read -r l; do
+        [ -n "$l" ] && log "$r: a queued job names ci-jobvm but no one kind this host knows ($(printf '%s' "$KINDS" | tr ' ' ',')) — not started for; its labels: $l"
+    done
+    running=$(vm_count)
+    while IFS=$'\t' read -r k count names; do
+        [ -n "$k" ] && [ "$k" != odd ] || continue
+        log "$r: $count queued job(s) ask for the kind $k — $names"
+        if why=$(factory_busy "$r" "$k"); then
+            log "$r: not starting a second factory for the kind $k — $why"
+            continue
+        fi
+        if [ "$running" -ge "$MAX_VM" ]; then
+            log "$r: deferring the factory for the kind $k — $running job VM(s) running on this host, at most $MAX_VM (--max-vm); the jobs wait in GitHub's queue"
+            continue
+        fi
+        if [ "$count" -gt "$MAX_JOBS" ]; then
+            log "$r: capping $count jobs at --max-jobs $MAX_JOBS for this factory; the next tick decides again"
+            count=$MAX_JOBS
+        fi
+        start_factory "$r" "$k" "$count"
+        running=$((running + 1))
+    done <<< "$sorted"
+    return 0
 }
 
 watcher_alive() { local pid; pid=$(head -n 1 "$PID_FILE" 2>/dev/null) || return 1; [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; }
@@ -317,20 +409,21 @@ on_term() {
     # SIGTERM path is ci-jobvm.sh's own teardown (VM, layer, runner,
     # deregister); when it exits, flock exits and the lock is free — after
     # the teardown, not before it. Waited for on the holder, with a bound.
-    local r fpid holder alive
-    for r in $STARTED; do
-        fpid=$(head -n 1 "$(lock_of "$r").pid" 2>/dev/null) || fpid=
+    local key r k fpid holder alive
+    for key in $STARTED; do
+        r=${key%/*}; k=${key#*/}
+        fpid=$(head -n 1 "$(lock_of "$r" "$k").pid" 2>/dev/null) || fpid=
         [ -n "$fpid" ] && kill -0 "$fpid" 2>/dev/null && kill -TERM "$fpid" || true
     done
     for _ in $(seq 1 90); do
         alive=
-        for r in $STARTED; do holder=${FACTORY_PID[$r]:-}; [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null && alive=1; done
+        for key in $STARTED; do holder=${FACTORY_PID[$key]:-}; [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null && alive=1; done
         [ -n "$alive" ] || break
         sleep 1
     done
-    for r in $STARTED; do
-        holder=${FACTORY_PID[$r]:-}
-        [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null && log "the factory for $r (lock holder $holder) is still running after 90 s — its log says why: $(log_of "$r")"
+    for key in $STARTED; do
+        holder=${FACTORY_PID[$key]:-}
+        [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null && log "the factory for $key (lock holder $holder) is still running after 90 s — its log says why: $(log_of "${key%/*}" "${key#*/}")"
     done
     rm -f "$PID_FILE"
     log "watcher stopped"
@@ -341,7 +434,8 @@ cmd_watch() {
     need_root
     need_cmds gh flock pgrep setsid nohup ip date
     [ -r "$CI_JOBVM" ] || die "no ci-jobvm.sh at $CI_JOBVM"
-    [ -n "$STANDING_LABEL" ] || usage_die "a watcher needs --standing-label — the machine's runner label, the one a job names to ask for it"
+    [ -r "$KINDS_TSV" ] || { printf 'ci-jobvm-watch: no kinds table at %s — tools/ci-jobvm-kinds.tsv belongs beside this script\n' "$KINDS_TSV" >&2; exit 3; }
+    load_kinds
     [ ${#REPOS[@]} -gt 0 ] || REPOS=(Amperstrand/ops)
     credential
     mkdir -p "$STATE_DIR" "$LOG_DIR"
@@ -354,7 +448,7 @@ cmd_watch() {
     if ! ip netns list 2>/dev/null | grep -qw ci-jobvm; then
         log "note: the CI network is not up (ci-jobvm.sh net-up) — a factory started now refuses by itself; this watcher does not bring it up"
     fi
-    log "watching ${REPOS[*]} every $INTERVAL s for queued jobs naming $STANDING_LABEL (idle timeout $IDLE_TIMEOUT s, max lifetime $MAX_LIFETIME s, at most $MAX_JOBS jobs and $MAX_RUNS runs looked into per tick${SCRATCH_DIR:+; layers on the scratch $SCRATCH_DIR capped at $SCRATCH_GB GiB, disk-gb ${DISK_GB:-24}})${DRY_RUN:+ — DRY RUN: nothing is started}${ONCE:+ — once}; pid $$; state $STATE_DIR; factory logs $LOG_DIR"
+    log "watching ${REPOS[*]} every $INTERVAL s for queued jobs asking for ci-jobvm and a kind ($(printf '%s' "$KINDS" | tr ' ' ','))${STANDING_LABEL:+; the machine label $STANDING_LABEL on every VM}; one factory per repository per kind, at most $MAX_VM job VMs at once; idle timeout $IDLE_TIMEOUT s, max lifetime $MAX_LIFETIME s, at most $MAX_JOBS jobs and $MAX_RUNS runs looked into per tick${SCRATCH_DIR:+; layers on the scratch $SCRATCH_DIR capped at $SCRATCH_GB GiB, disk-gb ${DISK_GB:-24}}${DRY_RUN:+ — DRY RUN: nothing is started}${ONCE:+ — once}; pid $$; state $STATE_DIR; factory logs $LOG_DIR"
     printf '%s\n' "$$" > "$PID_FILE"
     trap on_term TERM INT
     local r
@@ -376,12 +470,15 @@ cmd_status() {
     else
         log "watcher: not running${pid:+ (a stale pid file names $pid)}"
     fi
+    local k
     for r in "${REPOS[@]}"; do
-        if why=$(factory_busy "$r"); then
-            log "$r: factory busy — $why; last log line: $(tail -n 1 "$(log_of "$r")" 2>/dev/null | cut -c1-160)"
-        else
-            log "$r: no factory running"
-        fi
+        for k in $KINDS; do
+            if why=$(factory_busy "$r" "$k"); then
+                log "$r, kind $k: factory busy — $why; last log line: $(tail -n 1 "$(log_of "$r" "$k")" 2>/dev/null | cut -c1-160)"
+            else
+                log "$r, kind $k: no factory running"
+            fi
+        done
         bash "$CI_JOBVM" status --repo "$r" || true
     done
 }
@@ -408,10 +505,44 @@ cmd_stop() {
     log "no factory running"
 }
 
+cmd_self_test() {
+    # No root, no network, no VM: what can be read, is.
+    local tmp out
+    tmp=$(mktemp -d) || die "no temporary directory"
+    load_kinds
+    kind_ok rust && kind_ok python && kind_ok go && ! kind_ok hp-tg01 && ! kind_ok '' || die "self-test: the kinds table does not read as the kinds"
+    [ "${KINDS% }" = "$KINDS" ] && [ -n "$KINDS" ] && [ "$(printf '%s\n' "$KINDS" | wc -w)" = "$(awk -F'\t' '!/^[[:space:]]*#/ && NF >= 2' "$KINDS_TSV" | wc -l)" ] \
+        || die "self-test: the kinds are not one per table row, space-separated ($KINDS)"
+    [ "$(lock_of Amperstrand/ops python)" = "$STATE_DIR/Amperstrand-ops.python.lock" ] || die "self-test: a lock is not per (repository, kind)"
+    [ "$(log_of Amperstrand/ops python)" = "$LOG_DIR/factory-Amperstrand-ops.python.log" ] || die "self-test: a factory log is not per (repository, kind)"
+    # the sort: a job is ours with ci-jobvm and exactly one known kind; a job
+    # with ci-jobvm and no kind, or two kinds, is odd and said; a job without
+    # ci-jobvm is nothing of ours; an extra label (the machine's) changes nothing
+    out=$(sort_jobs Amperstrand/x "1	11	a	self-hosted,Linux,X64,ci-jobvm,rust
+1	12	b	self-hosted,ci-jobvm,python
+2	21	c	self-hosted,ubuntu-latest
+3	31	d	self-hosted,ci-jobvm,rust,go
+4	41	e	self-hosted,ci-jobvm
+5	51	f	self-hosted,ci-jobvm,rust,hp-tg01
+6	61	g	self-hosted,rust")
+    printf '%s\n' "$out" | grep -qx 'rust	2	a (job 11); f (job 51)' || die "self-test: the rust jobs are not counted as two (got: $(printf '%s' "$out" | tr '\n' '|'))"
+    printf '%s\n' "$out" | grep -qx 'python	1	b (job 12)' || die "self-test: the python job is not counted"
+    printf '%s\n' "$out" | grep -q 'c (job 21)\|g (job 61)' && die "self-test: a job without ci-jobvm was taken for ours"
+    printf '%s\n' "$out" | grep -qx 'odd	0	d (job 31); e (job 41)' || die "self-test: the two-kinds and no-kind jobs are not both reported as odd (got: $(printf '%s' "$out" | grep '^odd'))"
+    # a repo with nothing of ours sorts to nothing at all
+    out=$(sort_jobs Amperstrand/x "1	11	a	self-hosted,ubuntu-latest")
+    [ -z "$out" ] || die "self-test: a hosted job sorted to something ($out)"
+    rm -rf "$tmp"
+    echo "ci-jobvm-watch: self-test: the kinds read from the table; a lock and a log per (repository, kind); a job is ours with ci-jobvm and exactly one kind — counted by kind; no kind, or two, is odd and said; a hosted job is nothing"
+    echo "ci-jobvm-watch: self-test finished"
+    exit 0
+}
+
 # --- argument parsing ----------------------------------------------------------
 
 case "$CMD" in
     -h|--help) usage ;;
+    --self-test) cmd_self_test ;;
     '') usage ;;
     status|stop) shift ;;
     watch) shift ;;
@@ -427,6 +558,7 @@ while [ $# -gt 0 ]; do
         --idle-timeout) [[ ${2:-} =~ ^[0-9]+$ ]] && [ "$2" -ge 1 ] || usage_die "--idle-timeout must be a whole number of seconds, at least 1"; IDLE_TIMEOUT=$2; shift 2 ;;
         --max-lifetime) [ $# -ge 2 ] && [[ $2 =~ ^[0-9]+$ ]] && [ "$2" -ge 60 ] || usage_die "--max-lifetime must be a whole number of seconds, at least 60"; MAX_LIFETIME=$2; shift 2 ;;
         --max-jobs) [ $# -ge 2 ] && [[ $2 =~ ^[1-9][0-9]*$ ]] || usage_die "--max-jobs must be a whole number, at least 1"; MAX_JOBS=$2; shift 2 ;;
+        --max-vm) [ $# -ge 2 ] && [[ $2 =~ ^[1-9][0-9]*$ ]] || usage_die "--max-vm must be a whole number, at least 1"; MAX_VM=$2; shift 2 ;;
         --max-runs) [ $# -ge 2 ] && [[ $2 =~ ^[1-9][0-9]*$ ]] || usage_die "--max-runs must be a whole number, at least 1"; MAX_RUNS=$2; shift 2 ;;
         --scratch-dir) SCRATCH_DIR=${2:?}; shift 2 ;;
         --scratch-gb) [ $# -ge 2 ] && [[ $2 =~ ^[1-9][0-9]*$ ]] || usage_die "--scratch-gb must be a whole number of GiB, at least 1"; SCRATCH_GB=$2; shift 2 ;;

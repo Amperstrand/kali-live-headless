@@ -1033,6 +1033,47 @@ and names every refused host in a note: the measurement an allowlist entry must
 come from. The profile has no row in `tools/ci-jobvm-need.tsv` yet — a row
 names a GitHub run; the local measurements are here.
 
+### Labels name the kind of VM, not the machine (owner decision 2026-12-27)
+
+A job asks for a **kind** of VM and never for a machine:
+
+```yaml
+runs-on: [self-hosted, ci-jobvm, rust]     # python, go, … — tools/ci-jobvm-kinds.tsv
+```
+
+`ci-jobvm` says "a ci-jobvm VM"; the kind says which image. `run --kind rust`
+registers the kind right after the session label — `[self-hosted, Linux, X64,
+ci-jobvm, <session label>, <kind>, <standing label>?, extras]` — and the kind
+picks the image: **the repository's own layer when exactly one serves the kind**
+(its exact cargo tools, its crates cache — so `tollgate-s3-rs`'s and
+`cdk-walletd`'s layers serve `rust` in their own repositories), **else the
+kind's own image**, the profile the kinds table names: `rust` → the core, `python`
+→ the ops layer, `go` → the Go + Docker image. An image's kinds are read from
+its manifest or derived from what it carries (the rust feature serves `rust`,
+`go` serves `go`, python3 serves `python`). None to boot, or two serving the
+kind, is refused saying why. A kind is a runner label this host knows.
+
+The standing label (`--standing-label hp-tg01`) stays what it was — a
+machine's own label, for debugging — and **no workflow has to name it**: the
+watcher no longer keys on it. It keys on `ci-jobvm` + exactly one known kind.
+
+**The watcher, by kind.** Every tick, each repository's queued jobs are
+sorted: a job is ours when its labels carry `ci-jobvm` and exactly one kind
+this host knows; counted by kind. For each kind with jobs and no factory
+running for that **(repository, kind)**, one factory is started — `run --repo
+R --jobs <count> --kind K` — so jobs of different kinds queued in one
+repository never starve each other: one factory per repository per kind, each
+with its own lock and log, and they may run side by side within `--max-vm`
+(default 2 job VMs on a host — each takes its VM memory); beyond that a tick
+defers, and the jobs wait in GitHub's queue. A job that names `ci-jobvm` with
+no kind, or two kinds, is logged as odd and never started for; a job without
+`ci-jobvm` is nothing of ours. A factory for the repository started by hand
+(one holding none of the watcher's locks) still blocks that repository —
+conservatively, for every kind. Everything else of the watcher is as before:
+fail closed on the credential and on API errors, `status` and `stop` by
+(repository, kind). GitHub's subset rule still applies: a job asking for
+fewer labels matches any runner that has them.
+
 ## 8. The stick
 
 Nothing here conflicts with the stick's VM model; the prototype simply runs
