@@ -46,7 +46,8 @@
 #   tools/ci-jobvm.sh status --repo OWNER/NAME
 #   tools/ci-jobvm.sh clean [--repo OWNER/NAME]
 #   tools/ci-jobvm.sh shell --profile FILE [--dir CHECKOUT] [--smp N] [--mem MB]
-#                       [--max-lifetime S] [-- COMMAND…]
+#                       [--max-lifetime S] [--layer-tmpfs] [--import NAME=FILE]...
+#                       [--ram-limit-gb N] [-- COMMAND…]
 #   tools/ci-jobvm.sh fuzz [SECONDS] [--seed N] [--min-cases N]
 #   tools/ci-jobvm.sh --self-test
 #
@@ -130,7 +131,8 @@
 #             ignored, as they are now. One way: nothing of the directory is
 #             shared and nothing comes back — what changes inside the VM is
 #             lost with it. Its layer is on disk, under
-#             $CI_JOBVM_STORE/run/, and removed afterwards.
+#             $CI_JOBVM_STORE/run/, and removed afterwards — or in memory,
+#             as a job VM's is, with --layer-tmpfs or with an --import.
 #             With -- COMMAND…: the command runs as runner in
 #             /home/runner/work with the job's proxy environment; the
 #             console is streamed to stdout and the tool exits with the
@@ -155,7 +157,30 @@
 #   --image   golden image; default $CI_JOBVM_STORE/golden.qcow2 (the newest
 #               build). dry-run also accepts the bare Debian cloud base.
 #   --profile for image build and for shell: tools/ci-jobvm-profiles/<project>.sh
+#             (a project's own build steps, if it has them, are its
+#             PROFILE_BUILD_HOOK: tools/ci-jobvm-profiles/hooks/<project>.sh —
+#             never in the profiles' directory, where a glob would load a
+#             list of build steps as a profile, on the host)
 #   --dir     for shell: the checkout that is copied in (default: .)
+#   --layer-tmpfs  for shell: the VM's layer in host memory, not on a disk —
+#               a tmpfs of the run's own, bounded (--ram-limit-gb, else the
+#               default: the smaller of 12 and a third of what is available,
+#               never below 2 GiB), noswap, unmounted when the VM is gone.
+#               What the VM writes never reaches a disk. An --import asks
+#               for the same by itself: where a credential is written in the
+#               VM is no place on a disk.
+#   --import NAME=FILE  for shell (repeatable): a file this session sends
+#               into the VM after it has booted — a credential or a config,
+#               at most 4 MiB, root's to read. The guest says it reads a
+#               port of its own; then, and only then, does the host write the
+#               bytes to that port's socket: never an argument, never the
+#               seed disc, never a log. The file arrives as
+#               /home/runner/.ci-jobvm-import/NAME (runner's, 600), the
+#               image's /usr/local/bin/ci-jobvm-import, if it has one, acts
+#               on what arrived (gh's login, opencode's), and the directory
+#               goes. The VM's layer is in memory for it, as with --layer-tmpfs.
+#               An image holds no credential: every session imports what it
+#               needs, every time it boots.
 #   --        for shell: what follows is the command the VM runs
 #   --label   extra runner label (repeatable). Jobs target ONE run: its
 #               session label is part of the address:
@@ -322,6 +347,10 @@ SHELL_RUNS=$STORE/run     # `shell`: where a local-mode VM's layer lives — on 
 SHELL_TARBALL=checkout.tar
 SHELL_TARBALL_MAX=2147483647     # bytes: a file over 2 GiB does not go onto the ISO 9660 seed disc whole (genisoimage's own account) # `shell`: the checkout, as one file on the seed disc
 BOOT_TIMEOUT=120          # `shell`: a VM that has not reached its start-up script by then is ended
+IMPORTS=()                # `shell --import NAME=FILE`: what the session sends in after boot
+IMPORT_MAX_BYTES=4194304  # an import is a credential or a config, not a checkout: at most 4 MiB
+IMPORT_PORT=ci-jobvm-import   # the virtio-serial port the guest reads its imports from
+SHELL_TMPFS=              # `shell --layer-tmpfs`: the VM's layer on a bounded, noswap tmpfs of this run's, as a job VM's is
 CONSOLE_SEEN=0            # `shell`: console lines already streamed
 CONSOLE_ON=''             # `shell`: set once the guest's first CI_JOBVM: line was seen
 CONSOLE_STOP=''           # `shell`: a command's exit line — the console is shown up to it
@@ -1071,6 +1100,8 @@ if [ "$checkout" != yes ]; then
 fi
 echo "CI_JOBVM: checkout: $(find "$work" -mindepth 1 ! -type d | wc -l) entries unpacked in $work, runner's"
 SHELL
+    # the session's imports, between the checkout and what the VM is for
+    [ ${#IMPORTS[@]} -eq 0 ] || guest_import_block ${#IMPORTS[@]}
     if [ "$2" = command ]; then
         shift 2
         printf 'set --%s\n' "$(for arg; do sh_word "$arg"; done)"
@@ -1149,6 +1180,214 @@ SHELL
     fi
 }
 
+# --- imports: what a session sends into its VM after the VM has booted ---------
+# A development VM works with credentials (a model key, a GitHub login). They
+# are never an image property and never ride on the seed disc: the session
+# names them (--import NAME=FILE), the guest says on its second serial line
+# that it is reading a port of its own, and only then does the host read each
+# file — root's — and write its bytes to that port's Unix socket. Never an
+# argument (every user's to read in ps), never a log line, never the layer's
+# seed: a guest that is not listening gets nothing.
+
+import_name_ok() {
+    # $1 = the NAME of --import NAME=FILE. A plain token: it becomes a file
+    # name in the VM user's home, and nothing else — not a directory of it.
+    case "$1" in ''|.|..|*[!A-Za-z0-9._+-]*) return 1 ;; esac
+}
+
+import_ok() {
+    # $1 = NAME=FILE. Status 0 when it may go in: a plain name, and a regular
+    # file root can read of at most IMPORT_MAX_BYTES — an import is a
+    # credential or a config, never a checkout (the seed disc carries that).
+    local spec=$1 name path size
+    name=${spec%%=*} path=${spec#*=}
+    import_name_ok "$name" || { printf 'ci-jobvm: --import NAME=FILE: not a name: %q (letters, digits, dot, underscore, plus, minus)\n' "$name" >&2; return 1; }
+    [ -n "$path" ] && [ "$path" != "$spec" ] || { printf 'ci-jobvm: --import NAME=FILE: no file in %q\n' "$spec" >&2; return 1; }
+    # the sender hands its list to python as lines: a path that is two lines
+    # would be two files
+    case "$path" in *$'\n'*) printf 'ci-jobvm: --import NAME=FILE: a path with a line break in it: %q\n' "$path" >&2; return 1 ;; esac
+    { [ -f "$path" ] && [ -r "$path" ]; } || { printf 'ci-jobvm: --import NAME=FILE: not a readable regular file: %q\n' "$path" >&2; return 1; }
+    size=$(stat -c %s "$path" 2>/dev/null) || size=
+    case "${size:-}" in ''|*[!0-9]*) size= ;; esac
+    { [ -n "${size:-}" ] && [ "$size" -le "$IMPORT_MAX_BYTES" ]; } \
+        || { printf 'ci-jobvm: --import NAME=FILE: %s is %s bytes — an import is a credential or a config, at most %s bytes\n' "$path" "${size:-?}" "$IMPORT_MAX_BYTES" >&2; return 1; }
+}
+
+import_names_unique() {
+    # Status 1 when a name is given twice.
+    local seen=' ' spec
+    for spec in "$@"; do
+        case "$seen" in *" ${spec%%=*} "*) return 1 ;; esac
+        seen="$seen${spec%%=*} "
+    done
+}
+
+send_imports() {
+    # $1 = the VM's directory. The guest has said it reads its import port.
+    # Each file goes now: name, length, bytes — END at the last — to the
+    # socket of a virtio-serial port in that directory (the VM user's, mode
+    # 700: root and the VM, nobody else). Said: which files, by name and size.
+    # Never said or written anywhere else: what they hold.
+    local dir=$1 said=
+    [ ${#IMPORTS[@]} -gt 0 ] || return 0
+    for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$dir/import.sock" ] && break; sleep 1; done
+    [ -S "$dir/import.sock" ] || { note "imports: nothing to send through — no $dir/import.sock"; return 1; }
+    said=$(python3 - "$dir/import.sock" 3<<LIST <<'PY'
+$(printf '%s\n' "${IMPORTS[@]}")
+LIST
+import os, socket, sys
+sock = sys.argv[1]
+specs = [line.rstrip("\n") for line in os.fdopen(3, "r") if line.strip()]     # the list on descriptor 3: the program has stdin
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(60)
+s.connect(sock)
+sent = []
+f = s.makefile("rb")
+for spec in specs:
+    name, path = spec.split("=", 1)
+    with open(path, "rb") as fh:
+        data = fh.read()
+    # One file at a time, and the guest's word that it has it before the
+    # next: what the guest has not taken yet is dropped when the host hangs
+    # up (seen 2026-12-27: three files of four, the fourth lost with the close).
+    s.sendall(("%s\n%d\n" % (name, len(data))).encode() + data)
+    ack = f.readline().strip()
+    if ack != ("OK %s" % name).encode():
+        sys.exit("no word from the guest that it has %s: %r" % (name, ack[:60]))
+    sent.append("%s (%d bytes)" % (name, len(data)))
+s.sendall(b"END\n")
+if f.readline().strip() != b"BYE":
+    sys.exit("no word from the guest that it is done")
+s.close()
+print("; ".join(sent))
+PY
+    ) || { note "imports: the guest's port did not take them"; return 1; }
+    [ -n "$said" ] || { note "imports: the port took nothing — no file reached the list"; return 1; }
+    note "imports sent after boot: ${#IMPORTS[@]} file(s) — $said"
+}
+
+guest_import_block() {
+    # What the guest does between its checkout and the session's command:
+    # read its import port into the VM user's home, then let the image act on
+    # what arrived (its /usr/local/bin/ci-jobvm-import, if it has one). POSIX
+    # sh; the receiver is Python 3 (the cloud image has it: cloud-init needs
+    # it) and is written here, not carried in any image. $1 = how many files.
+    local count=$1
+    cat <<IMPORT
+mkdir -m 700 /run/ci-jobvm-import
+cat > /run/ci-jobvm-import/receive.py <<'PY'
+import os, re, select, sys, time
+port, out, timeout = sys.argv[1], sys.argv[2], float(sys.argv[3])
+MAX = $IMPORT_MAX_BYTES
+os.makedirs(out, mode=0o700, exist_ok=True)
+fd = os.open(port, os.O_RDWR | os.O_NONBLOCK)
+buf = bytearray()
+deadline = time.monotonic() + timeout
+
+def say(text):
+    # to the host, on the same port: that a file is written — the host sends
+    # the next only once this is read. Room may have to be waited for.
+    data = text.encode()
+    for _ in range(200):
+        try:
+            data = data[os.write(fd, data):]
+        except BlockingIOError:
+            pass
+        if not data:
+            return True
+        time.sleep(0.01)
+    return False
+
+def fill():
+    # more bytes into buf; False when the host has closed its end
+    remain = deadline - time.monotonic()
+    if remain <= 0:
+        raise OSError("nothing more arrived within %d s" % int(timeout))
+    ready, _, _ = select.select([fd], [], [], min(remain, 5))
+    if not ready:
+        return True
+    try:
+        chunk = os.read(fd, 65536)
+    except BlockingIOError:
+        return True
+    if not chunk:
+        # No bytes and no error: on this port that is what a read answers
+        # while the host has not connected yet — seen 2026-12-27, at once,
+        # before the host's first byte — not an end. The end is the END line;
+        # a host that never comes is the deadline's to say.
+        time.sleep(0.05)
+        return True
+    buf.extend(chunk)
+    return True
+
+def line():
+    while b"\\n" not in buf:
+        if not fill():
+            raise OSError("the host closed the port before the end marker")
+    i = buf.index(b"\\n")
+    text = bytes(buf[:i]).decode("utf-8", "replace")
+    del buf[:i + 1]
+    return text
+
+def take(n):
+    while len(buf) < n:
+        if not fill():
+            raise OSError("the host closed the port inside a file")
+    data = bytes(buf[:n])
+    del buf[:n]
+    return data
+
+names, total = set(), 0
+while True:
+    head = line()
+    if head == "END":
+        break
+    if head in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._+-]+", head) or head in names:
+        sys.exit("not a name, or one given twice: %r" % head)
+    try:
+        n = int(line())
+    except ValueError:
+        sys.exit("not a length for %s" % head)
+    if n < 0 or n > MAX:
+        sys.exit("%s: %d bytes is over the %d an import may be" % (head, n, MAX))
+    data = take(n)
+    path = os.path.join(out, head)
+    f = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb")
+    try:
+        f.write(data)
+    finally:
+        f.close()
+    names.add(head)
+    total += 1
+    print("CI_JOBVM: import %s: %d bytes" % (head, n), flush=True)
+    if not say("OK %s\\n" % head):
+        sys.exit("could not tell the host that %s is written" % head)
+print("CI_JOBVM: imports received: %d file(s)" % total, flush=True)
+say("BYE\\n")
+PY
+import_dir=/home/runner/.ci-jobvm-import
+rm -rf "\$import_dir"
+command -v python3 >/dev/null 2>&1 || { echo "CI_JOBVM: FAIL import: no python3 in the guest"; systemctl poweroff; exit 1; }
+i=0
+while [ ! -e /dev/virtio-ports/$IMPORT_PORT ] && [ \$i -lt 60 ]; do sleep 0.5; i=\$((i + 1)); done
+[ -e /dev/virtio-ports/$IMPORT_PORT ] || { echo "CI_JOBVM: FAIL import: no /dev/virtio-ports/$IMPORT_PORT in the guest"; systemctl poweroff; exit 1; }
+echo "CI_JOBVM: imports wanted: $count file(s); asking"
+echo "CI_JOBVM_IMPORT: ready" >/dev/ttyS1 2>/dev/null || true
+python3 /run/ci-jobvm-import/receive.py /dev/virtio-ports/$IMPORT_PORT "\$import_dir" 60; irc=\$?
+if [ "\$irc" != 0 ]; then echo "CI_JOBVM: FAIL import: the receiver ended with \$irc"; systemctl poweroff; exit 1; fi
+chown -R runner:runner "\$import_dir"
+if [ -x /usr/local/bin/ci-jobvm-import ]; then
+    runuser -u runner -- env HOME=/home/runner USER=runner LOGNAME=runner PATH="/home/runner/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \\
+        /usr/local/bin/ci-jobvm-import "\$import_dir" || { echo "CI_JOBVM: FAIL import: the image's ci-jobvm-import ended with \$?"; systemctl poweroff; exit 1; }
+    echo "CI_JOBVM: imports handled by the image's ci-jobvm-import"
+else
+    echo "CI_JOBVM: note: this image has no ci-jobvm-import — the $count file(s) are in \$import_dir for the command"
+fi
+rm -rf /run/ci-jobvm-import
+echo "CI_JOBVM_IMPORT: done" >/dev/ttyS1 2>/dev/null || true
+IMPORT
+}
+
 # --- VM lifecycle --------------------------------------------------------------
 
 make_seed() {
@@ -1171,18 +1410,25 @@ start_vm() {
     # $4 = "tty": the serial console on this terminal, with the monitor
     # multiplexed on it (local mode's shell) — every other VM writes its
     # console to serial.log in its directory.
+    # $5 = "import": a local-mode VM with imports — a virtio-serial port of
+    # its own, on a Unix socket in its directory, and always a second serial
+    # line to a file: the guest says there that it reads the port.
     # restrict=on: no host, no site LAN, no internet — only guestfwd (the proxy),
     # and nothing at all when no proxy port is given (verification boots).
-    local nic="user,model=virtio-net-pci,restrict=on,ipv6=off" tail tty=
+    local nic="user,model=virtio-net-pci,restrict=on,ipv6=off" tail tty='' imp=''
     [ -n "${2:-}" ] && nic="$nic,guestfwd=tcp:$PROXY_IN_VM:$2-cmd:nc 127.0.0.1 $2"
     if [ "${4:-}" = tty ]; then
         # and a second serial line, to a file: the shell's end is told on it
         # (ttyS1) — the console itself is the user's terminal, not ours to read
         tail="-serial mon:stdio -serial file:$1/shell-status.log"
         tty=1
+    elif [ "${5:-}" = import ]; then
+        # the console to its file, and the second line for the import protocol
+        tail="-serial file:serial.log -serial file:shell-status.log -monitor unix:monitor.sock,server,nowait"
     else
         tail="-serial file:serial.log -monitor unix:monitor.sock,server,nowait"
     fi
+    [ "${5:-}" = import ] && imp=$IMPORT_PORT
     local diag=
     if [ -n "${3:-}" ]; then
         # A second serial port, for data the VM hands out as it ends: its
@@ -1213,6 +1459,7 @@ start_vm() {
     # (a build, local mode): unchanged there.
     "${VM_LAUNCH[@]}" env -C "$1" IMAGE="$IMAGE" DISK_GB="$DISK_GB" SMP="$SMP" MEM="$MEM" nic="$nic" diag="$diag" \
         diag_name="$DIAG_PORT" tail="$tail" "werr=${RAM_MOUNT:+,werror=report}" \
+        imp="$imp" imp_name="$IMPORT_PORT" \
         sh -c '
         set -e
         umask 022
@@ -1224,6 +1471,12 @@ start_vm() {
             set -- -device virtio-serial-pci -chardev "file,id=diag,path=$diag" -device "virtserialport,chardev=diag,name=$diag_name"
         else
             set --
+        fi
+        # A local-mode VM with imports has a port of its own, on a socket in
+        # its directory: what root writes to the socket is what the guest
+        # reads, and nothing else reaches the port.
+        if [ -n "$imp" ]; then
+            set -- "$@" -device virtio-serial-pci -chardev "socket,id=imp,path=import.sock,server=on,wait=off" -device "virtserialport,chardev=imp,name=$imp_name"
         fi
         # The guest is untrusted: no memory merging with other VMs, no guest
         # memory in a core dump, and a seccomp filter on the system calls QEMU
@@ -1666,6 +1919,7 @@ cleanup() {
     [ -n "$had" ] && teardown_vm "${CUR_DIR:-${RAM_MOUNT:-$RAM}/$had}" "${CUR_DIR:+no-log}"
     # ... and, for one on disk (local mode), the directory that held it
     [ -z "${CUR_DIR:-}" ] || rmdir "$SHELL_RUNS" 2>/dev/null || true
+    [ -z "${CUR_ID:-}" ] || rm -f "$SHELL_RUNS/$CUR_ID.tmpfs.pid"    # a layer in memory: its one-at-a-time marker
     # a VM ended by a signal or a failure: its runner logs are judged the same way
     [ -n "$had" ] && [ -e "$STORE/logs/$had-diag.tgz" ] && log "$(diag_keep "$STORE/logs/$had-diag.tgz" "${jit:-}")"
     [ -n "$PROXY_PID" ] && kill "$PROXY_PID" 2>/dev/null
@@ -1996,11 +2250,17 @@ wait_shell_vm() {
     # when QEMU has exited. A VM still booting after BOOT_TIMEOUT s, or one
     # that has lived its maximum lifetime, is terminated — and killed if it
     # has not exited 30 s later (SHELL_ENDED says why).
-    local dir=$1 pid=$QEMU_PID start now stop_at=0 reason=
+    local dir=$1 pid=$QEMU_PID start now stop_at=0 reason='' imports_sent=0
     start=$(date +%s)
     CONSOLE_SEEN=0 CONSOLE_ON='' CONSOLE_DONE=''
     while kill -0 "$pid" 2>/dev/null; do
         [ -n "${2:-}" ] || shell_console "$dir"
+        # The guest says on its second serial line that it reads its import
+        # port: now, and only now, do the files go in — once.
+        if [ "$imports_sent" = 0 ] && [ ${#IMPORTS[@]} -gt 0 ] && grep -aq "^CI_JOBVM_IMPORT: ready" "$dir/shell-status.log" 2>/dev/null; then
+            imports_sent=1
+            send_imports "$dir" || reason="its imports could not be sent"
+        fi
         now=$(date +%s)
         if [ "$stop_at" = 0 ]; then
             if [ -z "${2:-}" ] && [ -z "$CONSOLE_ON" ] && [ $((now - start)) -ge "$BOOT_TIMEOUT" ]; then
@@ -2028,6 +2288,15 @@ wait_shell_vm() {
     SHELL_ENDED=$reason
 }
 
+shell_layer_in_ram() {
+    # `shell`: whether the VM's layer is in host memory, as a job VM's is —
+    # asked for (--layer-tmpfs), or implied by an import: what a session
+    # sends in is a credential, and where the VM writes it is no place on a
+    # disk. (The layer on disk is the default for a session without imports:
+    # a build's output is no secret, and memory is the host's to keep.)
+    [ -n "$SHELL_TMPFS" ] || [ ${#IMPORTS[@]} -gt 0 ]
+}
+
 cmd_shell() {
     need_root
     need_cmds qemu-system-x86_64 qemu-img genisoimage nc socat python3 git tar
@@ -2044,17 +2313,37 @@ cmd_shell() {
         tty="tty"
     fi
     dir_abs=$(cd -- "${SHELL_DIR:-.}" 2>/dev/null && pwd -P) || die "--dir is not a directory: ${SHELL_DIR:-.}"
-    # one local-mode VM at a time
-    for stale in "$SHELL_RUNS"/*/qemu.pid; do
+    # What the session sends in after boot: refused here, whole, before
+    # anything is made — a name that is not a name, a file root cannot read,
+    # one too large for an import, a name given twice.
+    if [ ${#IMPORTS[@]} -gt 0 ]; then
+        import_names_unique "${IMPORTS[@]}" || die "a name is given twice in --import NAME=FILE"
+        for spec in "${IMPORTS[@]}"; do import_ok "$spec" || exit 2; done
+    fi
+    # one local-mode VM at a time — on the disk, or on a tmpfs of its own
+    for stale in "$SHELL_RUNS"/*/qemu.pid "$SHELL_RUNS"/*.tmpfs.pid; do
         [ -e "$stale" ] || continue
         pid=$(cat "$stale" 2>/dev/null || true)
         if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-            die "a local-mode VM is still running (pid $pid, $(dirname "$stale")) — end it first: one at a time"
+            die "a local-mode VM is still running (pid $pid, $stale) — end it first: one at a time"
         fi
+        case "$stale" in *.tmpfs.pid) rm -f "$stale" ;; esac    # a VM that is gone: its marker goes
     done
     install -d -m 755 "$SHELL_RUNS"
     id="shell-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-    dir=$SHELL_RUNS/$id
+    if shell_layer_in_ram; then
+        # The layer in host memory, as a job VM's is: a tmpfs of this run's
+        # own, bounded (--ram-limit-gb, else the default) and noswap — what
+        # the VM writes, an import included, never reaches a disk — and gone
+        # with the VM. The exit trap is armed before the mount is made.
+        ram_limit_resolve
+        trap cleanup EXIT INT TERM
+        ram_mount "shell-$(date +%s)-$$"
+        need_tmpfs_ram
+        dir=$RAM_MOUNT/$id
+    else
+        dir=$SHELL_RUNS/$id
+    fi
     CUR_ID=$id CUR_DIR=$dir
     trap cleanup EXIT INT TERM
     install -d -m 700 -o "$VM_USER" -g "$VM_USER" "$dir"
@@ -2070,9 +2359,15 @@ cmd_shell() {
     start_proxy "$port" "$dir/egress.log"
     sleep 0.5
     kill -0 "$PROXY_PID" 2>/dev/null || die "the egress proxy did not start"
-    note "local mode, the $PROFILE image (built $(man_get "${img%.qcow2}.manifest" built | sed 's/^$/unknown/')), ${SMP} vCPU / ${MEM} MB; $n entries of $dir_abs copied in — nothing comes back; layer on disk: $dir"
+    if shell_layer_in_ram; then
+        note "local mode, the $PROFILE image (built $(man_get "${img%.qcow2}.manifest" built | sed 's/^$/unknown/')), ${SMP} vCPU / ${MEM} MB; $n entries of $dir_abs copied in — nothing comes back; layer in memory: $dir (a tmpfs of at most $((RAM_LIMIT_MB / 1024)) GiB, noswap)"
+    else
+        note "local mode, the $PROFILE image (built $(man_get "${img%.qcow2}.manifest" built | sed 's/^$/unknown/')), ${SMP} vCPU / ${MEM} MB; $n entries of $dir_abs copied in — nothing comes back; layer on disk: $dir"
+    fi
     note "egress: the job's boundary ($ALLOWLIST); the VM ends after ${MAX_LIFETIME} s at most$( [ "$mode" = shell ] && printf ' — or earlier: leaving the shell makes it power off; Ctrl-A x ends it from here')"
-    start_vm "$dir" "$port" "" "$tty"
+    [ ${#IMPORTS[@]} -eq 0 ] || note "imports: ${#IMPORTS[@]} file(s) go in after boot, when the guest says it reads its port — never before, never on the seed disc"
+    start_vm "$dir" "$port" "" "$tty" "${IMPORTS[0]:+import}"
+    [ -z "${RAM_MOUNT:-}" ] || cp -f "$dir/qemu.pid" "$SHELL_RUNS/$id.tmpfs.pid"    # a layer in memory: the one-at-a-time marker lives on the disk
     # the console up to the command's exit line; the VM's own shutting down is not shown
     CONSOLE_STOP=''; [ "$mode" != command ] || CONSOLE_STOP='CI_JOBVM_SHELL: exit '
     wait_shell_vm "$dir" "$tty"
@@ -2093,11 +2388,15 @@ cmd_shell() {
         fi
     fi
     [ -z "$SHELL_ENDED" ] || note "the VM was ended: $SHELL_ENDED"
+    # a layer in memory: how much it held, said before it is gone (as a job's is)
+    [ -z "${RAM_MOUNT:-}" ] || layer_size_line "$dir"
     teardown_vm "$dir" no-log
+    rm -f "$SHELL_RUNS/$id.tmpfs.pid"
     kill "$PROXY_PID" 2>/dev/null || true
     PROXY_PID=
     CUR_ID='' CUR_DIR=''
     rmdir "$SHELL_RUNS" 2>/dev/null || true
+    ram_unmount                     # the memory its layer held is the host's again
     trap - EXIT INT TERM
     note "VM gone; layer deleted (wall ${VM_WALL:-?} s)"
     exit "$code"
@@ -2571,20 +2870,61 @@ CALLS
             nprof=$((nprof + 1))
         done
         echo "ci-jobvm: self-test: $nprof profile(s): build scripts parse under $(readlink -f /bin/sh)"
-        # A profile declares itself first: a file that does not begin with
-        # PROFILE_NAME is refused before any of its lines runs. This loop's
-        # own glob takes every file of the profiles' directory in turn, and
-        # whatever runs in load_profile runs on the host — the marker says
-        # whether anything of the file ran, and PROFILE_NAME, set late,
-        # saves it not.
-        printf '#!/bin/sh\ntouch %s\nPROFILE_NAME=late\n' "$tmp/not-profile-ran" > "$tmp/not-a-profile.sh"
+        # A build hook is the guest's, and never the host's: not a profile,
+        # and never loaded as one. A file that does not begin with
+        # PROFILE_NAME is refused before any of its lines runs (seen
+        # 2026-12-27: this loop's own glob took specte-rs's hook for a
+        # profile, and the host ran its first step). The marker says whether
+        # anything of the file ran — and PROFILE_NAME, set late, saves it not.
+        printf '#!/bin/sh\ntouch %s\nPROFILE_NAME=late\n' "$tmp/hook-ran" > "$tmp/not-a-profile.sh"
         rc=0; out=$( load_profile "$tmp/not-a-profile.sh" 2>&1 ) || rc=$?
-        { [ "$rc" != 0 ] && case "$out" in *'not a profile: '"$tmp"'/not-a-profile.sh does not begin with PROFILE_NAME'*) true;; *) false;; esac && [ ! -e "$tmp/not-profile-ran" ]; } \
-            || die "self-test: a file that is not a profile is not refused before any of it runs (rc=$rc: $(printf '%s' "$out" | sed -n '1p' | cut -c1-160); ran: $([ -e "$tmp/not-profile-ran" ] && echo yes || echo no))"
+        { [ "$rc" != 0 ] && case "$out" in *'not a profile: '"$tmp"'/not-a-profile.sh does not begin with PROFILE_NAME'*) true;; *) false;; esac && [ ! -e "$tmp/hook-ran" ]; } \
+            || die "self-test: a file that is not a profile is not refused before any of it runs (rc=$rc: $(printf '%s' "$out" | sed -n '1p' | cut -c1-160); ran: $([ -e "$tmp/hook-ran" ] && echo yes || echo no))"
         rc=0; out=$( load_profile "$tmp/no-such-profile.sh" 2>&1 ) || rc=$?
         { [ "$rc" != 0 ] && case "$out" in *'no profile at '"$tmp"'/no-such-profile.sh'*) true;; *) false;; esac; } \
             || die "self-test: a profile that is not there is not refused as such (rc=$rc: $(printf '%s' "$out" | sed -n '1p' | cut -c1-160))"
-        echo "ci-jobvm: self-test: a profile declares itself first — a file that does not begin with PROFILE_NAME is refused before any of it runs; a missing one is refused as such"
+        # A hook is a project's, a readable file, and sh: each refusal says which.
+        hprof() { printf '%s\n' 'PROFILE_NAME=h' "PROFILE_LAYER=$1" 'PROFILE_FEATURES="rust"' "PROFILE_BUILD_HOOK=$2" > "$tmp/h.sh"; }
+        hprof project /no/such/hook.sh
+        rc=0; out=$( load_profile "$tmp/h.sh" 2>&1 ) || rc=$?
+        { [ "$rc" != 0 ] && case "$out" in *'PROFILE_BUILD_HOOK is not a readable file: /no/such/hook.sh'*) true;; *) false;; esac; } \
+            || die "self-test: a hook that is not there is not refused as such (rc=$rc: $(printf '%s' "$out" | sed -n '1p' | cut -c1-160))"
+        printf '#!/bin/sh\nif [ ; then\n' > "$tmp/hook-broken.sh"
+        hprof project "$tmp/hook-broken.sh"
+        rc=0; out=$( load_profile "$tmp/h.sh" 2>&1 ) || rc=$?
+        { [ "$rc" != 0 ] && case "$out" in *'PROFILE_BUILD_HOOK does not parse as sh: '"$tmp"'/hook-broken.sh'*) true;; *) false;; esac; } \
+            || die "self-test: a hook that is not sh is not refused as such (rc=$rc: $(printf '%s' "$out" | sed -n '1p' | cut -c1-160))"
+        hprof core "$HERE/ci-jobvm-profiles/hooks/specte-rs.sh"
+        rc=0; out=$( load_profile "$tmp/h.sh" 2>&1 ) || rc=$?
+        { [ "$rc" != 0 ] && case "$out" in *'PROFILE_BUILD_HOOK is for a project image'*) true;; *) false;; esac; } \
+            || die "self-test: a hook on a core is not refused (rc=$rc: $(printf '%s' "$out" | sed -n '1p' | cut -c1-160))"
+        # ... and it is rendered into the project's build script verbatim,
+        # whole: every line of it, in its order, right after the line that
+        # names it, and before the package list — the prelude's run_step,
+        # as_runner and apt_install are its to use, as they are the features'.
+        hook_check() {
+            # --self-test only. $1 = a profile, $2 = its hook: the build script is rendered.
+            local n l_hook l_pkg
+            ( load_profile "$1"; resolve_rust_toolchain; core_fake "$tmp"; guest_project_script 3128 ) > "$tmp/p" \
+                || die "self-test: $(basename "$1"): its build script was not rendered"
+            n=$(wc -l < "$2")
+            l_hook=$(grep -n -F -e '"CI_JOBVM_IMAGE: build hook: '"$(basename "$2")"'"' "$tmp/p" | cut -d: -f1)
+            l_pkg=$(grep -n 'CI_JOBVM_IMAGE: packages sha256 ' "$tmp/p" | cut -d: -f1)
+            { [ -n "$l_hook" ] && [ -n "$l_pkg" ] && [ "$l_hook" -lt "$l_pkg" ]; } \
+                || die "self-test: $(basename "$1"): its build script does not name its build hook before its package list (hook line ${l_hook:-none}, packages line ${l_pkg:-none})"
+            sed -n "$((l_hook + 1)),$((l_hook + n))p" "$tmp/p" | cmp -s - "$2" \
+                || die "self-test: $(basename "$1"): its build script does not carry its hook whole and in order, right after the line that names it"
+            [ $((l_hook + n)) -lt "$l_pkg" ]
+        }
+        printf '#!/bin/sh\nrun_step "fixture: a public file" true\napt_install nothing-fixture\n' > "$tmp/hook-fixture.sh"
+        hprof project "$tmp/hook-fixture.sh"
+        hook_check "$tmp/h.sh" "$tmp/hook-fixture.sh" || die "self-test: a profile's hook is not rendered whole into its build script, before the package list"
+        hook_check "$HERE/ci-jobvm-profiles/specte-rs.sh" "$HERE/ci-jobvm-profiles/hooks/specte-rs.sh" \
+            || die "self-test: the specte-rs profile does not carry its hook whole in its build script, before the package list"
+        rc=0; out=$( load_profile "$HERE/ci-jobvm-profiles/hooks/specte-rs.sh" 2>&1 ) || rc=$?
+        { [ "$rc" != 0 ] && case "$out" in *'not a profile: '"$HERE"'/ci-jobvm-profiles/hooks/specte-rs.sh does not begin with PROFILE_NAME'*) true;; *) false;; esac; } \
+            || die "self-test: specte-rs's build hook is loaded as a profile (rc=$rc: $(printf '%s' "$out" | sed -n '1p' | cut -c1-160))"
+        echo "ci-jobvm: self-test: a build hook is not a profile — a file that does not begin with PROFILE_NAME is refused before any of it runs, the shipped hook included; a hook is a project's, a readable file, sh; and it is rendered whole and in order into the project's build script, before the package list"
         load_profile "$HERE/ci-jobvm-profiles/core.sh"
         resolve_rust_toolchain
         guest_core_script 3128 > "$tmp/image"
@@ -3127,7 +3467,7 @@ EOS
         # --self-test only. $1 = where the stubs write. The stubs must be
         # what the chains find: with the real setpriv they would start the
         # real proxy and QEMU.
-        local p q
+        local p q i
         case "$VM_PATH" in "$stub":*) true;; *) die "self-test: the stubs are not first on the chains' PATH";; esac
         [ -x "$stub/setpriv" ] && [ -x "$stub/python3" ] && [ -x "$stub/qemu-system-x86_64" ] || die "self-test: a stub is missing"
         # a VM that is not a job VM (a build, the dry run, a verification
@@ -3145,16 +3485,20 @@ EOS
         mv "$1/qemu.env" "$1/qemu.env.job"
         start_vm "$1/term" 3128 "" tty; t=$QEMU_PID
         sleep 0.3
-        kill "$q" "$p" "$t" 2>/dev/null
-        wait "$q" "$p" "$t" 2>/dev/null || true      # they were killed: 143 is the status of a stub well stopped
         mv "$1/qemu.args" "$1/qemu.args.term"
         mv "$1/qemu.env" "$1/qemu.env.term"
+        start_vm "$1/imp" 3128 "" "" import; i=$QEMU_PID      # a local-mode VM with imports
+        sleep 0.3
+        kill "$q" "$p" "$t" "$i" 2>/dev/null
+        wait "$q" "$p" "$t" "$i" 2>/dev/null || true      # they were killed: 143 is the status of a stub well stopped
+        mv "$1/qemu.args" "$1/qemu.args.imp"
+        mv "$1/qemu.env" "$1/qemu.env.imp"
     }
-    mkdir -p "$tmp/chain/job" "$tmp/chain/build" "$tmp/chain/term"
+    mkdir -p "$tmp/chain/job" "$tmp/chain/build" "$tmp/chain/term" "$tmp/chain/imp"
     for c in setpriv python3 qemu-img qemu-system-x86_64; do
         case "$c" in
             setpriv) body='while [ $# -gt 0 ]; do case "$1" in -*) shift;; *) break;; esac; done; exec "$@"';;
-            python3) body='env > "'"$tmp"'/chain/python3.env"; printf "%s\n" "$@" > "'"$tmp"'/chain/python3.args"; exec sleep 1000';;
+            python3) body='env > "'"$tmp"'/chain/python3.env"; printf "%s\\n" "$@" > "'"$tmp"'/chain/python3.args"; exec sleep 1000';;
             qemu-img) body='env > "'"$tmp"'/chain/qemu-img.env"; : > disk.qcow2';;
             *) body='env > "'"$tmp"'/chain/qemu.env"; printf "%s\\n" "$@" > "'"$tmp"'/chain/qemu.args"; exec sleep 1000';;
         esac
@@ -3176,12 +3520,12 @@ EOS
     case " $(names "$tmp/chain/python3.env") " in *" PATH "*) true;; *) die "self-test: the proxy is started without a PATH";; esac
     extra=$(names "$tmp/chain/python3.env" | tr ' ' '\n' | awk '$0 != "" && $0 != "PATH" && $0 != "PWD"' | tr '\n' ' ')
     [ -z "$extra" ] || die "self-test: the proxy inherits more than a PATH: $extra"
-    for v in IMAGE DISK_GB SMP MEM nic diag diag_name tail werr PATH; do
+    for v in IMAGE DISK_GB SMP MEM nic diag diag_name tail werr imp imp_name PATH; do
         grep -q "^$v=" "$tmp/chain/qemu.env" || die "self-test: QEMU is not handed $v explicitly"
     done
     grep -qx "diag=$tmp/chain/job-diag.tgz" "$tmp/chain/qemu.env" || die "self-test: a job VM's QEMU is not told which file on disk its runner logs go to"
     grep -qx "diag_name=$DIAG_PORT" "$tmp/chain/qemu.env" || die "self-test: a job VM's QEMU is not told the name of its runner-log port"
-    extra=$(names "$tmp/chain/qemu.env" | tr ' ' '\n' | awk '$0 != "" && $0 !~ /^(PATH|PWD|IMAGE|DISK_GB|SMP|MEM|nic|diag|diag_name|tail|werr)$/' | tr '\n' ' ')
+    extra=$(names "$tmp/chain/qemu.env" | tr ' ' '\n' | awk '$0 != "" && $0 !~ /^(PATH|PWD|IMAGE|DISK_GB|SMP|MEM|nic|diag|diag_name|tail|werr|imp|imp_name)$/' | tr '\n' ' ')
     [ -z "$extra" ] || die "self-test: QEMU inherits more than what is passed to it: $extra"
     # A job VM's QEMU: a second serial port, whose chardev is the file on disk,
     # by the name the guest addresses it by. A VM that is not a job VM: none.
@@ -3214,6 +3558,23 @@ EOS
     echo "ci-jobvm: self-test: a shell's VM has its console on the terminal (-serial mon:stdio) and a second serial line for its shell's end, nothing else; every other VM keeps serial.log and a monitor socket"
     echo "ci-jobvm: self-test: a job VM's QEMU has a second serial port writing to the file on disk, by name ($DIAG_PORT); a VM that is not a job VM has none"
     echo "ci-jobvm: self-test: the launch chains pass an explicit environment and no credential — the proxy [$(names "$tmp/chain/python3.env")], QEMU [$(names "$tmp/chain/qemu.env")]"
+    # A local-mode VM with imports: a virtio-serial port of its own — on a
+    # socket in its directory, by the name the guest looks for — and a second
+    # serial line to a file, for the guest to say it reads the port. A VM
+    # without imports: no such port.
+    args1=$(tr '\n' ' ' < "$tmp/chain/qemu.args.imp")
+    case " $args1 " in *" -device virtio-serial-pci -chardev socket,id=imp,path=import.sock,server=on,wait=off -device virtserialport,chardev=imp,name=$IMPORT_PORT "*) ;; \
+        *) die "self-test: a VM with imports is not given a port of its own, on a socket in its directory, by the name the guest looks for (got: $(printf '%s' "$args1" | cut -c1-300))" ;; esac
+    [ "$(tail -6 "$tmp/chain/qemu.args.imp" | tr '\n' ' ')" = '-serial file:serial.log -serial file:shell-status.log -monitor unix:monitor.sock,server,nowait ' ] \
+        || die "self-test: a VM with imports does not keep its console to a file, nor tell the guest's import line on a second serial line (got: $(tail -4 "$tmp/chain/qemu.args.imp" | tr '\n' ' '))"
+    grep -qx "tail=-serial file:serial.log -serial file:shell-status.log -monitor unix:monitor.sock,server,nowait" "$tmp/chain/qemu.env.imp" \
+        || die "self-test: a VM with imports is not handed its console spec explicitly"
+    grep -qx "imp=$IMPORT_PORT" "$tmp/chain/qemu.env.imp" && grep -qx "imp_name=$IMPORT_PORT" "$tmp/chain/qemu.env.imp" \
+        || die "self-test: a VM with imports is not told its port, and the port's name, explicitly"
+    grep -qx 'imp=' "$tmp/chain/qemu.env.plain" && grep -qx "imp_name=$IMPORT_PORT" "$tmp/chain/qemu.env.plain" \
+        || die "self-test: a VM without imports is not handed an empty port, and the port's name, explicitly"
+    ! grep -qE 'virtio-serial|virtserialport|import[.]sock' "$tmp/chain/qemu.args.plain" || die "self-test: a VM without imports is given the import port"
+    echo "ci-jobvm: self-test: a VM with imports has a virtio-serial port of its own, on a socket in its directory, and a second serial line to a file; a VM without imports has neither"
     # The proxy enforces the list in force: the installed default, or — when
     # a run made one — that run's copy with its additions. (Found 2026-12-27:
     # the proxy was handed the default whatever the run had prepared, and a
@@ -4097,11 +4458,32 @@ BASE
     local_rehearsal() {
         # --self-test only. $1 = a rendered guest script, $2 = a box: the
         # script's system paths go into it, its console output to $2/out.
+        # $3 = import: its import block too — the port a plain file holding
+        # what a host would have written, and the image's ci-jobvm-import a
+        # stand-in that records what it was given and takes the directory
+        # ($3 = import-plain: no stand-in — an image without one).
+        local extra=()
         rm -rf "$2"; mkdir -p "$2/seed" "$2/work"
+        case "${3:-}" in
+            import|import-plain)
+                extra=(-e "s#/run/ci-jobvm-import#$2/ci-jobvm-import#g" -e "s#/home/runner/[.]ci-jobvm-import#$2/import-dir#g" \
+                       -e "s#/dev/virtio-ports/$IMPORT_PORT#$2/virtio-import#g")
+                { printf '%s\n%d\n' gh-hosts.yml "$(stat -c %s "$tmp/imports/a.txt")"; cat "$tmp/imports/a.txt"; printf 'END\n'; } > "$2/virtio-import"
+                if [ "$3" = import ]; then
+                    extra+=(-e "s#/usr/local/bin/ci-jobvm-import#$stubl/ci-jobvm-import#g")
+                    printf '#!/bin/sh\nprintf "%%s\\n" "$1" > %s\nls -A "$1" > %s\nrm -rf "$1"\n' "$2/handler.args" "$2/handler.ls" > "$stubl/ci-jobvm-import"
+                    chmod 755 "$stubl/ci-jobvm-import"
+                else
+                    rm -f "$stubl/ci-jobvm-import"
+                fi ;;
+        esac
         cp "$sl/checkout.tar" "$2/seed/$SHELL_TARBALL"
+        # the second serial line is a file here: each line said on it is
+        # appended — a serial port keeps what was said, a file's `>` would not
         sed -e "s#exec >/dev/console 2>&1#exec >$2/out 2>\&1#" -e "s#/home/runner/work#$2/work#g" -e "s#/run/ci-jobvm-seed#$2/seed#g" \
-            -e "s#/etc/profile[.]d#$2/etc/profile.d#g" -e "s#/run/ci-jobvm-shell[.]rc#$2/rc#g" -e "s#/dev/ttyS1#$2/ttyS1#g" \
-            -e "s#^agetty=/usr/sbin/agetty#agetty=$stubl/agetty#" "$1" > "$2/run"
+            -e "s#/etc/profile[.]d#$2/etc/profile.d#g" -e "s#/run/ci-jobvm-shell[.]rc#$2/rc#g" -e "s#>/dev/ttyS1#>>$2/ttyS1#g" -e "s#/dev/ttyS1#$2/ttyS1#g" \
+            -e "s#^agetty=/usr/sbin/agetty#agetty=$stubl/agetty#" "${extra[@]}" "$1" > "$2/run"
+        : > "$2/ttyS1"
         PATH="$stubl:$PATH" sh "$2/run" </dev/null 3>"$2/agetty.args" || true
     }
     guest_script_shell 3128 command sh -c 'cat modified.txt; pwd; echo "proxy $https_proxy"; test ! -e ignored.txt && test ! -e target/out.o && echo no-ignored; exit 3' 'arg with space' > "$sl/cmd.run"
@@ -4130,6 +4512,146 @@ BASE
     ! grep -qiE 'Bad substitution|not found|No such file|nonexistent' "$sl/boxs/out" || die "self-test: the shell's guest script stumbles where it runs: $(grep -iE 'Bad substitution|not found|No such file|nonexistent' "$sl/boxs/out" | sed -n '1p' | cut -c1-160)"
     grep -qxF "cd $sl/boxs/work" "$sl/boxs/etc/profile.d/ci-jobvm-shell.sh" || die "self-test: the login the rehearsal writes does not start in the work directory"
     echo "ci-jobvm: self-test: both local-mode guest scripts run to poweroff under $(readlink -f /bin/sh) with stand-ins — the command reads the unpacked files in the work directory with the proxy, and the host reads its status (3) off the console"
+    # ... and with imports: the same scripts, with the import block between
+    # the checkout and what the VM is for. Nothing of an import is in them —
+    # not its path, not its bytes: only how many. The block's receiver is
+    # Python 3, written by the tool: as rendered, it compiles.
+    mkdir -p "$tmp/imports"
+    printf 'a credential fixture\n' > "$tmp/imports/a.txt"
+    python3 -c 'import os, sys; open(sys.argv[1], "wb").write(os.urandom(300000))' "$tmp/imports/random.bin"
+    IMPORTS=("a.txt=$tmp/imports/a.txt" "random.bin=$tmp/imports/random.bin")
+    guest_script_shell 3128 command true > "$sl/cmdi"
+    guest_script_shell 3128 shell xterm-256color > "$sl/shi"
+    IMPORTS=("gh-hosts.yml=$tmp/imports/a.txt")
+    guest_script_shell 3128 command true > "$sl/cmdi1"
+    guest_script_shell 3128 command cat /home/runner/.ci-jobvm-import/gh-hosts.yml > "$sl/cmdi2"
+    IMPORTS=()
+    for f in cmdi shi cmdi1 cmdi2; do
+        sh -n "$sl/$f" || die "self-test: the local-mode guest script with imports ($f) does not parse under $(readlink -f /bin/sh)"
+        ! grep -qF "$tmp/imports" "$sl/$f" || die "self-test: the path of an import is in the guest script ($f) — it is the host's, not the seed disc's"
+    done
+    l_tari=$(l_of cmdi 'tar --no-same-owner -xf'); l_impi=$(l_of cmdi '^mkdir -m 700 /run/ci-jobvm-import$')
+    l_csi=$(l_of cmdi 'CI_JOBVM: command starts'); l_runi=$(l_of cmdi 'runuser -u runner -- env HOME=/home/runner USER=runner LOGNAME=runner PWD=')
+    l_hli=$(l_of cmdi '/usr/local/bin/ci-jobvm-import "\$import_dir"')
+    { [ -n "$l_tari" ] && [ -n "$l_impi" ] && [ -n "$l_hli" ] && [ -n "$l_csi" ] && [ -n "$l_runi" ] \
+        && [ "$l_tari" -lt "$l_impi" ] && [ "$l_impi" -lt "$l_hli" ] && [ "$l_hli" -lt "$l_csi" ] && [ "$l_csi" -lt "$l_runi" ]; } \
+        || die "self-test: the guest does not take its imports between the checkout and the command — the image's handler in between (lines: tar $l_tari, import $l_impi, handler $l_hli, command starts $l_csi, run $l_runi)"
+    l_imph=$(l_of shi '^mkdir -m 700 /run/ci-jobvm-import$'); l_gh=$(l_of shi '^setsid "\$agetty" --autologin runner')
+    { [ -n "$l_imph" ] && [ -n "$l_gh" ] && [ "$l_imph" -lt "$l_gh" ]; } || die "self-test: the guest does not take its imports before the shell's login is offered (lines: import $l_imph, getty $l_gh)"
+    sed -n "/^cat > \/run\/ci-jobvm-import\/receive.py <<'PY'\$/,/^PY\$/p" "$sl/cmdi" | sed '1d;$d' > "$sl/receive.py"
+    python3 -m py_compile "$sl/receive.py" || die "self-test: the import receiver, as the guest script renders it, does not compile"
+    grep -qF 'echo "CI_JOBVM_IMPORT: done" >/dev/ttyS1 2>/dev/null || true' "$sl/cmdi1" || die "self-test: the guest does not say on its second serial line that its imports are done"
+    # Both ends of the import protocol, as the tool runs them, against each
+    # other: the host's sender (send_imports) and the guest's receiver (as
+    # rendered above). The port stands in for a virtio-serial one — a pty,
+    # relayed at once, both ways, to the socket the sender connects to — and
+    # the sender starts half a second late, as a host that has not connected
+    # yet. (Both were seen in real VMs, 2026-12-27: the guest read its port
+    # before the host connected and took the empty answer for an end; and
+    # what the host wrote just before it hung up was dropped — hence a word
+    # from the guest for every file, and one at the end.)
+    cat > "$sl/port.py" <<'PORT'
+import os, pty, socket, subprocess, sys, threading, tty
+sock, receiver, outdir, log = sys.argv[1:5]
+master, slave = pty.openpty()
+tty.setraw(slave)                         # bytes as they are, both ways
+sname = os.ttyname(slave)
+os.close(slave)                           # the receiver is to be the one holding the guest's end
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock)
+srv.listen(1)
+srv.settimeout(60)
+with open(log, "wb") as l:
+    r = subprocess.Popen([sys.executable, receiver, sname, outdir, "60"], stdin=subprocess.DEVNULL, stdout=l, stderr=subprocess.STDOUT)
+try:
+    conn, _ = srv.accept()
+except socket.timeout:
+    r.kill(); r.wait(); conn = None
+    print("the sender never connected"); sys.exit(3)
+def put(fd, data):
+    while data:
+        data = data[os.write(fd, data):]
+def to_guest():
+    while True:
+        d = conn.recv(65536)
+        if not d:
+            return
+        put(master, d)
+def to_host():
+    while True:
+        try:
+            d = os.read(master, 65536)
+        except OSError:
+            return                         # the receiver is gone: its end is closed
+        if d:
+            conn.sendall(d)
+threads = [threading.Thread(target=to_guest, daemon=True), threading.Thread(target=to_host, daemon=True)]
+for t in threads:
+    t.start()
+rc = r.wait(timeout=90)
+try:
+    conn.shutdown(socket.SHUT_RDWR)
+except OSError:
+    pass
+for t in threads:
+    t.join(timeout=5)
+conn.close()
+srv.close()
+print("receiver exit %d" % rc)
+sys.exit(rc)
+PORT
+    mkdir -p "$sl/proto"
+    python3 "$sl/port.py" "$sl/proto/import.sock" "$sl/receive.py" "$sl/proto/dir" "$sl/proto/log" > "$sl/proto/bridge.out" 2>&1 &
+    bridge=$!
+    sleep 0.5
+    IMPORTS=("a.txt=$tmp/imports/a.txt" "random.bin=$tmp/imports/random.bin")
+    rc=0; said=$(send_imports "$sl/proto" 2>"$sl/proto/sender.err") || rc=$?
+    IMPORTS=()
+    rc2=0; wait "$bridge" || rc2=$?
+    { [ "$rc" = 0 ] && [ "$rc2" = 0 ]; } \
+        || { echo "ci-jobvm: self-test: the host's sender said:"; sed 's/^/    /' "$sl/proto/sender.err"; [ -f "$sl/proto/log" ] && { echo "ci-jobvm: self-test: the guest's receiver said:"; sed 's/^/    /' "$sl/proto/log"; }; \
+             sed 's/^/    /' "$sl/proto/bridge.out"; die "self-test: (output above) the host's sender and the guest's receiver did not get through the import protocol (sender $rc, port $rc2)"; }
+    a_n=$(stat -c %s "$tmp/imports/a.txt"); r_n=$(stat -c %s "$tmp/imports/random.bin")
+    cmp -s "$tmp/imports/a.txt" "$sl/proto/dir/a.txt" && cmp -s "$tmp/imports/random.bin" "$sl/proto/dir/random.bin" \
+        || die "self-test: what the guest received is not the bytes the host sent"
+    [ "$(stat -c %a "$sl/proto/dir/a.txt")" = 600 ] && [ "$(stat -c %a "$sl/proto/dir/random.bin")" = 600 ] \
+        || die "self-test: an import is not the VM user's private file in the VM"
+    for line in "CI_JOBVM: import a.txt: $a_n bytes" "CI_JOBVM: import random.bin: $r_n bytes" "CI_JOBVM: imports received: 2 file(s)"; do
+        grep -qxF -- "$line" "$sl/proto/log" || die "self-test: the guest's receiver does not say '$line' (said: $(tr '\n' '|' < "$sl/proto/log"))"
+    done
+    [ -z "$said" ] || die "self-test: the sender writes to its output: $said"
+    [ "$(cat "$sl/proto/sender.err")" = "ci-jobvm: imports sent after boot: 2 file(s) — a.txt ($a_n bytes); random.bin ($r_n bytes)" ] \
+        || die "self-test: the host's sender does not say what it sent — how many files, by name and by size, and nothing else (said: $(cat "$sl/proto/sender.err"))"
+    ! grep -rq 'credential fixture' "$sl/proto/sender.err" "$sl/proto/log" "$sl/proto/bridge.out" \
+        || die "self-test: what an import holds is in a word of the protocol"
+    echo "ci-jobvm: self-test: the host's sender and the guest's receiver get the import protocol through to each other — two files, one of 300000 bytes, whole and private; a word per file, one at the end; nothing of what they hold in any log"
+    # ... and the block runs to the command here, under /bin/sh: the guest
+    # says on its second serial line that it reads its port, takes what came,
+    # lets the image's handler act on it as the VM user, and the handler's
+    # directory is gone before the command starts.
+    local_rehearsal "$sl/cmdi1" "$sl/boxi" import
+    grep -q 'STUB systemctl poweroff' "$sl/boxi/out" || { echo "ci-jobvm: self-test: the guest script with imports never reached poweroff; its output:"; sed 's/^/    /' "$sl/boxi/out"; die "self-test: (output above)"; }
+    ! grep -qiE 'Bad substitution|not found|No such file|nonexistent' "$sl/boxi/out" || die "self-test: the guest script with imports stumbles where it runs: $(grep -iE 'Bad substitution|not found|No such file|nonexistent' "$sl/boxi/out" | sed -n '1p' | cut -c1-160)"
+    l1=$(grep -n 'CI_JOBVM: imports wanted: 1 file(s); asking' "$sl/boxi/out" | sed -n '1{s/:.*//;p;}')
+    l2=$(grep -n "CI_JOBVM: import gh-hosts.yml: $a_n bytes" "$sl/boxi/out" | sed -n '1{s/:.*//;p;}')
+    l3=$(grep -n 'CI_JOBVM: imports handled by the image' "$sl/boxi/out" | sed -n '1{s/:.*//;p;}')
+    l4=$(grep -n 'CI_JOBVM: command starts' "$sl/boxi/out" | sed -n '1{s/:.*//;p;}')
+    l5=$(grep -n 'STUB systemctl poweroff' "$sl/boxi/out" | sed -n '1{s/:.*//;p;}')
+    { [ -n "$l1" ] && [ -n "$l2" ] && [ -n "$l3" ] && [ -n "$l4" ] && [ -n "$l5" ] && [ "$l1" -lt "$l2" ] && [ "$l2" -lt "$l3" ] && [ "$l3" -lt "$l4" ] && [ "$l4" -lt "$l5" ]; } \
+        || die "self-test: the guest's rehearsal does not ask, take, hand over, start the command and power off — in that order (lines $l1 $l2 $l3 $l4 $l5)"
+    { [ "$(cat "$sl/boxi/ttyS1" 2>/dev/null)" = "$(printf 'CI_JOBVM_IMPORT: ready\nCI_JOBVM_IMPORT: done')" ]; } \
+        || die "self-test: the guest does not say on its second serial line that it reads its import port, and that it is done (said: $(cat "$sl/boxi/ttyS1" 2>/dev/null | tr '\n' '|'))"
+    { [ "$(cat "$sl/boxi/handler.args" 2>/dev/null)" = "$sl/boxi/import-dir" ] && [ "$(cat "$sl/boxi/handler.ls" 2>/dev/null)" = 'gh-hosts.yml' ]; } \
+        || die "self-test: the image's handler is not given the directory of what arrived, and that alone (got: $(cat "$sl/boxi/handler.args" 2>/dev/null); in it: $(cat "$sl/boxi/handler.ls" 2>/dev/null | tr '\n' ' '))"
+    { [ ! -e "$sl/boxi/import-dir" ] && [ ! -e "$sl/boxi/ci-jobvm-import" ]; } || die "self-test: the directory of what arrived, or the receiver's place, is still there after the imports"
+    { [ "$(tail -n 2 "$sl/boxi/virtio-import")" = "$(printf 'OK gh-hosts.yml\nBYE')" ]; } \
+        || die "self-test: the guest does not answer the host: a word for the file, and one at the end (last lines: $(tail -n 2 "$sl/boxi/virtio-import" | tr '\n' '|'))"
+    # an image without a handler: what arrived is the command's, where it was put
+    local_rehearsal "$sl/cmdi2" "$sl/boxj" import-plain
+    for line in "CI_JOBVM: note: this image has no ci-jobvm-import — the 1 file(s) are in $sl/boxj/import-dir for the command" 'a credential fixture' 'CI_JOBVM_SHELL: exit 0'; do
+        grep -qxF -- "$line" "$sl/boxj/out" || { echo "ci-jobvm: self-test: an image without a handler: the rehearsal does not print '$line'; its output:"; sed 's/^/    /' "$sl/boxj/out"; die "self-test: (output above)"; }
+    done
+    echo "ci-jobvm: self-test: the guest script with imports runs to poweroff under $(readlink -f /bin/sh) — it says on its second serial line that it reads its port, takes what came as the VM user's private files, hands them to the image's handler as the VM user, answers the host per file, and the command starts after; an image without a handler leaves them to the command"
     # The exit line: there → its code, the last one; absent, malformed, or not a
     # status a process can have → a failure, never a code.
     printf 'CI_JOBVM: checkout: 4 entries\r\nhello\r\nCI_JOBVM_SHELL: exit 3\r\n' > "$sl/c1"
@@ -4179,14 +4701,43 @@ BASE
     take
     [ "$a" = "$(printf 'partial line\nCI_JOBVM: two')" ] || die "self-test: a finished line is not shown once, whole, without its CR (got: $(printf '%s' "$a" | tr '\n' '|'))"
     echo "ci-jobvm: self-test: the console is shown whole-line by whole-line, without the serial CR, each line once, from the guest's first line — and a command's up to its exit line"
-    # The layer is on the disk, under the store, and goes with the VM; nothing
-    # in local mode talks to GitHub; the namespace and the tunnel gate it like
-    # every other command that boots a VM. (Read from the source: running it
-    # needs a namespace, a tunnel and a VM.)
+    # The layer goes with the VM — on the disk under the store, or in
+    # memory, on the layer mount of the run's own, as a job VM's is: with
+    # --layer-tmpfs, or with an import (an import is a credential, and where
+    # the VM writes it is no place on a disk); never in the old place. Nothing
+    # in local mode talks to GitHub; the namespace and the tunnel gate it
+    # like every other command that boots a VM. (Read from the source for the
+    # command; the decision itself, and the refusals of the mount, are run.)
     case "$SHELL_RUNS" in "$STORE"/*) ;; *) die "self-test: a local-mode VM's layer is not under the store ($SHELL_RUNS)";; esac
     case "$SHELL_RUNS" in "$RAM"|"$RAM"/*|"$RAM_MOUNT_PARENT"|"$RAM_MOUNT_PARENT"/*) die "self-test: a local-mode VM's layer is in tmpfs ($SHELL_RUNS)";; esac
     body_of cmd_shell | grep -F 'dir=$SHELL_RUNS/$id' >/dev/null || die "self-test: a local-mode VM's directory is not under $SHELL_RUNS"
-    ! body_of cmd_shell | grep -qE '\$RAM|RAM_MOUNT|need_tmpfs_ram' || die "self-test: local mode uses the layer mount or the old place"
+    ! body_of cmd_shell | grep -qE '\$RAM([^_A-Z]|$)' || die "self-test: local mode uses the old layer place"
+    body_of cmd_shell | grep -F 'if shell_layer_in_ram; then' >/dev/null || die "self-test: a local-mode VM's layer is not put in memory by the one decision"
+    l_t=$(body_of cmd_shell | grep -n -F 'trap cleanup EXIT INT TERM' | sed -n '1{s/:.*//;p;}'); l_m=$(body_of cmd_shell | grep -n -F 'ram_mount ' | sed -n '1{s/:.*//;p;}')
+    { [ -n "$l_t" ] && [ -n "$l_m" ] && [ "$l_t" -lt "$l_m" ]; } || die "self-test: a local-mode VM's layer mount is made before the exit trap is armed to take it away"
+    body_of cmd_shell | grep -F 'ram_unmount' >/dev/null && body_of cleanup | grep -F 'ram_unmount' >/dev/null || die "self-test: the memory a local-mode VM's layer held is not given back on the way out, and on a signal too"
+    body_of cleanup | grep -F 'rm -f "$SHELL_RUNS/$CUR_ID.tmpfs.pid"' >/dev/null || die "self-test: the one-at-a-time marker of a layer in memory outlives the VM on the way out"
+    SHELL_TMPFS='' IMPORTS=()
+    shell_layer_in_ram && die "self-test: a session without imports and without --layer-tmpfs has its layer in memory"
+    SHELL_TMPFS=1; shell_layer_in_ram || die "self-test: --layer-tmpfs does not put the layer in memory"
+    SHELL_TMPFS=''; IMPORTS=(a=/x); shell_layer_in_ram || die "self-test: an import does not put the layer in memory"
+    SHELL_TMPFS=1; shell_layer_in_ram || die "self-test: --layer-tmpfs with an import does not put the layer in memory"
+    SHELL_TMPFS='' IMPORTS=()
+    # Imports go in when the guest says it reads its port — then, and only
+    # then — and a VM whose imports could not be sent is ended: its command
+    # never runs without them. Never an argument of anything, never a log
+    # line, never the seed disc: the list reaches the sender on a descriptor,
+    # and the seed disc is made from the checkout alone.
+    body_of wait_shell_vm | grep -F 'grep -aq "^CI_JOBVM_IMPORT: ready" "$dir/shell-status.log"' >/dev/null || die "self-test: imports are sent before the guest says it reads its port"
+    body_of wait_shell_vm | grep -F 'send_imports "$dir" || reason=' >/dev/null || die "self-test: a VM whose imports could not be sent is not ended"
+    # (on descriptor 3 alone: the list is the heredoc of that descriptor —
+    # its one line there, and nowhere else in the sender)
+    l_l1=$(body_of send_imports | grep -n -F '3<<LIST' | cut -d: -f1); l_l2=$(body_of send_imports | grep -n -x 'LIST' | cut -d: -f1)
+    l_li=$(body_of send_imports | grep -n -F '${IMPORTS[@]}' | cut -d: -f1)
+    { [ -n "$l_l1" ] && [ -n "$l_l2" ] && [ "$l_l1" -lt "$l_l2" ] && [ "$l_li" = "$((l_l1 + 1))" ]; } \
+        || die "self-test: the list of imports does not reach the sender on a descriptor of its own, and nowhere else (lines: $l_l1 $l_li $l_l2)"
+    ! body_of send_imports | grep -qE '^( *)printf .*(IMPORTS|path|data)|^( *)echo .*(IMPORTS|path|data)|logger' || die "self-test: the sender writes the list of imports to its output"
+    ! body_of make_seed | grep -qF 'IMPORTS' || die "self-test: an import goes onto the seed disc"
     body_of cmd_shell | grep -F 'teardown_vm "$dir" no-log' >/dev/null || die "self-test: a local-mode VM's layer is not removed when it ends, or its console is kept in the store"
     body_of cmd_shell | grep -F 'rmdir "$SHELL_RUNS"' >/dev/null && body_of cleanup | grep -F 'rmdir "$SHELL_RUNS"' >/dev/null \
         || die "self-test: the directory holding local-mode layers is not taken away when it is empty — on the way out, and on a signal too"
@@ -4199,7 +4750,7 @@ BASE
     [ "$SHELL_LIFETIME" = 3600 ] || die "self-test: a local-mode VM's default maximum lifetime is not one hour ($SHELL_LIFETIME s)"
     { [ "$BOOT_TIMEOUT" = 120 ] && body_of wait_shell_vm | grep -F '"$BOOT_TIMEOUT"' >/dev/null; } \
         || die "self-test: a local-mode VM that has not reached its start-up script is not ended two minutes after boot"
-    echo "ci-jobvm: self-test: a local-mode VM's layer is on disk under the store and removed with the VM; its console is not kept; nothing in local mode talks to GitHub; the namespace, the tunnel and the proxy gate it like a job (read from the source — the command itself is not run here)"
+    echo "ci-jobvm: self-test: a local-mode VM's layer is on disk under the store — or, with an import or --layer-tmpfs, on the run's own bounded mount in memory — and goes with the VM on every exit path; its console is not kept; nothing in local mode talks to GitHub; the namespace, the tunnel and the proxy gate it like a job; imports go in only once the guest says it reads its port, and a VM without them is ended"
     # The command line: what is refused, and where.
     for args in "shell" "shell --dir x" "shell --profile p --" "dry-run --dir x" "dry-run -- true" "run --repo o/r -- true"; do
         # shellcheck disable=SC2086
@@ -4216,6 +4767,46 @@ BASE
     { [ "$rc" = 2 ] && case "$out" in *'shell --profile FILE [--dir CHECKOUT]'*'-- COMMAND…'*'lost with it'*'125'*) true;; *) false;; esac; } \
         || die "self-test: the usage does not say how shell is used, what becomes of changes made in the VM, or its exit code (rc=$rc)"
     echo "ci-jobvm: self-test: shell without a profile, a \"--\" with nothing after it, and --dir or -- on another command are usage errors; a command — or no \"--\" at all — passes the option check and stops at the namespace when there is none"
+    for args in "run --repo o/r --import a=f -- true" "run --repo o/r --layer-tmpfs -- true" "dry-run --dir x --import a=f" "dry-run --dir x --layer-tmpfs -- true" "image build --profile p --import a=f" "shell --import" "shell --profile p --dir . --ram-limit-gb 2 -- true"; do
+        # shellcheck disable=SC2086
+        rc=0; "$0" $args >/dev/null 2>&1 || rc=$?
+        [ "$rc" = 2 ] || die "self-test: '$args' was not refused as a usage error (rc=$rc)"
+    done
+    for form in "--layer-tmpfs -- true" "--layer-tmpfs --ram-limit-gb 2 -- true" "--import a=b -- true" "--import a=b --ram-limit-gb 2 -- true"; do
+        rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" shell --profile "$HERE/ci-jobvm-profiles/tollgate-s3-rs.sh" --dir . $form 2>&1 >/dev/null) || rc=$?
+        { [ "$rc" != 2 ] && case "$out" in *'no CI network'*) true;; *) false;; esac; } \
+            || die "self-test: 'shell … $form' did not pass the option check and stop at the namespace (rc=$rc: $(printf '%s' "$out" | sed -n '1p' | cut -c1-160))"
+    done
+    rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" shell --profile "$HERE/ci-jobvm-profiles/tollgate-s3-rs.sh" --dir . --import a=b --ram-limit-gb 1.5 -- true 2>&1 >/dev/null) || rc=$?
+    { [ "$rc" = 2 ] && case "$out" in *'--ram-limit-gb must'*) true;; *) false;; esac; } \
+        || die "self-test: --ram-limit-gb 1.5 on a shell with an import was not refused as a fraction (rc=$rc)"
+    rc=0; out=$("$0" --help 2>&1) || rc=$?
+    { [ "$rc" = 2 ] && case "$out" in *'--import NAME=FILE'*'--layer-tmpfs'*'every time it boots'*) true;; *) false;; esac; } \
+        || die "self-test: the usage does not say what --import and --layer-tmpfs are for (rc=$rc)"
+    # --import NAME=FILE: a plain name, a readable regular file of at most
+    # IMPORT_MAX_BYTES, a name given once — every refusal says which and why.
+    printf 'x=y\n' > "$tmp/imports/x=y"
+    head -c "$IMPORT_MAX_BYTES" /dev/zero > "$tmp/imports/exactly-max"
+    head -c $((IMPORT_MAX_BYTES + 1)) /dev/zero > "$tmp/imports/too-big"
+    for good in "a.txt=$tmp/imports/a.txt" "x=$tmp/imports/x=y" "a.b_c-d+e=$tmp/imports/a.txt" "random.bin=$tmp/imports/random.bin" "max=$tmp/imports/exactly-max"; do
+        out=$(import_ok "$good" 2>&1) || die "self-test: --import '$good' was refused: $out"
+    done
+    import_names_unique "a=$tmp/imports/a.txt" "b=$tmp/imports/a.txt" || die "self-test: two imports of different names are taken for one name given twice"
+    for bad in "a/b=$tmp/imports/a.txt" "a b=$tmp/imports/a.txt" "..=$tmp/imports/a.txt" ".=$tmp/imports/a.txt" "a.txt=" "=$tmp/imports/a.txt" "a.txt=$tmp/imports" \
+               "a.txt=$tmp/imports/no-such-file" "a.txt=$tmp/imports/too-big" "a.txt" "" "a.txt=$tmp/imports/a.txt"$'\n'"more"; do
+        rc=0; out=$(import_ok "$bad" 2>&1) || rc=$?
+        { [ "$rc" = 1 ] && [ -n "$out" ]; } || die "self-test: --import '$(printf '%q' "$bad")' was taken for an import, or refused without a word (rc=$rc)"
+    done
+    import_names_unique "a=$tmp/imports/a.txt" "a=$tmp/imports/random.bin" && die "self-test: a name given twice in --import is not refused"
+    # ... before anything is made: no layer mount, no proxy, no VM comes
+    # before the last import is checked (read from the source: running it
+    # needs a namespace and a tunnel).
+    l_io=$(body_of cmd_shell | grep -n -F 'import_ok "$spec" || exit 2' | sed -n '1{s/:.*//;p;}')
+    l_rm=$(body_of cmd_shell | grep -n -F 'ram_mount ' | sed -n '1{s/:.*//;p;}'); l_sp=$(body_of cmd_shell | grep -n -F 'start_proxy "$port"' | sed -n '1{s/:.*//;p;}')
+    l_sv=$(body_of cmd_shell | grep -n -F 'start_vm "$dir"' | sed -n '1{s/:.*//;p;}')
+    { [ -n "$l_io" ] && [ -n "$l_rm" ] && [ -n "$l_sp" ] && [ -n "$l_sv" ] && [ "$l_io" -lt "$l_rm" ] && [ "$l_io" -lt "$l_sp" ] && [ "$l_io" -lt "$l_sv" ]; } \
+        || die "self-test: something is made before the imports are checked (lines: check $l_io, mount $l_rm, proxy $l_sp, VM $l_sv)"
+    echo "ci-jobvm: self-test: --import is shell's alone, NAME=FILE with a plain NAME, a readable regular FILE of at most $IMPORT_MAX_BYTES bytes, each name once — refused before anything is made, saying which and why; --layer-tmpfs and an import put the layer in memory, where --ram-limit-gb applies"
     if command -v genisoimage >/dev/null 2>&1 && command -v xorriso >/dev/null 2>&1; then
         cp "$tmp/dry" "$tmp/user-data"; printf 'instance-id: t\n' > "$tmp/meta-data"
         printf 'not a tarball, but a file of that name\n' > "$tmp/$SHELL_TARBALL"
@@ -4427,19 +5018,18 @@ load_profile() {
     # Nothing of a profile loaded before may survive into this one.
     unset PROFILE_NAME PROFILE_LAYER PROFILE_FEATURES PROFILE_PACKAGES PROFILE_RUST_TOOLCHAIN \
         PROFILE_RUST_COMPONENTS PROFILE_RUST_TARGETS PROFILE_RUST_EXTRA_TOOLCHAINS PROFILE_CARGO_INSTALL \
-        PROFILE_PROJECT_URL PROFILE_PROJECT_REF PROFILE_RUNNER_VERSION PROFILE_RUNNER_SHA256 \
+        PROFILE_PROJECT_URL PROFILE_PROJECT_REF PROFILE_RUNNER_VERSION PROFILE_RUNNER_SHA256 PROFILE_BUILD_HOOK \
         RUST_TOOLCHAIN_SOURCE RUST_TOOLCHAIN_BLOB RUST_TOOLCHAIN_VERSION
     # A profile declares itself first — its first line that says anything
     # is PROFILE_NAME — and a file that does not is refused before any of
-    # its lines runs. --self-test takes every file of the profiles'
-    # directory in turn, and whatever a file does when it is loaded runs on
-    # the host: a list of steps left there is not a profile, and must not
-    # get as far as its first one.
+    # its lines run. (Seen 2026-12-27: a build hook left among the profiles
+    # was loaded as one by --self-test's glob — a hook is a list of the
+    # guest's build steps, and there they ran on the host.)
     [ -r "$p" ] || die "no profile at $p"
     first=$(grep -vE '^[[:space:]]*(#|$)' "$p" | head -n 1 || true)
     case "$first" in
         PROFILE_NAME=*) ;;
-        *) die "not a profile: $p does not begin with PROFILE_NAME" ;;
+        *) die "not a profile: $p does not begin with PROFILE_NAME (a build hook is named by a profile's PROFILE_BUILD_HOOK, and is never loaded as a profile)" ;;
     esac
     # shellcheck source=/dev/null
     . "$p"
@@ -4447,6 +5037,17 @@ load_profile() {
     PROFILE=$(basename "$p" .sh)
     PROFILE_LAYER=${PROFILE_LAYER:-project}
     case "$PROFILE_LAYER" in core|project) ;; *) die "$p: PROFILE_LAYER must be core or project" ;; esac
+    # A project's own build steps, beyond its features and packages: public
+    # files only — an image is what every session of it boots, so no
+    # credential is ever written by one. A file, read as sh, before anything
+    # is made; and its path, relative to this tree, is made absolute.
+    PROFILE_BUILD_HOOK=${PROFILE_BUILD_HOOK:-}
+    if [ -n "$PROFILE_BUILD_HOOK" ]; then
+        [ "$PROFILE_LAYER" = project ] || die "$p: PROFILE_BUILD_HOOK is for a project image — the core is built by this tool's own script"
+        case "$PROFILE_BUILD_HOOK" in /*) ;; *) PROFILE_BUILD_HOOK=$(readlink -m -- "$HERE/../$PROFILE_BUILD_HOOK") ;; esac
+        { [ -f "$PROFILE_BUILD_HOOK" ] && [ -r "$PROFILE_BUILD_HOOK" ]; } || die "$p: PROFILE_BUILD_HOOK is not a readable file: $PROFILE_BUILD_HOOK"
+        sh -n "$PROFILE_BUILD_HOOK" 2>/dev/null || die "$p: PROFILE_BUILD_HOOK does not parse as sh: $PROFILE_BUILD_HOOK"
+    fi
     PROFILE_FEATURES=${PROFILE_FEATURES:-}
     [ -n "$PROFILE_FEATURES" ] || die "$p: PROFILE_FEATURES is not set (known: $(feature_list))"
     for f in $PROFILE_FEATURES; do feature_apt "$f" >/dev/null; done
@@ -5073,6 +5674,12 @@ guest_project_script() {
     fi
     for f in $PROFILE_FEATURES; do guest_feature_project "$f"; done
     has_word "$PROFILE_FEATURES" rust && guest_toolchain_record "$EFF_RUST_TOOLCHAIN"
+    # the project's own steps, verbatim: run_step, as_runner and apt_install of
+    # the prelude are its tools, as they are of the features above it
+    if [ -n "${PROFILE_BUILD_HOOK:-}" ]; then
+        guest_echo "build hook: $(basename "$PROFILE_BUILD_HOOK")"
+        cat "$PROFILE_BUILD_HOOK"
+    fi
     guest_package_export
     guest_epilogue
 }
@@ -5426,6 +6033,14 @@ while [ $# -gt 0 ]; do
             shift 2 ;;
         --profile) PROFILE_FILE=${2:?}; shift 2 ;;
         --dir) SHELL_DIR=${2:?}; shift 2 ;;
+        --import)
+            # what the session sends in after the VM has booted; checked by cmd_shell, whole
+            [ "$cmd" = shell ] || { printf 'ci-jobvm: --import is an option of shell, not of %s\n\n' "$cmd" >&2; usage; }
+            [ $# -ge 2 ] || usage
+            IMPORTS+=("${2:?}"); shift 2 ;;
+        --layer-tmpfs)
+            [ "$cmd" = shell ] || { printf 'ci-jobvm: --layer-tmpfs is an option of shell, not of %s\n\n' "$cmd" >&2; usage; }
+            SHELL_TMPFS=1; shift ;;
         --) [ "$cmd" = shell ] || { printf 'ci-jobvm: unknown option for %s: --\n\n' "$cmd" >&2; usage; }
             # a `--` with nothing after it is neither a command nor "no -- at all"
             [ $# -ge 2 ] || { printf 'ci-jobvm: nothing follows -- : give the command the VM runs, or no -- at all for a shell\n\n' >&2; usage; }
@@ -5445,10 +6060,12 @@ if [ -n "$SESSION_LABEL" ]; then
     [ "$cmd" = run ] || { printf 'ci-jobvm: --session-label is an option of run, not of %s\n\n' "$cmd" >&2; usage; }
     session_label_ok "$SESSION_LABEL" || { printf 'ci-jobvm: not a session label: %q — ci- plus 8 lower-case hex digits, e.g. ci-0badf00d\n\n' "$SESSION_LABEL" >&2; usage; }
 fi
-# Only a run whose layers are on a mount takes a limit: `shell` and `image
-# build` keep theirs on disk.
-if [ -n "$RAM_LIMIT_GIVEN" ] && [ "$cmd" != run ] && [ "$cmd" != dry-run ] && [ "$cmd" != image-verify ]; then
-    printf 'ci-jobvm: --ram-limit-gb is an option of run, dry-run and image verify, not of %s\n\n' "$cmd" >&2; usage
+# Only a run whose layers are on a mount takes a limit: `image build` keeps
+# its on disk; `shell` keeps its on disk unless its layer is in memory
+# (--layer-tmpfs, or an --import).
+if [ -n "$RAM_LIMIT_GIVEN" ] && [ "$cmd" != run ] && [ "$cmd" != dry-run ] && [ "$cmd" != image-verify ] \
+        && { [ "$cmd" != shell ] || ! shell_layer_in_ram; }; then
+    printf 'ci-jobvm: --ram-limit-gb is an option of run, dry-run and image verify — and of shell whose layer is in memory (--layer-tmpfs, or an --import) — not of %s\n\n' "$cmd" >&2; usage
 fi
 # `shell`: the profile names the image, a command (if any) follows `--`, and
 # --dir is nobody else's — all refused here, whole, before anything is made.

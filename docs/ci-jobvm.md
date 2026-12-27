@@ -52,6 +52,7 @@ factory's registration token is whatever `gh` is logged in as.
 | `tools/ci-jobvm-egress.py` | the egress proxy (Python 3, standard library only) |
 | `tools/ci-jobvm-allow.list` | the default allowlist: GitHub's documented hosts, Debian, Rust |
 | `tools/ci-jobvm-profiles/<project>.sh` | what a project's job VM needs: feature flags and the dependencies it adds. `core.sh` is the shared core; every other is a layer on it |
+| `tools/ci-jobvm-profiles/hooks/<project>.sh` | a project's own build steps (`PROFILE_BUILD_HOOK`), kept out of the profiles' directory: a hook is not a profile, and is refused as one |
 | `tools/ci-jobvm-check-toolchain.sh` | baked into every image as `/usr/local/bin/ci-jobvm-check-toolchain`: the first step of a lane workflow after checkout — is the toolchain rustup picks for this repository the one the image was built with? |
 
 ### The images: a core, and one layer per project
@@ -88,6 +89,23 @@ build VM. An exact version only (`MAJOR.MINOR.PATCH`): `stable`, `nightly`,
 found. The manifest records `rust_toolchain_source=repo` and the file's git
 blob sha (`rust_toolchain_file_sha`), so a build says exactly which pin it
 was built for. Empty still means the core's.
+
+`PROFILE_BUILD_HOOK=<file>` (a project layer only) is the project's own
+build steps beyond its features and packages: a file of `sh`, relative to
+the tree, rendered whole into the build script after the features and before
+the package list, with the build script's helpers to hand (`run_step`,
+`as_runner`, `apt_install`). It is read as `sh` before anything is made, and
+it belongs under `tools/ci-jobvm-profiles/hooks/`, never beside the
+profiles: every profile is found by a glob over that directory, and a hook
+loaded as one would run its steps — the guest's — on the host (seen
+2026-12-27: the self-test's glob took one; nothing ran but its first,
+undefined step; `load_profile` now refuses a file that does not begin with
+`PROFILE_NAME` before any of its lines runs). **A hook writes no
+credential**: an image is what every session boots, so what a hook installs
+is public software only. What a session needs in the way of a login — gh's,
+a model API's — is put in place by the hook's *handler*
+(`/usr/local/bin/ci-jobvm-import`, left in the image by the hook), from
+files the session imports after the VM has booted (section 3, local mode).
 
 The **core image** (`tools/ci-jobvm-profiles/core.sh`) is built once from
 the Debian 13 cloud image, **SHA-512 pinned in the script**: the system,
@@ -398,6 +416,9 @@ for you, by hand, on a machine the tunnel is up on:
 ```sh
 tools/ci-jobvm.sh shell --profile tools/ci-jobvm-profiles/tollgate-s3-rs.sh -- cargo test
 tools/ci-jobvm.sh shell --profile tools/ci-jobvm-profiles/tollgate-s3-rs.sh --dir ../tollgate-s3-rs     # a shell
+# a development VM for specte-rs: its logins go in after the boot, every time (below)
+tools/ci-jobvm.sh shell --profile tools/ci-jobvm-profiles/specte-rs.sh --import gh-hosts.yml=~/.config/gh/hosts.yml \
+    --import opencode-auth.json=~/.local/share/opencode/auth.json -- bash -c 'git clone https://github.com/Amperstrand/specte-rs.git && cd specte-rs/rust && cargo test --locked -p specte-model'
 ```
 
 **What it is.** The VM runs as the unprivileged VM user, in the CI namespace,
@@ -425,9 +446,10 @@ otherwise; it is the first thing to revisit if a build needs the history or
 a version from it.
 
 **One way.** Nothing is shared and nothing comes back: what changes in the
-VM is lost when it ends. The VM's layer is on disk under
-`$CI_JOBVM_STORE/run/`, never the tmpfs, and goes with the VM; its console
-is not kept in the store.
+VM is lost when it ends. The VM's layer goes with the VM — on disk under
+`$CI_JOBVM_STORE/run/` for a session without imports; in memory, on a
+bounded tmpfs of the run's own, as a job VM's is, with `--layer-tmpfs` or
+with an `--import` (both below); its console is not kept in the store.
 
 **A command.** With `-- COMMAND…` the command runs as `runner`, in
 `/home/runner/work`, with `~/.cargo/bin` on the PATH, the six proxy
@@ -450,11 +472,50 @@ so. Ctrl-C is the guest's interrupt, not a way out. The host's `TERM` and
 terminal size are passed in; a later resize of the terminal does not reach
 the guest (`stty` inside it does).
 
+**A credential: `--import NAME=FILE`** (repeatable). No image holds a login,
+and no session puts one on the seed disc: what a session needs — gh's
+`hosts.yml`, a model API's auth file, a config — is sent into the VM *after*
+it has booted, each time it boots. `NAME` is a plain file name (letters,
+digits, dot, underscore, plus, minus; not `.` or `..`), `FILE` a regular
+file of at most 4 MiB that root can read; both are checked before anything
+is made. The guest says on a second serial line that it reads a
+virtio-serial port of its own; then, and only then, does the host write the
+bytes to that port's socket — never an argument of a process, never a log
+line, never the seed disc — and waits for the guest's word per file and one
+at the end. The files arrive as `/home/runner/.ci-jobvm-import/NAME`,
+`runner`'s and mode 600; the image's `/usr/local/bin/ci-jobvm-import`, if
+it has one, acts on them (gh's login, opencode's, a config with the key
+substituted in from the auth file) and removes the directory; an image
+without one leaves them there for the command, and says so. A VM whose
+imports cannot be sent is ended: its command never runs without them. An
+import puts the VM's layer in memory by itself (next paragraph).
+
+**The layer in memory: `--layer-tmpfs`.** With it — or with an `--import` —
+the VM's layer is not on a disk but on a tmpfs of the run's own: bounded
+(`--ram-limit-gb`, else the default: the smaller of 12 GiB and a third of
+what is available, never below 2 GiB), noswap, and unmounted when the VM is
+gone, on every exit path. What the VM writes never reaches a disk — which is
+what a credential written in the VM asks for. A session without imports
+keeps its layer on disk by default: a build's output is no secret, and the
+memory is the host's to keep.
+
+**What a by-hand session puts in** (the owner's ruling, 2026-12-27). A
+session a person starts may import the operator's own logins whole — gh's
+`hosts.yml`, opencode's auth file — every time it boots; nothing narrower
+is asked of it. That reaches by-hand sessions only: an automated guest
+(the continuation work's `agent-dev`) keeps to its own lines — no
+repository-write credential by default, and never a fleet key. And know
+what a token can do from inside: `github.com` is on every allowlist, and a
+token with `gist` or `repo` scope can publish through it — whatever the
+VM's agent can read, it can put there. Which token goes in stays the
+session starter's choice, made knowing that.
+
 **How long.** `--max-lifetime` seconds, the factory's option, with a default
 of one hour here; a VM that has not reached its start-up script 120 s after
 boot is ended. Measured on ai-legion (2026-12-06): `cargo test` on a crate
 without dependencies in 11–20 s wall, the start-up script reached 5.6–7.4 s
-after boot; the shell's prompt about 11 s after start.
+after boot; the shell's prompt about 11 s after start. With imports and a
+real task, 2026-12-27: section 5, "A development session with imports".
 
 **What it is for.** Your own tree, by hand: a test run in the image a job
 would use, a look around in it. The copy takes no review with it. Nothing of
@@ -620,6 +681,27 @@ that had none: the run said so before its first VM and started as before,
 and its layer line is now the row — 1568 MiB, all but a few MiB of it the
 copy-on-write layer. The first machine had run the same job on 2026-12-05
 (74 s job, 120 s VM wall) without measuring what it wrote.
+
+### A development session with imports (ai-legion, 2026-12-27, the specte-rs image)
+
+Measured by hand, one VM at a time (2 vCPU, 2560 MB, the layer on a tmpfs of
+at most 4 GiB), from the session's own log. The VM imported gh's login and
+opencode's auth file, config and instructions (four files, 212–1966 bytes)
+after boot; the script in the VM then did the task itself, and asked opencode
+to do it again:
+
+| Step | Time |
+|---|---|
+| boot to the start-up script | 6.1 s after boot |
+| a shallow clone of Amperstrand/specte-rs (82 MB), through the proxy | 4 s |
+| `cargo test --locked -p specte-model`, cold — crates.io and the `ur` patch from GitHub through the proxy | 73 s, status 0; every test binary `ok`; 1.2 GB of `target/` |
+| the same clone and test, done by opencode itself (`opencode run`, one task, no help) | 226 s; its answer in the three lines asked for: the same commit, `test result: ok. 111 passed` (354 over 20 test binaries, by its count), its cargo command 69 s |
+| the whole session, boot to layer deleted | 314 s (boot, imports and shut-down about 11 s of it); the layer was 2490 MiB as the host saw it |
+| the terminal form, the same four imports, a script at the pseudo-terminal: `id`, `gh auth status`, `exit` | 26 s wall; the layer 18 MiB |
+
+Nothing stayed: no process, no mount, no directory under the store. No
+credential is in the image — it and its backing chain were searched raw
+(24 GiB) for the key and the token — and none is in a log.
 
 ## 6. The egress allowlist
 
@@ -875,6 +957,17 @@ registration, deny-by-default egress with a log.
 - Not verified in local mode: a checkout near the 2 GiB limit; file names
   outside ASCII; a command whose output is not text. The interactive shell
   was driven through a pseudo-terminal by a script, not typed into by hand.
+- An import is a file of at most 4 MiB, sent once per boot: a credential
+  that has to be renewed inside the VM is not renewed — the session ends
+  and the next boot imports again. What the image does with the files is
+  its handler's, fixed when the image was built: a new place for a
+  credential is a new hook, and a new `image build`.
+- A session with imports on a terminal was run once (2026-12-27: the four
+  imports handled while the terminal was live, `gh auth status` as
+  Amperstrand, the import directory gone, `exit` and the VM off; 26 s
+  wall), driven through a pseudo-terminal by a script — not typed into by
+  hand. A host that gives up midway was never run: the VM is then ended by
+  the tool, a path `--self-test` reads from the source.
 
 ## 10. Hardware through labgrid (design — not built, not verified on hardware)
 
