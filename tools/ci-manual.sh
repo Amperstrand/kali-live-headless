@@ -92,6 +92,14 @@ JOBS=() JOBS_FILE=''
 declare -a JOB_NAME=() JOB_CMD=()
 
 has_word() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
+tsv_lines() {
+    # $1 = a TSV file; prints it with a record separator (US, \036) for every
+    # tab, so `IFS=$'\036' read` keeps an EMPTY field where it is — a tab is
+    # IFS whitespace, and `IFS=$'\t' read` collapses the empty field and
+    # shifts every column after it (2026-12-27: a queue row written with an
+    # empty sha lost its run directory that way).
+    tr '\t' '\036' < "$1"
+}
 man_get() { awk -v k="$2" -F= '$1 == k { print substr($0, index($0, "=") + 1); exit }' "$1"; }
 kind_list() { awk -F'\t' '!/^[[:space:]]*#/ && NF >= 2 { print $1 }' "$KINDS_TSV" 2>/dev/null | tr '\n' ' ' | sed 's/ $//'; }
 kind_profile() { awk -F'\t' -v k="$1" '!/^[[:space:]]*#/ && $1 == k { print $2; exit }' "$KINDS_TSV" 2>/dev/null; }
@@ -643,13 +651,17 @@ queue_run() {
     [ -s "$ROOT/${REPO//\//-}/prs.tsv" ] || { log "no open pull request in $REPO"; return 0; }
     [ -e "$q" ] || printf 'number\tsha\tdraft\tstate\tresult\trun\n' > "$q"
     local qn qsha qdraft qtitle state rcode res
-    while IFS=$'\t' read -r qn qsha qdraft _updated qtitle; do
-        state=$(awk -F'\t' -v n="$qn" -v s="$qsha" '$1 == n && $2 == s {print $4}' "$q")
+    while IFS=$'\036' read -r qn qsha qdraft _updated qtitle; do
+        # a done row of that pull request decides, whatever running rows came
+        # after it (a running row with no live queue is a stale one: a queue
+        # that was stopped); a row the first version wrote with an empty sha
+        # counts too
+        state=$(awk -F'\t' -v n="$qn" -v s="$qsha" '$1 == n && ($2 == s || $2 == "") && $4 == "done" { d = 1 } END { print d ? "done" : "" }' "$q")
         case "$state" in done) continue ;; esac
         log "queue: PR #$qn ${qsha:0:7} — $qtitle"
         printf '%s\t%s\t%s\trunning\t-\t-\n' "$qn" "$qsha" "$qdraft" >> "$q"
         rcode=0
-        PR=$n; REF=''; KIND=${KIND_QUEUE:-}
+        PR=$qn; REF=''; KIND=${KIND_QUEUE:-}
         run_one || rcode=$?
         res=fail; [ "$rcode" = 0 ] && res=pass
         publish_run || true
@@ -657,7 +669,7 @@ queue_run() {
         else comment_text >/dev/null; post_report || log "note: the report did not go out for #$qn"; fi
         printf '%s\t%s\t%s\tdone\t%s\t%s\n' "$qn" "$qsha" "$qdraft" "$res" "$RUN_DIR" >> "$q"
         log "queue: PR #$qn $res — $RUN_DIR"
-    done < "$ROOT/${REPO//\//-}/prs.tsv"
+    done < <(tsv_lines "$ROOT/${REPO//\//-}/prs.tsv")
     flock -u 9
     queue_status
 }
@@ -775,12 +787,15 @@ case "$CMD" in
             post_run_dir
         else
             q=$(queue_file); [ -e "$q" ] || die "no queue for $REPO"
-            while IFS=$'\t' read -r qn qsha _qd qstate _qres qdir; do
+            while IFS=$'\036' read -r qn qsha _qd qstate _qres qdir; do
                 [ "$qstate" = "done" ] && [ -d "$qdir" ] && [ ! -e "$qdir/comment.posted" ] || continue
-                PR=$qn
+                # the queue row knows the pull request even where an old run's record does not
                 RUN_DIR=$qdir
-                post_run_dir || true
-            done < "$q"
+                load_run_dir
+                PR=$qn
+                comment_text >/dev/null
+                post_report || true
+            done < <(tsv_lines "$q")
         fi
         ;;
     render)
