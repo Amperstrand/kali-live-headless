@@ -87,7 +87,7 @@ KEEP_RUNS=10
 SCRATCH_HIGH_PCT=60
 CONTEXT_PREFIX=ci-hp
 
-REPO='' PR='' REF='' ALL_PRS='' KIND='' DRY_RUN='' NO_PUBLISH='' TIME_LIMIT=2700 RUN_DIR_OPT=''
+REPO='' PR='' REF='' ALL_PRS='' KIND='' KIND_QUEUE='' DRY_RUN='' NO_PUBLISH='' TIME_LIMIT=2700 RUN_DIR_OPT='' REPO_SET=''
 JOBS=() JOBS_FILE=''
 declare -a JOB_NAME=() JOB_CMD=()
 
@@ -327,6 +327,27 @@ guest_script_lines() {
 
 need_root() { [ "$(id -u)" = 0 ] || die "needs root (the factory does)"; }
 
+load_run_dir() {
+    # From a run's own record (run.conf) and its files: the repository, the
+    # sha, the pull request, the kind; the results, the verdict, the logs' URL.
+    RUN_DIR=${RUN_DIR%/}; RUN_DIR=$(readlink -f "$RUN_DIR")
+    while IFS='=' read -r k v; do
+        case "$k" in repo) REPO=$v ;; sha) PR_SHA=$v ;; head) PR_HEAD=$v ;; draft) PR_DRAFT=$v ;; url) PR_URL=$v ;; pr) PR=$v ;; title) PR_TITLE=$v ;; kind) KIND=$v ;; profile) PROFILE=$v ;; esac
+    done < "$RUN_DIR/run.conf"
+    RESULTS=$RUN_DIR/results.tsv; PASS_N=$(awk -F'\t' '$2 == 0' "$RESULTS" | wc -l); FAIL_N=$(awk -F'\t' '$2 != 0' "$RESULTS" | wc -l)
+    VM_RC=0; grep -q 'CI_JOBVM_SHELL: exit 0' "$RUN_DIR/console.log" 2>/dev/null || VM_RC=125
+    mkdir -p "$RUN_DIR/out/.ci-manual"
+    [ -r "$RUN_DIR/out/.ci-out/ci-manual/results.tsv" ] || cp "$RESULTS" "$RUN_DIR/out/.ci-out/ci-manual/results.tsv"
+    [ -r "$RUN_DIR/published.tsv" ] || : > "$RUN_DIR/published.tsv"
+    LOG_URL=$(awk -F'\t' '$1 == "ci-manual/logs.tgz" {print $5}' "$RUN_DIR/published.tsv")
+}
+
+post_run_dir() {
+    load_run_dir
+    comment_text >/dev/null
+    post_report
+}
+
 run_one() {
     # One run at the resolved sha. Sets RUN_DIR, RESULTS, PASS_N, FAIL_N,
     # VM_RC (the VM's own exit: 125 is a VM that never ran its script).
@@ -560,27 +581,27 @@ comment_text() {
         printf -- '- pull request: #%s — %s\n' "${PR:-—}" "${PR_URL:-https://github.com/$REPO}"
         printf -- '- built and tested on the HP TG01 (`%s` image, one throwaway job VM per run) **outside GitHub Actions** — %s, %s job(s)\n' "$(basename "$PROFILE" .sh)" "$(date -u +%FT%TZ)" "$(wc -l < "$RESULTS")"
         printf '| job | result | seconds |\n|---|---|---|\n'
-        sort -t$'\t' -k4,4 "$RUN_DIR/out/.ci-out/ci-manual/results.tsv" 2>/dev/null | while IFS=$'\t' read -r name rc s log; do
+        sort -t$'\t' -k4,4 "$RUN_DIR/out/.ci-out/ci-manual/results.tsv" 2>/dev/null | while IFS=$'\t' read -r name rc s _log; do
             printf '| %s | %s | %s |\n' "$name" "$( [ "$rc" = 0 ] && printf 'pass' || printf '**fail**' )" "$s"
         done
         if [ -s "$RUN_DIR/out/.ci-out/ci-manual/results.tsv" ] && awk -F'\t' '$2 != 0' "$RUN_DIR/out/.ci-out/ci-manual/results.tsv" | grep -q .; then
             printf '\nFailed step — last lines:\n'
-            while IFS=$'\t' read -r name rc s log; do
-                [ "$rc" = 0 ] || { printf '\n**%s** (exit %s):\n```\n%s\n```\n' "$name" "$rc" "$(tail -n 15 "$RUN_DIR/out/.ci-out/ci-manual/logs/$log" | sed 's/```/` ` `/g')"; }
+            while IFS=$'\t' read -r j_name j_rc _j_s j_log; do
+                [ "$j_rc" = 0 ] || { printf '\n**%s** (exit %s):\n```\n%s\n```\n' "$j_name" "$j_rc" "$(tail -n 15 "$RUN_DIR/out/.ci-out/ci-manual/logs/$j_log" | sed 's/```/` ` `/g')"; }
             done < "$RUN_DIR/out/.ci-out/ci-manual/results.tsv"
         fi
         if [ -s "$RUN_DIR/published.tsv" ]; then
             printf '\nArtifacts (Blossom, sha256 is the URL and the checksum):\n'
             printf '| artifact | target device / architecture | size | sha256 | URL |\n|---|---|---|---|---|\n'
-            while IFS=$'\t' read -r path name size sha url; do
-                case "$path" in ci-manual/*) continue ;; esac
-                key=$(printf '%s' "$path" | sed -nE 's#^tg/([^/]+)/.*#\1#p'); [ -n "$key" ] || key='—'
-                printf '| `%s` | %s | %s | `%s` | %s |\n' "$name" "$(device_of "$key")" "$size" "$sha" "${url:-—}"
+            while IFS=$'\t' read -r c_path c_name c_size c_sha c_url; do
+                case "$c_path" in ci-manual/*) continue ;; esac
+                key=$(printf '%s' "$c_path" | sed -nE 's#^tg/([^/]+)/.*#\1#p'); [ -n "$key" ] || key='—'
+                printf '| `%s` | %s | %s | `%s` | %s |\n' "$c_name" "$(device_of "$key")" "$c_size" "$c_sha" "${c_url:-—}"
             done < "$RUN_DIR/published.tsv"
             printf '\nFetch and verify (per artifact; parts of a split file are joined with `cat`):\n'
-            while IFS=$'\t' read -r path name size sha url; do
-                case "$path" in ci-manual/*) continue ;; esac
-                printf '```sh\ncurl -fsSL -o %s %s && echo "%s  %s" | sha256sum -c -\n```\n' "$name" "${url:-<not published>}" "$sha" "$name"
+            while IFS=$'\t' read -r c_path c_name c_size c_sha c_url; do
+                case "$c_path" in ci-manual/*) continue ;; esac
+                printf '```sh\ncurl -fsSL -o %s %s && echo "%s  %s" | sha256sum -c -\n```\n' "$c_name" "${c_url:-<not published>}" "$c_sha" "$c_name"
             done < "$RUN_DIR/published.tsv"
             grep -qE $'\t-$\t' "$RUN_DIR/published.tsv" && printf '\nNot published (kept on the HP scratch): %s\n' "$(awk -F'\t' '$4 == "-"{print $2}' "$RUN_DIR/published.tsv" | tr '\n' ' ')"
         fi
@@ -598,7 +619,10 @@ post_report() {
     desc="$(wc -l < "$RESULTS") jobs: $PASS_N pass, $FAIL_N fail — ci-manual on the HP (${KIND})"
     gh_ api -X POST "repos/$REPO/statuses/$PR_SHA" -f state="$state" -f context="$CONTEXT_PREFIX/$REPO" -f description="$desc" -f target_url="${LOG_URL:-file://$RUN_DIR}" >/dev/null && log "commit status on ${PR_SHA:0:12}: $state ($CONTEXT_PREFIX/$REPO)"
     if [ -n "$PR" ]; then
-        gh_ api -X POST "repos/$REPO/issues/$PR/comments" -F body=@"$RUN_DIR/comment.md" --jq .html_url | sed 's/^/comment: /'
+        local url
+        url=$(gh_ api -X POST "repos/$REPO/issues/$PR/comments" -F body=@"$RUN_DIR/comment.md" --jq .html_url) \
+            && { printf '%s\n' "$url" > "$RUN_DIR/comment.posted"; log "comment on #$PR: $url"; } \
+            || log "note: the comment on #$PR did not go out"
     fi
 }
 
@@ -612,25 +636,27 @@ queue_run() {
     local q lock; q=$(queue_file); lock=$ROOT/${REPO//\//-}/queue.lock
     mkdir -p "$ROOT/${REPO//\//-}"
     credential
+    KIND_QUEUE=${KIND:-}
     exec 9>"$lock"; flock -n 9 || die "another queue is running for $REPO"
     gh_ pr list --repo "$REPO" --state open --limit 200 --json number,title,headRefOid,isDraft,updatedAt \
         --jq 'sort_by(.updatedAt) | reverse | .[] | [.number, .headRefOid, (.isDraft|tostring), .updatedAt, .title] | @tsv' > "$ROOT/${REPO//\//-}/prs.tsv"
     [ -s "$ROOT/${REPO//\//-}/prs.tsv" ] || { log "no open pull request in $REPO"; return 0; }
     [ -e "$q" ] || printf 'number\tsha\tdraft\tstate\tresult\trun\n' > "$q"
-    local n sha draft title
-    while IFS=$'\t' read -r n sha draft _updated title; do
-        state=$(awk -F'\t' -v n="$n" -v s="$sha" '$1 == n && $2 == s {print $4}' "$q")
+    local qn qsha qdraft qtitle state rcode res
+    while IFS=$'\t' read -r qn qsha qdraft _updated qtitle; do
+        state=$(awk -F'\t' -v n="$qn" -v s="$qsha" '$1 == n && $2 == s {print $4}' "$q")
         case "$state" in done) continue ;; esac
-        log "queue: PR #$n ${sha:0:7} — $title"
-        printf '%s\t%s\t%s\trunning\t-\t-\n' "$n" "$sha" "$draft" >> "$q"
+        log "queue: PR #$qn ${qsha:0:7} — $qtitle"
+        printf '%s\t%s\t%s\trunning\t-\t-\n' "$qn" "$qsha" "$qdraft" >> "$q"
         rcode=0
-        PR=$n REF='' KIND=$KIND run_one || rcode=$?
+        PR=$n; REF=''; KIND=${KIND_QUEUE:-}
+        run_one || rcode=$?
         res=fail; [ "$rcode" = 0 ] && res=pass
         publish_run || true
         if [ -n "$DRY_RUN" ]; then log "dry run: the comment as it would be posted:"; comment_text >/dev/null; cat "$RUN_DIR/comment.md"
-        else comment_text >/dev/null; post_report || log "note: the report did not go out for #$n"; fi
-        printf '%s\t%s\t%s\tdone\t%s\t%s\n' "$n" "$sha" "$draft" "$res" "$RUN_DIR" >> "$q"
-        log "queue: PR #$n $res — $RUN_DIR"
+        else comment_text >/dev/null; post_report || log "note: the report did not go out for #$qn"; fi
+        printf '%s\t%s\t%s\tdone\t%s\t%s\n' "$qn" "$qsha" "$qdraft" "$res" "$RUN_DIR" >> "$q"
+        log "queue: PR #$qn $res — $RUN_DIR"
     done < "$ROOT/${REPO//\//-}/prs.tsv"
     flock -u 9
     queue_status
@@ -698,12 +724,12 @@ shift
 case "$CMD" in
     -h|--help) usage ;;
     --self-test) cmd_self_test; exit $? ;;
-    run|status|prune|republish|render) ;;
+    run|status|prune|republish|render|post|post-missing) ;;
     *) usage_die "unknown command: $CMD" ;;
 esac
 while [ $# -gt 0 ]; do
     case "$1" in
-        --repo) REPO=${2:?}; shift 2 ;;
+        --repo) REPO=${2:?}; REPO_SET=1; shift 2 ;;
         --pr) PR=${2:?}; shift 2 ;;
         --ref) REF=${2:?}; shift 2 ;;
         --all-prs) ALL_PRS=1; shift ;;
@@ -717,7 +743,7 @@ while [ $# -gt 0 ]; do
         *) usage_die "unknown option: $1" ;;
     esac
 done
-if [ "$CMD" != republish ] && [ "$CMD" != render ]; then [[ $REPO =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || usage_die "--repo must be OWNER/NAME"; fi
+if [ "$CMD" != republish ] && [ "$CMD" != render ] && [ "$CMD" != post-missing ]; then [[ $REPO =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || usage_die "--repo must be OWNER/NAME"; fi
 [[ $TIME_LIMIT =~ ^[0-9]+$ ]] && [ "$TIME_LIMIT" -ge 60 ] || usage_die "--time-limit must be a whole number of seconds, at least 60"
 for j in ${JOBS[@]+"${JOBS[@]}"}; do
     case "$j" in *=*) add_job "${j%%=*}" "${j#*=}" ;; *) usage_die "--jobs must be name=command" ;; esac
@@ -737,21 +763,31 @@ case "$CMD" in
         need_cmds python3 tar split sha256sum "$NAK"
         publish_run || true
         ;;
+    post|post-missing)
+        # post --repo R --run DIR: the report of a finished run (its status
+        # and its one comment), from what it keeps — for a run made before the
+        # comment worked, or whose report did not go out. post-missing --repo
+        # R: the same for every finished run of the queue without a comment.
+        credential
+        if [ "$CMD" = post ]; then
+            RUN_DIR=${RUN_DIR_OPT:-}
+            [ -n "$RUN_DIR" ] && [ -r "$RUN_DIR/results.tsv" ] && [ -n "$REPO_SET" ] || usage_die "post needs --repo R --run DIR"
+            post_run_dir
+        else
+            q=$(queue_file); [ -e "$q" ] || die "no queue for $REPO"
+            while IFS=$'\t' read -r qn qsha _qd qstate _qres qdir; do
+                [ "$qstate" = "done" ] && [ -d "$qdir" ] && [ ! -e "$qdir/comment.posted" ] || continue
+                PR=$qn
+                RUN_DIR=$qdir
+                post_run_dir || true
+            done < "$q"
+        fi
+        ;;
     render)
         # The comment, from what a run keeps — for reading before anything goes out.
         RUN_DIR=${RUN_DIR_OPT:-}
         [ -n "$RUN_DIR" ] && [ -r "$RUN_DIR/results.tsv" ] || usage_die "render needs --run DIR (a run directory)"
-        RUN_DIR=${RUN_DIR%/}; RUN_DIR=$(readlink -f "$RUN_DIR")
-        # from the run's own record (run.conf): the repository, the sha, the pull request, the kind
-        while IFS='=' read -r k v; do
-            case "$k" in repo) REPO=$v ;; sha) PR_SHA=$v ;; head) PR_HEAD=$v ;; draft) PR_DRAFT=$v ;; url) PR_URL=$v ;; pr) PR=$v ;; title) PR_TITLE=$v ;; kind) KIND=$v ;; profile) PROFILE=$v ;; esac
-        done < "$RUN_DIR/run.conf"
-        RESULTS=$RUN_DIR/results.tsv; PASS_N=$(awk -F'\t' '$2 == 0' "$RESULTS" | wc -l); FAIL_N=$(awk -F'\t' '$2 != 0' "$RESULTS" | wc -l)
-        VM_RC=0; grep -q 'CI_JOBVM_SHELL: exit 0' "$RUN_DIR/console.log" 2>/dev/null || VM_RC=125
-        mkdir -p "$RUN_DIR/out/.ci-manual"
-        [ -r "$RUN_DIR/out/.ci-out/ci-manual/results.tsv" ] || cp "$RESULTS" "$RUN_DIR/out/.ci-out/ci-manual/results.tsv"
-        [ -r "$RUN_DIR/published.tsv" ] || : > "$RUN_DIR/published.tsv"
-        LOG_URL=$(awk -F'\t' '$1 == "ci-manual/logs.tgz" {print $5}' "$RUN_DIR/published.tsv")
+        load_run_dir
         comment_text
         ;;
     status) queue_status ;;
