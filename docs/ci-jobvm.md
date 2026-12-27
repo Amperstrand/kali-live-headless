@@ -104,9 +104,12 @@ Builds run in a build VM with the same restricted network as a job VM.
 guest runs — for reading and for `sh -n`. `--self-test` parses every
 shipped profile's script under dash, and checks that a project layer
 holds only its difference from the core and runs only on the core it was
-built on. A manifest next to each image records every input, the
-image's own SHA-256, and what the image contains — as the build VM itself
-reported it:
+built on. A profile is a file whose first line that says anything is
+`PROFILE_NAME=`; `load_profile` refuses any other file before one of its
+lines runs (a file dropped among the profiles would otherwise be loaded,
+and what it does would run on the host). A manifest next to each image
+records every input, the image's own SHA-256, and what the image contains
+— as the build VM itself reported it:
 
 | field | what it says |
 |---|---|
@@ -350,10 +353,13 @@ inside, the internet reports the hub's address (pinned on the machine by
 fallback: a job simply does not run.
 
 A project that needs more hosts than the default allowlist gets them for one
-factory run only: `CI_JOBVM_ALLOWLIST=<file>`, a copy of the default list
-with the additions. The factory refuses a list that drops a default entry
-(an override may add, never remove), logs what was added, and uses the list
-for that run only.
+factory run — or one local-mode session — only: `CI_JOBVM_ALLOWLIST=<file>`,
+a copy of the default list with the additions. The factory refuses a list
+that drops a default entry (an override may add, never remove), logs what
+was added, and uses the list for that run only. (Found and fixed
+2026-12-27: the proxy had always been handed the default list, whatever a
+run had prepared; `--self-test` now runs the proxy's start behind stand-ins
+and reads the list out of its arguments.)
 
 ### A failed job: the runner's own logs
 
@@ -395,8 +401,10 @@ tools/ci-jobvm.sh shell --profile tools/ci-jobvm-profiles/tollgate-s3-rs.sh --di
 ```
 
 **What it is.** The VM runs as the unprivileged VM user, in the CI namespace,
-behind the job's egress proxy and allowlist, as a job VM does — and it
-refuses without the tunnel like every other command that boots one. The
+behind the job's egress proxy and allowlist, as a job VM does — the run's
+list too: `CI_JOBVM_ALLOWLIST` is honoured here as in a factory run (until
+2026-12-27 it was not: the proxy was always handed the default list) — and
+it refuses without the tunnel like every other command that boots one. The
 image is `golden-<profile>.qcow2`; when there is none, the tool says so and
 names the `image build` to run first. One local-mode VM runs at a time.
 
