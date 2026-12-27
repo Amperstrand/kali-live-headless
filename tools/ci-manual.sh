@@ -21,10 +21,12 @@
 # Posting is ASYMMETRIC (owner ruling 2026-12-27, Amperstrand/ops
 # state/decisions.tsv: an automated harness posts only a positive result with
 # positive evidence; a FAIL is never posted automatically). A run PASSES only
-# when every job exited 0, the VM exited 0, the results list is not empty,
-# and every artifact and the logs were published with their sha256 recorded
-# (step 5, a pass only). Anything else — a failing job, a non-zero VM exit,
-# no results, a publish that did not complete, a timeout, a transport
+# when every job exited 0, the VM exited 0, every job the VM was started with
+# has its result and the script reached its own last line, and every artifact
+# and the logs were published with their sha256 recorded (step 5, a pass
+# only). Anything else — a failing job, a non-zero VM exit, no results, a
+# results list that is not whole, a publish that did not complete, a timeout,
+# a transport
 # failure — is HELD: nothing is posted and nothing is published; the comment
 # text is kept as HELD.md in the run directory, a queue row says `held`, and
 # $ROOT/HELD.tsv has one line per held run for review; `post-held --run DIR`
@@ -431,11 +433,31 @@ publish_complete() {
     [ "${ok:-}" = "${total:-}" ] && [ -n "$ok" ] && [ "$ok" != 0 ]
 }
 
+jobs_all_reported() {
+    # Positive evidence that the results list is WHOLE: every job the VM was
+    # started with has a result, and the script reached its own last line
+    # (guest_script ends with "CI_MANUAL: done jobs=N"). A run cut short — a
+    # script that stopped after some jobs, a line lost on the console —
+    # reads as "the rest passed" unless the list is held against what was
+    # started: a verdict from an incomplete run is the incident of
+    # 2026-12-27. Sets JOB_WHY when it is not whole; status 0 when it is.
+    local want got last
+    JOB_WHY=
+    want=$(grep -c '^run_job ' "$RUN_DIR/vm-jobs.sh" 2>/dev/null || true); want=${want:-0}
+    [ "$want" -gt 0 ] || { JOB_WHY="no job list to hold the results against ($RUN_DIR/vm-jobs.sh)"; return 1; }
+    got=$(wc -l < "$RESULTS" 2>/dev/null || echo 0)
+    [ "$got" = "$want" ] || { JOB_WHY="only $got of $want job(s) have a result"; return 1; }
+    last=$(tr -d '\r' < "$RUN_DIR/console.log" 2>/dev/null | grep -aoE 'CI_MANUAL: done jobs=[0-9]+' | tail -n 1)
+    [ "$last" = "CI_MANUAL: done jobs=$want" ] || { JOB_WHY="the VM's script did not reach its last line (want 'done jobs=$want' on the console, found '${last:-nothing}')"; return 1; }
+    return 0
+}
+
 run_verdict() {
     # $1 = the run's own exit, if it had one (run_one's; empty for a run read
     # back from its directory). Sets VERDICT and HELD_WHY. `pass` only on
-    # positive evidence — every job exited 0, the VM exited 0, the results
-    # list is not empty, and everything was published with its sha256
+    # positive evidence — every job exited 0, the VM exited 0, every job
+    # started has a result and the script reached its last line
+    # (jobs_all_reported), and everything was published with its sha256
     # recorded; anything else is held, and HELD_WHY says everything that was
     # missing, joined by "; ".
     VERDICT=held HELD_WHY=
@@ -444,6 +466,7 @@ run_verdict() {
     [ -s "$RESULTS" ] || _held_why "no job result"
     [ "$FAIL_N" = 0 ] || _held_why "$FAIL_N of $(wc -l < "$RESULTS" 2>/dev/null || echo '?') job(s) failed"
     [ "$VM_RC" = 0 ] || _held_why "the job VM exited $VM_RC"
+    jobs_all_reported || _held_why "$JOB_WHY"
     publish_complete || _held_why "not everything was published with its sha256 recorded"
     [ -n "$HELD_WHY" ] || VERDICT=pass
 }
@@ -1022,10 +1045,11 @@ PY
     local hd; hd=$tmp/held; mkdir -p "$hd/out/.ci-out/ci-manual"
     REPO=owner/name; PR=7; PR_SHA=abc; KIND=go; RUN_DIR=$hd; RESULTS=$hd/results.tsv; VM_RC=0; PASS_N=1; FAIL_N=0
     PR_TITLE='a pull request'; PR_HEAD=def; PROFILE=/x/y.sh
-    passed_run() {   # a run that passed: one job rc 0, the VM exit 0, everything published
+    passed_run() {   # a run that passed: one job rc 0, the VM exit 0, the script's last line, everything published
         VM_RC=0; PASS_N=1; FAIL_N=0
         printf 'job\t0\t3\tlog\n' > "$RESULTS"; printf 'job\t0\t3\tlog\n' > "$hd/out/.ci-out/ci-manual/results.tsv"
-        printf 'CI_JOBVM_SHELL: exit 0\n' > "$hd/console.log"
+        printf 'CI_MANUAL: done jobs=1\nCI_JOBVM_SHELL: exit 0\n' > "$hd/console.log"
+        printf "run_job job 'true'\n" > "$hd/vm-jobs.sh"
         printf 'x\tf\t10\t%s\t%s\n' "$1" url > "$hd/published.tsv"; printf 'published %s of %s\n' "$2" "$2" > "$hd/publish.state"
     }
     v() { run_verdict "$@"; printf '%s:%s' "$VERDICT" "$HELD_WHY"; }
@@ -1041,6 +1065,11 @@ PY
     passed_run sha 1; printf 'x\tf\t10\t-\t-\n' > "$hd/published.tsv"; held 'not everything was published'
     passed_run sha 1; [ -r "$hd/publish.state" ] && rm -f "$hd/publish.state"; held 'not everything was published'
     passed_run sha 1; held 'the run did not finish (exit 3)' 3
+    # a pass needs the results list WHOLE (a verdict from an incomplete run is the incident behind the ruling)
+    passed_run sha 1; printf "run_job job 'true'\nrun_job other 'true'\n" > "$hd/vm-jobs.sh"; held 'only 1 of 2 job(s) have a result'
+    passed_run sha 1; printf 'CI_JOBVM_SHELL: exit 0\n' > "$hd/console.log"; held "did not reach its last line"
+    passed_run sha 1; printf 'CI_MANUAL: done jobs=2\nCI_JOBVM_SHELL: exit 0\n' > "$hd/console.log"; held "want 'done jobs=1'"
+    passed_run sha 1; rm -f "$hd/vm-jobs.sh"; held 'no job list to hold the results against'
     passed_run sha 1
     cat > "$tmp/gh" <<'G'
 #!/bin/sh
@@ -1069,7 +1098,7 @@ G
     ( PATH="$tmp:$PATH" GH_STUB_CALLS=$tmp/calls2 POSTING_SWITCH=$tmp/no-such-switch REPO=owner/name RUN_DIR=$hd RESULTS=$hd/results.tsv post_run_dir ) >/dev/null 2>&1 && die "self-test: post posted a run without the kill switch"
     printf 'job\t1\t3\tlog\n' > "$RESULTS"
     ( POSTING_SWITCH=$tmp/on post_run_dir ) >/dev/null 2>&1 && die "self-test: post posted a run that did not pass"
-    echo "ci-manual: self-test: a run passes only on positive evidence — a failing job, a VM that did not exit 0, no results, an incomplete publish, a run that did not finish are each held saying why; nothing is posted without the kill switch; post refuses a run that did not pass"
+    echo "ci-manual: self-test: a run passes only on positive evidence — a failing job, a VM that did not exit 0, no results, a results list that is not whole (a job without a result, a script that did not reach its last line), an incomplete publish, a run that did not finish are each held saying why; nothing is posted without the kill switch; post refuses a run that did not pass"
     # The organisations automated verdicts may touch: listed ones (either
     # case), and no other; the refusal names the repository and the list.
     org_allowed Amperstrand/x && org_allowed OpenTollGate/y && org_allowed opentollgate/y || die "self-test: a listed organisation was refused"
