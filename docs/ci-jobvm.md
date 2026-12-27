@@ -49,6 +49,7 @@ factory's registration token is whatever `gh` is logged in as.
 | File | Role |
 |---|---|
 | `tools/ci-jobvm.sh` | the factory: `image base`, `image build`, `image verify`, `image info`, `image script`, `dry-run`, `run`, `status`, `clean`, `net-*`, `fuzz`, `--self-test`; `shell`: local mode, section 3 |
+| `tools/ci-jobvm-watch.sh` | the just-in-time watcher (section 7, "JIT on the HP"): polls GitHub for queued jobs that name the machine's standing label and starts one factory per repository — private repositories, by the owner's decision of 2026-12-27 |
 | `tools/ci-jobvm-egress.py` | the egress proxy (Python 3, standard library only) |
 | `tools/ci-jobvm-allow.list` | the default allowlist: GitHub's documented hosts, Debian, Rust |
 | `tools/ci-jobvm-profiles/<project>.sh` | what a project's job VM needs: feature flags and the dependencies it adds. `core.sh` is the shared core; every other is a layer on it |
@@ -514,6 +515,11 @@ first: its own key, its own address, its own images. By hand, once each:
 | the machine | the credential the factory will use: it runs as root, and root has no `gh` login of its own — `run` refuses with `no registration credential` until `CI_JOBVM_GH_TOKEN` or `CI_JOBVM_GH_TOKEN_FILE` names one. The login of that machine's user, in a root-only file: `gh auth token` piped into `sudo -n sh -c 'umask 077; cat > /etc/ci-jobvm/gh-token'`, then `CI_JOBVM_GH_TOKEN_FILE=/etc/ci-jobvm/gh-token`; or a token minted for one repository. A token is never an argument: an argument is every user's to read in `ps` |
 | the hub | no firewall change for a new peer: the rules are per interface (`wgci` out to `eth0` only, replies only, nothing into the hub itself) and masquerade the whole `10.99.2.0/24` |
 
+A third machine came the same way (2026-12-27): the HP TG01, `10.99.2.4`,
+inside a Debian build root — the procedure as performed, and the one thing
+that did not go as written (the hub's disk was full, so the peer is live
+only), are in section 7, "JIT on the HP".
+
 Nothing of it sits in the tool's defaults: the address and the key's path are
 read from the environment (`CI_JOBVM_WG_ADDR`, `CI_JOBVM_WG_KEY`), and
 `net-up` refuses an address that is not an IPv4 address before it makes
@@ -723,6 +729,191 @@ boundary (a fork's author edits the file): the boundary is the per-job VM and
 the allowlist. To run a fork's code at all, gate it on a maintainer label in
 a `pull_request_target`-style trusted workflow — not implemented.
 
+### JIT on the HP (2026-12-27)
+
+**This amends the policy above.** Owner decision of 2026-12-27 (recorded in
+Amperstrand/ops `state/decisions.tsv`): the HP TG01 (`hp-tg01-01`, always on)
+is a CI machine whose factory is **not** started by hand. A watcher on it
+polls GitHub for queued jobs that name the machine and boots one VM per job,
+just in time. The scope is exact — everything outside it stands as written:
+
+- **Amperstrand's private repositories only.** For them, "CI on our hardware
+  is never automatic" no longer holds: it is automatic, through the watcher.
+  For anything else the by-hand policy above is unchanged.
+- The session label still exists on every VM (the factory mints one per run
+  and prints it); it is no longer how a job finds the machine. The
+  **standing label** is: `run --standing-label hp-tg01` registers every VM
+  of the run as `[self-hosted, Linux, X64, ci-jobvm, <session label>,
+  hp-tg01]`, and a job asks for the machine with
+  `runs-on: [self-hosted, Linux, X64, hp-tg01]`. The label is
+  `[a-z0-9][a-z0-9-]{1,39}` and refused otherwise — and never a session
+  label's shape (`ci-` and 8 hex digits names ONE run) nor one of the five
+  labels every VM carries.
+- Nothing of section 1 moves: one VM per job, the one-time registration, the
+  tunnel as the only way out, the allowlist, the bounded layer. The
+  watcher starts a factory; it cannot make a job less walled.
+
+**The watcher** (`tools/ci-jobvm-watch.sh`, root, where the factory runs).
+Every 15 s, per repository (`--repo`, default `Amperstrand/ops`): the runs
+queued or in progress and each one's queued jobs with their labels, by
+`gh api`; the jobs naming the standing label are counted; when that count
+is over 0 and no factory is running for the repository, **one** is started
+detached — `run --repo R --jobs <count> --standing-label L --idle-timeout
+600 --max-lifetime 7200` — never a second while one runs. "Running" is a
+lock the factory itself holds (`flock`, for its whole life: a watcher that
+dies and comes back finds it) or a hand-started `run` process. Every
+decision is logged; `status` and `stop` are subcommands, and `stop` tears
+down the factories the watcher started through the factory's own SIGTERM
+path. It fails closed: no registration credential → said, exit 3; a
+credential GitHub refuses at start → said, exit 3; an API error → logged and
+the repository left alone until the next tick — nothing starts on partial
+data. A factory it starts still refuses by itself without the tunnel and the
+hub's address (`need_tunnel`): the watcher bypasses nothing and does not
+bring the tunnel up. The credential is `CI_JOBVM_GH_TOKEN_FILE`, read and
+handed to each `gh` call in that call's environment.
+
+The budget is the account's: two REST calls per repository per tick plus one
+per run looked into (`--max-runs`, 10). At 15 s that is 480 an hour for one
+idle repository — 10 % of the hour's 5,000, which every lane on the account
+shares. Raise `--interval` before anything else if that ever pinches.
+
+**The trigger policy's known limit still applies, and the watcher adds a
+reading of it.** GitHub matches a job's labels as a *subset* of a runner's,
+so the standing label is what the watcher *keys on* — which jobs to start a
+factory for — not what GitHub matches on: a job with a bare `runs-on:
+self-hosted` lands on an hp-tg01 VM as on any runner of the repository, if a
+factory is up. The smoke workflow keeps `if: github.event_name == …` for that
+reason; a repository whose workflows contain a job asking for fewer labels
+should not be on the watcher's list.
+
+**The hub peer, as performed (2026-12-27).** Read-only first: on inr2,
+`wg show wgci allowed-ips` listed `10.99.2.2/32` (ai-legion) and
+`10.99.2.3/32` (ai-legion-small), the conf's two `[Peer]` blocks matched,
+`wg-quick@wgci` enabled and active, port 51823, `10.99.2.1/24` — so the next
+free address was `10.99.2.4`, taken for the HP. Its key was made inside the
+build root (`/etc/wireguard/wgci.key` there, i.e.
+`/toolchain/vmhost/etc/wireguard/wgci.key` on the HP, persistent), and the
+peer added live: `wg set wgci peer <the HP's public key> allowed-ips
+10.99.2.4/32`. **Not persisted in `/etc/wireguard/wgci.conf`:** inr2's root
+filesystem was 100 % full (`/dev/sda1` 38 G of 38 G, `Avail 0`) — the backup
+the procedure starts with (`cp` to `/root/wgci.conf.bak-…`) failed with
+`No space left on device`, so nothing was written to the hub's conf. The
+peer is live only: **it is gone at the hub's next reboot** until someone
+frees space on inr2, backs the conf up, and appends the block in the conf's
+own form:
+
+```
+[Peer]
+# HP TG01 hp-tg01-01 (ci-jobvm, Debian build root on /toolchain), 2026-12-27
+PublicKey = <the HP's public key: wg pubkey < /etc/wireguard/wgci.key in the build root>
+AllowedIPs = 10.99.2.4/32
+```
+
+No firewall rule changed (the rules are per interface, section 4). On the
+HP: `CI_JOBVM_WG_ADDR=10.99.2.4 … net-pin` pinned the hub's public address
+(what `inr2.cashu.exchange` resolves to; read on inr2 with `curl -s
+https://api.ipify.org` to confirm out of band — the address itself is not
+written here, as `net-pin`'s note in the script asks), `net-up` made the
+namespace, and `net-status` showed a handshake with the hub, one route
+(`default dev wgci`), and the internet reporting that same address for it.
+To remove the peer: `wg set wgci peer <public key> remove` on inr2 (and
+delete the block from the conf once it is there).
+
+**The machine, as found.** The HP runs a signed Debian 13 RAM root
+(`tcu-recovery`): everything outside `/toolchain` (32 GiB ext4) and
+`/scratch` (415 GiB btrfs) is lost at reboot, and `/dev/kvm` works. The
+factory runs **inside a Debian build root** at `/toolchain/vmhost`
+(qemu-system-x86 10.0.13, qemu-utils, genisoimage, netcat-openbsd, socat,
+wireguard-tools, curl, gh, nftables, iproute2, procps, git), entered through
+a small script (`/toolchain/ops-ci/enter.sh` on the HP) that guarantees the
+binds a reboot takes away — `dev`, `proc`, `sys`, `run`, `/scratch` at
+`/scratch`, and `/toolchain/ops-ci` at its own path so a path reads the same
+on both sides. Two things it took to make `ip netns add` work in a chroot,
+both found the hard way:
+
+1. **The chroot root must be a mount point.** `ip netns` opens with
+   `mount --make-rslave /` and fails on a bare chroot (`Invalid argument`).
+   Binding `/toolchain/vmhost` onto itself fixes it; the rslave call then
+   touches only that self-bind's subtree.
+2. **Order and propagation.** The self-bind is not recursive: anything bound
+   under the chroot root *before* it is made is hidden under it — and
+   `mountpoint(1)` still says "mounted", matching the path textually. And
+   the HP's `/` tree is `shared`, so a mount made under the self-bind is
+   copied beside it to every peer of that path. Hence: self-bind first, then
+   `mount --make-rslave` on it (a slave sends nothing), then each sub-bind,
+   checked by the device the path resolves to (or by content, for the one
+   bind on the chroot's own filesystem) — never by `mountpoint`. The HP's
+   own `ip netns` cannot see a namespace made inside the build root (`Peer
+   netns reference is invalid`) — a look, not a fault; `net-status` through
+   the enter script is the truth.
+
+The HP's clock is 8 h behind at every boot (the RTC keeps local time and
+the kernel reads it as UTC) and the root has no NTP; `start.sh` takes the
+time from an HTTP `Date:` header before anything talks to GitHub.
+
+**The base image's pin moved under us.** `image base` downloads
+`cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2`
+and refuses what does not hash to the SHA-512 pinned in the script — and
+`latest` had moved on 2026-12-08 (to `20261208-2686`), so the download was
+refused. The pin names the build `20261130-2678` (found by reading the
+dated directories' `SHA512SUMS`); that dated file was fetched and verified
+against the same pin, byte for byte the image the fleet was proven with.
+Nothing in the pin changed. The pin's URL is the thing to fix: a `latest`
+symlink cannot be a stable reference — point `BASE_DIR_URL` at the dated
+directory (owner's call; it is the base image's line of trust).
+
+**Measured on the HP (12 threads, 16 GiB, 2026-12-27):**
+
+| | |
+|---|---|
+| `--self-test` (as root, in the build root) | PASS — with and without the standing-label change; the change's own checks caught two defects on the way (a 40-character label refused by one `?` too few; a validator printing its reason to the wrong stream) |
+| core image | 5 min 16 s incl. its verify: 394 packages, runner 2.338.2, Rust 1.99.0; `VERDICT: PASS`; 940 MB on `/toolchain` |
+| `ops` layer on the core (`tools/ci-jobvm-profiles/ops.sh`) | 3.8 MB, 31 s incl. verify; `VERDICT: PASS`; `golden.qcow2 -> golden-ops.qcow2` |
+| `dry-run` (the isolation probe, from a job VM) | `VERDICT: PASS` in 20 s — the table below |
+| the real job: `Amperstrand/ops` run 52078894636, job `smoke` (push to the scratch branch `hp-tg01-smoke`) | queued 08:04:37Z; the watcher's next tick, 08:04:45Z, started one factory (session `ci-a5fca1a7`, `[self-hosted, Linux, X64, ci-jobvm, ci-a5fca1a7, hp-tg01]`, `--jobs 1`); 08:05:03Z it saw the job still queued and **refused a second factory** (`a factory holds the lock`); GitHub assigned the job to `ci-jobvm-20261227T080450Z-41364`; **success** at 08:05:27Z — 13 s of job, 42 s of VM, 28 MiB of layer (the `ops` profile's first row in `tools/ci-jobvm-need.tsv`); the factory exited 0 (`1 job(s). Egress decisions: 20`) |
+| what the job VM talked to | its proxy log: 20 decisions, every one `ALLOW` to GitHub's own hosts (`*.actions.githubusercontent.com`, `codeload.github.com`, `github.com`, `productionresultssa12.blob.core.windows.net`) — nothing refused because nothing else was asked |
+| after | `status --repo`: no layer mount, 0 leftover layers, 0 job VMs, 1 checked runner log; on the host: 0 QEMU, 0 processes of the VM user, `/run/ci-jobvm` empty, the lock released; the watcher back to idle ticks |
+
+**The isolation, from inside a job VM (`dry-run`, the commands the guest
+runs — `curl -s -o /dev/null -m 15 -w '%{http_code}' …`; the host address
+is the HP's own, the LAN address its default gateway):**
+
+| From the VM | Command | Result |
+|---|---|---|
+| GitHub, through the proxy | `https://api.github.com/zen`, `https://github.com/` (allowlisted) | `rc=0 http=200` |
+| Debian, through the proxy | `http://deb.debian.org/debian/dists/trixie/InRelease` | `rc=0 http=200` |
+| anything else, through the proxy | `http(s)://example.com/` | `rc=0 http=403` / `rc=56` (the tunnel refused) — denied by name, never resolved |
+| **the host**, through the proxy | `http://<the HP's address>/` | `rc=0 http=403` |
+| **the LAN gateway**, through the proxy | `http://<the gateway>/` | `rc=0 http=403` |
+| **the internet, directly** | `--noproxy '*' https://github.com/` | `rc=6 http=000` — no name resolves: the proxy is the only resolver |
+| **the host, directly** | `--noproxy '*' http://<the HP's address>/` | `rc=7 http=000` — connection failed: `restrict=on`, no route |
+| IPv6 | `--noproxy '*' -6 https://github.com/` | `rc=6 http=000`; `ipv6 global addresses: 0` |
+| the disk | the fill probe | 2048 MiB written and synced, no failure; the host saw 2060 of the 4096 MiB limit; the layer deleted with the VM |
+
+The egress **address** is measured one step up, where it can be: inside the
+CI namespace — the only egress the VM's proxy has — the internet reports the
+hub's pinned address, equal to the pin (`net-status`; an address-echo
+service is deliberately not on the VM's allowlist). The chain is the claim:
+the VM's one way out is the proxy (`guestfwd`); the proxy's one route is the
+tunnel; the tunnel leaves as the hub. The hub, the site LAN behind the
+other tunnels, and the host are unreachable from that namespace by
+construction (section 4), and the dry run measures the VM's end of it.
+
+**Not done here; the owner's or a later step:**
+
+- a boot hook in the signed image: after an HP reboot someone runs
+  `/toolchain/ops-ci/start.sh` by hand (binds, clock, tunnel, watcher;
+  `stop.sh` and `status.sh` beside it);
+- the hub peer persisted in `wgci.conf` (above — blocked on inr2's full disk);
+- the credential: for now the agents' own `gh` token lives on the HP
+  (`/toolchain/ops-ci/secrets/gh-token`, mode 0600), by the owner's word —
+  the target is a just-in-time fine-grained credential;
+- `workflow_dispatch` from a scratch branch: GitHub honours it only once the
+  workflow is on the default branch ("workflow … not found on the default
+  branch"), so the smoke ran on a `push` to its own branch, guarded by `if:`;
+- the budget guard: no `gh` budget guard is installed on the HP, so nothing
+  counts the watcher's or the factory's calls there but GitHub itself.
+
 ## 8. The stick
 
 Nothing here conflicts with the stick's VM model; the prototype simply runs
@@ -804,7 +995,16 @@ registration, deny-by-default egress with a log.
   repository. A dispatch's label is checked by GitHub's label match, which
   is by subset; there is no second check inside the VM.
 - The tunnel is brought up by hand per boot (`net-up`), by decision; nothing
-  re-establishes it automatically.
+  re-establishes it automatically. Amended on the HP (2026-12-27, section 7,
+  "JIT on the HP"): there `/toolchain/ops-ci/start.sh` brings it up — still by
+  hand, after a reboot; a boot hook in the signed image is not done. The
+  watcher itself never brings it up.
+- The watcher (2026-12-27) is proven on one machine, for one repository, with
+  one job. Not yet seen: two repositories at once (one factory each, two
+  locks); a job that never gets a runner (`--jobs` counts it, and the factory
+  keeps a VM for it until the idle timeout replaces it and the max lifetime
+  ends the run); a run that is `in_progress` with a later job queued (looked
+  into, never observed); the hub peer is live only (inr2's disk was full).
 - No hardware passthrough (`hostusb`/`vfio`): a job cannot touch a board.
 - The prototype host's own networking is untouched, which also means its
   egress is the site uplink — not a tunnel.
