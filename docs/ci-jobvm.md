@@ -1074,6 +1074,56 @@ fail closed on the credential and on API errors, `status` and `stop` by
 (repository, kind). GitHub's subset rule still applies: a job asking for
 fewer labels matches any runner that has them.
 
+### Running the CI by hand when GitHub will not (owner direction 2026-12-27; `tools/ci-manual.sh`)
+
+OpenTollGate has Actions disabled for the whole organization. The same job VMs
+run the CI anyway — by hand, on the HP — and the result goes to the pull
+request, to Blossom, and to the scratch:
+
+- **One run** (`run --repo R --pr N | --ref REF`): the head sha is fetched into
+  a worktree of a mirror (never a moving branch); ONE job VM — `ci-jobvm.sh
+  shell`, the kind's image or the repository's own layer, the layer on the
+  scratch, **`shell --artifacts FILE`** (a second serial port, the one the
+  runner logs leave by: the VM writes one `tar.gz` of `.ci-out/` and the host
+  reads it back as bytes, checked as a tar before extraction) — runs the jobs
+  one after the other, each with its log, exit code and seconds. Results are
+  read from the console (`CI_MANUAL: job …` lines). An isolation probe runs
+  first in every VM and is said on the console (first run: `host rc=7 lan rc=7
+  direct rc=6 proxy rc=0`).
+- **Jobs**: `--jobs 'name=cmd'` or a TSV file; else the repository's own — for
+  tollgate-module-basic-go, test.yml's go-test matrix and main-test with their
+  flags (two modules talk to live Cashu mints the VM cannot reach: said, not
+  run) and the release lane's five targets with its own ldflags, version fence
+  and SHA256SUMS.
+- **Blossom** (durable hand-out copy): every artifact in parts of at most
+  90 MiB (the server's maximum is 100 MiB) and one archive of the logs, uploaded
+  with `nak` from the build root — the key read from a file, passed in the
+  environment of one shell, never printed, never in a VM — at least one server
+  per file; a file not taken is kept and marked. Every URL is
+  `https://<server>/<sha256>`.
+- **The report**: a commit status on the head sha (`ci-hp/<repo>`) and ONE
+  comment from a fixed template — commit, per-job table with seconds, artifacts
+  by target device with sha256, URL and a fetch-and-verify line, the failing
+  step's last lines, the line that says this ran on the HP outside GitHub
+  Actions. `--dry-run` prints it instead. Nothing else is done to a PR.
+- **The queue** (`--all-prs`): every open PR newest first, one VM at a time,
+  the state in `queue.tsv` after each; resumable; a failed checkout or build is
+  recorded failed, not retried. `post --run` / `post-missing` give a finished
+  run its report; `render` shows it; `republish` publishes again.
+- **Scratch**: `/scratch/ci-manual/<owner>-<name>/<sha>/<timestamp>/`;
+  `prune` — older than 14 days, beyond the newest 10 per repository, and the
+  oldest first while the scratch is over 60 % full.
+- **Device → target**, by evidence from the bench registry
+  (`conwrt-bench/registry/devices/*.yaml`): `arm64` = mt3000 (filogic, aarch64)
+  and ex5700 (MT7986A, aarch64_cortex-a53); `armv7` = ws3915i (IPQ4019,
+  arm_cortex-a7); `mipsle-softfloat` = x1860 (MT7621A) and nr7101 (MT7621,
+  ramips/mt7621); `mips-softfloat` and `amd64`: built by the repository, no
+  device on the bench.
+
+Measured on the HP (2026-12-27, PR #1350): nine jobs green — main-test 48 s,
+five targets 104 s; 25 files handed out (105 MB); 16 published to Blossom in
+29 s; one binary fetched back from outside and sha256-verified.
+
 ## 8. The stick
 
 Nothing here conflicts with the stick's VM model; the prototype simply runs
