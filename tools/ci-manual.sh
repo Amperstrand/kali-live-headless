@@ -1183,6 +1183,19 @@ G
     { ! org_allowed torvalds/linux && case "$out" in *torvalds/linux*"$ORGS_FILE"*OpenTollGate*Amperstrand*) ;; *) false ;; esac; } \
         || die "self-test: a repository outside the list was not refused naming it and the list ($out)"
     echo "ci-manual: self-test: a repository outside tools/ci-jobvm-orgs.txt is refused naming itself and the list; a listed organisation passes in either case"
+    # ... on every path that leaves the machine: republish names no repository
+    # on its command line, so the run's own record is held to the list. The
+    # second call goes past the check into a stand-in nak and an absent server
+    # list — nothing is published here either.
+    mkdir -p "$tmp/rp/out"; printf 'repo=torvalds/linux\n' > "$tmp/rp/run.conf"
+    printf '#!/bin/sh\nexit 1\n' > "$tmp/nak-none"; chmod +x "$tmp/nak-none"
+    rc=0; out=$("$0" republish --run "$tmp/rp" 2>&1 >/dev/null) || rc=$?
+    { [ "$rc" = 1 ] && case "$out" in *'torvalds/linux is outside the organisations'*OpenTollGate*Amperstrand*) true ;; *) false ;; esac; } \
+        || die "self-test: republish of a run of a repository outside the list was not refused (rc=$rc: $(printf '%s\n' "$out" | head -1 | cut -c1-160))"
+    printf 'repo=Amperstrand/x\n' > "$tmp/rp/run.conf"
+    rc=0; out=$(CI_MANUAL_NAK=$tmp/nak-none CI_MANUAL_BLOSSOM_SERVERS=$tmp/no-such-servers "$0" republish --run "$tmp/rp" 2>&1 >/dev/null) || rc=$?
+    { [ "$rc" = 0 ] && case "$out" in *'is outside the organisations'*) false ;; *) true ;; esac; } || die "self-test: republish of a run of a listed repository was refused (rc=$rc: $(printf '%s\n' "$out" | head -1 | cut -c1-160))"
+    echo "ci-manual: self-test: republish holds the run's own repository to tools/ci-jobvm-orgs.txt before anything is uploaded"
     rm -rf "$tmp"
     echo "ci-manual: self-test: the results parser, the device table, the built-in jobs; finished"
 }
@@ -1235,6 +1248,13 @@ case "$CMD" in
         RUN_DIR=${RUN_DIR_OPT:-}
         [ -n "$RUN_DIR" ] && [ -d "$RUN_DIR/out" ] || usage_die "republish needs --run DIR (a run directory)"
         RUN_DIR=${RUN_DIR%/}; RUN_DIR=$(readlink -f "$RUN_DIR")
+        # The run's repository is held to the list like any other's —
+        # republish names none on its command line, and it uploads (owner's
+        # ruling 2026-12-27: nothing of a repository outside the list leaves
+        # the machine).
+        REPO=$(man_get "$RUN_DIR/run.conf" repo)
+        [ -n "$REPO" ] || die "$RUN_DIR/run.conf names no repository — nothing is published"
+        org_allowed "$REPO" || die "$(org_refusal "$REPO")"
         need_cmds python3 tar split sha256sum "$NAK"
         publish_run || true
         ;;
