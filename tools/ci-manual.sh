@@ -1,0 +1,768 @@
+#!/usr/bin/env bash
+# ci-manual.sh — run a repository's CI jobs BY HAND on the HP's just-in-time
+# job VMs, report on the pull request, publish the artifacts to Blossom, and
+# keep them on the scratch. For when GitHub Actions will not run them
+# (owner direction 2026-12-27: OpenTollGate has Actions disabled for the whole
+# organization).
+#
+#   tools/ci-manual.sh run --repo OWNER/NAME (--pr N | --ref REF)
+#                  [--kind K] [--jobs 'name=command']... [--jobs-file FILE]
+#                  [--time-limit S]
+#                  [--no-publish] [--dry-run]
+#   tools/ci-manual.sh run --repo OWNER/NAME --all-prs       # the queue
+#   tools/ci-manual.sh republish --run DIR    # publish (again) what a run kept
+#   tools/ci-manual.sh render --run DIR       # the comment as it would be posted
+#   tools/ci-manual.sh status --repo OWNER/NAME
+#   tools/ci-manual.sh prune [--repo OWNER/NAME]
+#   tools/ci-manual.sh --self-test
+#
+# What one run does, in order:
+#   1. resolves the pull request's head (or the ref): sha, title, draft;
+#   2. fetches the code at that sha into a worktree of a mirror under
+#      $ROOT/<owner>-<name>.git — never the branch, the sha;
+#   3. boots ONE job VM (ci-jobvm.sh shell: the kind's image, or the
+#      repository's own layer when it serves the kind; the scratch for the
+#      layer; --artifacts to hand outputs out) and runs the jobs in it, one
+#      after the other, each with its log, its exit code and its seconds;
+#   4. reads the results back from the VM's console (CI_MANUAL: job … lines)
+#      and the artifacts back over the second serial port — bytes, checked as
+#      a tar before anything is extracted;
+#   5. publishes: every artifact (parts of at most 90 MiB) and one archive of
+#      the logs to Blossom with OUR key (nak, from the build root; the key
+#      read from a file, passed in the environment, never printed), at least
+#      one server per file, every part's sha256 and URL recorded;
+#   6. reports on the pull request — a commit status on the head sha
+#      (context ci-hp/<repo>) and ONE comment from a fixed template — unless
+#      --dry-run, which prints the comment instead;
+#   7. keeps everything under $ROOT/<owner>-<name>/<sha>/<timestamp>/ until
+#      prune.
+#
+# The queue (--all-prs): every open pull request, newest first, one after
+# the other, one VM at a time; the state is checkpointed after each
+# (queue.tsv), so a stop loses nothing and the next call resumes at the next.
+# A pull request whose checkout or build fails is recorded as failed — not
+# retried.
+#
+# Jobs: --jobs 'name=command' (repeatable) or a file of `name<TAB>command`
+# lines; without either, the repository's own (jobs_builtin): for
+# OpenTollGate/tollgate-module-basic-go, test.yml's go-test matrix and
+# main-test as its CI runs them, and the release lane's five targets
+# (build-package.yml compile-binaries: arm64, armv7, mipsle-softfloat,
+# mips-softfloat, amd64) with the repository's own flags. Whatever a job
+# writes to .ci-out/ in the checkout is an artifact.
+#
+# Environment:
+#   CI_MANUAL_ROOT          /scratch/ci-manual
+#   CI_MANUAL_BLOSSOM_SERVERS  /toolchain/ops-ci/blossom-servers.txt   one URL per line
+#   CI_MANUAL_BLOSSOM_KEY      /toolchain/ops-ci/secrets/blossom-nsec   never printed, never in a VM
+#   CI_MANUAL_NAK              /usr/local/bin/nak
+#   CI_JOBVM_GH_TOKEN_FILE (or _GH_TOKEN)   as ci-jobvm.sh: for the GitHub API
+#   the rest as ci-jobvm.sh (CI_JOBVM_STORE, CI_JOBVM_WG_*, …): this runs
+#   inside the build root, through /toolchain/ops-ci/enter.sh.
+#
+# Exit codes: 0 every job passed (and, unless --dry-run, the report went
+# out); 1 a job failed or a step failed; 2 usage; 3 prerequisite missing.
+
+set -euo pipefail
+
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+die() { printf 'ci-manual: %s\n' "$*" >&2; exit 1; }
+log() { printf 'ci-manual: [%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
+usage() { sed -n '2,/^# Exit codes/p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage_die() { printf 'ci-manual: %s\n\n' "$*" >&2; usage; }
+
+CI_JOBVM=${CI_JOBVM:-$HERE/ci-jobvm.sh}
+KINDS_TSV=${CI_JOBVM_KINDS_TSV:-$HERE/ci-jobvm-kinds.tsv}
+ROOT=${CI_MANUAL_ROOT:-/scratch/ci-manual}
+SERVERS_FILE=${CI_MANUAL_BLOSSOM_SERVERS:-/toolchain/ops-ci/blossom-servers.txt}
+KEY_FILE=${CI_MANUAL_BLOSSOM_KEY:-/toolchain/ops-ci/secrets/blossom-nsec}
+NAK=${CI_MANUAL_NAK:-/usr/local/bin/nak}
+STORE=${CI_JOBVM_STORE:-/var/lib/ci-jobvm/store}
+SCRATCH_DIR=/scratch/ci-jobvm
+SCRATCH_GB=120
+DISK_GB=100
+PART_MB=90                     # a part is at most this; the server's maximum is 100 MiB per file
+KEEP_DAYS=14
+KEEP_RUNS=10
+SCRATCH_HIGH_PCT=60
+CONTEXT_PREFIX=ci-hp
+
+REPO='' PR='' REF='' ALL_PRS='' KIND='' DRY_RUN='' NO_PUBLISH='' TIME_LIMIT=2700 RUN_DIR_OPT=''
+JOBS=() JOBS_FILE=''
+declare -a JOB_NAME=() JOB_CMD=()
+
+has_word() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
+man_get() { awk -v k="$2" -F= '$1 == k { print substr($0, index($0, "=") + 1); exit }' "$1"; }
+kind_list() { awk -F'\t' '!/^[[:space:]]*#/ && NF >= 2 { print $1 }' "$KINDS_TSV" 2>/dev/null | tr '\n' ' ' | sed 's/ $//'; }
+kind_profile() { awk -F'\t' -v k="$1" '!/^[[:space:]]*#/ && $1 == k { print $2; exit }' "$KINDS_TSV" 2>/dev/null; }
+manifest_kinds() {
+    local k; k=$(man_get "$1" kinds)
+    if [ -n "$k" ]; then printf '%s\n' "$k"; return 0; fi
+    has_word "$(man_get "$1" features)" rust && printf 'rust '
+    has_word "$(man_get "$1" features)" go && printf 'go '
+    grep -qs '^python3=' "$STORE/golden-core.packages" 2>/dev/null && printf 'python'
+    printf '\n'
+}
+need_cmds() { local c; for c in "$@"; do command -v "$c" >/dev/null 2>&1 || { printf 'ci-manual: missing command: %s\n' "$c" >&2; exit 3; }; done; }
+
+# --- GitHub -------------------------------------------------------------------
+
+TOK=
+credential() {
+    # As ci-jobvm.sh: the credential is handed to each gh call in that call's
+    # environment — never exported, never an argument, never printed.
+    if [ -n "${CI_JOBVM_GH_TOKEN:-}" ]; then TOK=$CI_JOBVM_GH_TOKEN
+    elif [ -n "${CI_JOBVM_GH_TOKEN_FILE:-}" ]; then
+        [ -r "$CI_JOBVM_GH_TOKEN_FILE" ] || die "no registration credential: CI_JOBVM_GH_TOKEN_FILE is not readable: $CI_JOBVM_GH_TOKEN_FILE"
+        TOK=$(head -n 1 "$CI_JOBVM_GH_TOKEN_FILE")
+    fi
+    [ -n "$TOK" ] || { printf 'ci-manual: no GitHub credential — CI_JOBVM_GH_TOKEN_FILE; nothing to resolve or report with\n' >&2; exit 3; }
+}
+gh_() { local -r a=(gh "$@"); GH_TOKEN="$TOK" "${a[@]}"; }
+
+resolve_pr() {
+    # $1 = number. Sets PR_SHA, PR_TITLE, PR_DRAFT, PR_HEAD, PR_URL.
+    local j; j=$(gh_ pr view "$1" --repo "$REPO" --json number,title,headRefOid,headRefName,isDraft,url) || die "could not read pull request #$1 of $REPO"
+    PR_SHA=$(printf '%s' "$j" | python3 -c 'import json,sys; print(json.load(sys.stdin)["headRefOid"])')
+    PR_TITLE=$(printf '%s' "$j" | python3 -c 'import json,sys; print(json.load(sys.stdin)["title"])')
+    PR_HEAD=$(printf '%s' "$j" | python3 -c 'import json,sys; print(json.load(sys.stdin)["headRefName"])')
+    PR_DRAFT=$(printf '%s' "$j" | python3 -c 'import json,sys; print("draft" if json.load(sys.stdin)["isDraft"] else "")')
+    PR_URL=$(printf '%s' "$j" | python3 -c 'import json,sys; print(json.load(sys.stdin)["url"])')
+}
+
+resolve_ref() {
+    # $1 = a ref. Sets PR_SHA, PR_TITLE (the commit's first line), PR_HEAD.
+    local j; j=$(gh_ api "repos/$REPO/commits/$1") || die "could not resolve $1 in $REPO"
+    PR_SHA=$(printf '%s' "$j" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])')
+    PR_TITLE=$(printf '%s' "$j" | python3 -c 'import json,sys; print(json.load(sys.stdin)["commit"]["message"].splitlines()[0])')
+    PR_HEAD=$1; PR_DRAFT=; PR_URL=
+}
+
+# --- the code -----------------------------------------------------------------
+
+mirror_of() { printf '%s/%s.git' "$ROOT" "${REPO//\//-}"; }
+
+ensure_mirror() {
+    # A bare mirror of the repository, fetched at the sha we build: the code
+    # that is built is the code that was reviewed, never a branch tip that
+    # moved. A private repository is read with gh's credential helper — the
+    # token in that one command's environment, never in the URL.
+    local m; m=$(mirror_of)
+    mkdir -p "$ROOT"
+    if [ ! -d "$m" ]; then
+        log "cloning the mirror of $REPO"
+        # a partial clone (blob:none): the history's bytes come when a checkout needs them
+        GH_TOKEN=$TOK git -c credential.helper= -c 'credential.helper=!gh auth git-credential' clone -q --bare --filter=blob:none "https://github.com/$REPO.git" "$m" 2>/dev/null \
+            || die "could not clone $REPO"
+        # lazy fetches of blobs need the credential too, for a private repository
+        git -C "$m" config remote.origin.promisor true
+        git -C "$m" config credential.helper '!gh auth git-credential'
+    else
+        git -C "$m" config remote.origin.promisor true
+        git -C "$m" config credential.helper '!gh auth git-credential'
+    fi
+    GH_TOKEN=$TOK git -C "$m" -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch -q origin "+refs/heads/*:refs/heads/*" "+refs/pull/*/head:refs/remotes/pull/*/head" 2>/dev/null \
+        || log "note: a fetch of the mirror did not succeed in full — building what is there, if the sha is"
+    git -C "$m" cat-file -e "$PR_SHA^{commit}" 2>/dev/null \
+        || GH_TOKEN=$TOK git -C "$m" -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch -q origin "$PR_SHA" 2>/dev/null \
+        || die "the sha $PR_SHA is not in $REPO"
+}
+
+checkout_at() {
+    # $1 = a directory; a worktree of the mirror at the sha. A partial clone
+    # fetches the blobs it needs here — with the credential, for a private one.
+    GH_TOKEN=$TOK git -C "$(mirror_of)" worktree add -q --detach "$1" "$PR_SHA" 2>/dev/null || die "could not check out $PR_SHA into $1"
+    GH_TOKEN=$TOK git -C "$1" checkout -q --detach "$PR_SHA"
+}
+
+# --- the image for the kind ----------------------------------------------------
+
+image_profile_for() {
+    # $1 = repo, $2 = kind. The profile FILE whose image the VM boots: the
+    # repository's own layer when exactly one serves the kind, else the kind's
+    # own image. Prints the path; dies when there is none to boot.
+    local m n=0 found='' kp; kp=$(kind_profile "$2")
+    for m in "$STORE"/golden-*.manifest; do
+        [ -r "$m" ] || continue
+        [ "$(man_get "$m" layer)" = project ] && [ "$(man_get "$m" project_repo)" = "$1" ] || continue
+        has_word "$(manifest_kinds "$m")" "$2" || continue
+        found=$(man_get "$m" profile); n=$((n + 1))
+    done
+    [ "$n" -le 1 ] || die "$n layers of $1 serve the kind $2 — give one with --kind-profile"
+    [ -n "$found" ] || found=$kp
+    [ -r "$HERE/ci-jobvm-profiles/$found.sh" ] && [ -r "$STORE/golden-$found.qcow2" ] \
+        || die "no image serves the kind $2 here (profile $found) — build it: ci-jobvm.sh image build --profile tools/ci-jobvm-profiles/$found.sh"
+    printf '%s\n' "$HERE/ci-jobvm-profiles/$found.sh"
+}
+
+# --- the jobs -------------------------------------------------------------------
+
+add_job() {
+    # $1 = name, $2 = command
+    # a name may carry spaces and parentheses ("go-test (src/valve)"); not a
+    # tab (the results file), a quote or a backslash (the script it goes into)
+    case "$1" in ''|*$'\t'*|*$'\n'*|*"'"*|*'\\'*) die "not a job name: $1" ;; esac
+    JOB_NAME+=("$1"); JOB_CMD+=("$2")
+}
+
+jobs_builtin() {
+    # What the repository's own CI runs for the kind, by name — the same
+    # commands its workflows run. Anything else: --jobs.
+    local m
+    case "$REPO" in
+        OpenTollGate/tollgate-module-basic-go)
+            # test.yml go-test: one job per module of its matrix, its flags.
+            # Two modules are not run: their tests talk to live Cashu mints
+            # (tollwallet, merchant) — the VM leaves only through an
+            # allowlisted proxy, and the mints are not on it (owner's call).
+            for m in src/config_manager src/utils src/cmd/tollgate-cli src/lightning \
+                     src/tollgate_protocol src/valve src/wireless_gateway_manager; do
+                add_job "go-test ($m)" "cd '$m' && go test ./... -v -count=1 -race"
+            done
+            add_job 'main-test' 'cd src && go test -v -count=1 -race -tags testenv .'
+            add_job 'build (5 targets)' 'build_targets'
+            ;;
+        Amperstrand/amperstrand-ops)
+            add_job 'tests/test_session_queue.py' 'python3 tests/test_session_queue.py'
+            add_job 'tests/test_session_runner.py' 'python3 tests/test_session_runner.py' ;;
+        Amperstrand/tollgate-s3-rs)
+            add_job 'fmt' 'cargo fmt --all -- --check'
+            add_job 'clippy' 'cargo clippy --workspace -- -D warnings'
+            add_job 'test' 'cargo test --workspace'
+            add_job 'deny' 'cargo deny check' ;;
+        Amperstrand/cdk-walletd)
+            add_job 'build (x86_64-unknown-linux-musl)' 'cargo build --release --target x86_64-unknown-linux-musl && cp -a target/x86_64-unknown-linux-musl/release/cdk-walletd .ci-out/'
+            add_job 'deny' 'cargo deny check' ;;
+        Amperstrand/signer)
+            add_job 'fmt' 'cargo fmt --all -- --check'
+            add_job 'clippy' 'cargo clippy --workspace --all-targets -- -D warnings'
+            add_job 'build (module + simulator)' 'cargo build --locked -p trusted-sim -p signer-cli -p trusted-pkcs11'
+            add_job 'test (without the stories)' 'cargo test --workspace --locked --exclude signer-stories'
+            add_job 'firmware (thumbv7em-none-eabihf)' 'cargo build --locked -p signer-firmware --target thumbv7em-none-eabihf --bins' ;;
+        *) die "no built-in jobs for $REPO — give --jobs 'name=command' (one per --jobs) or --jobs-file FILE" ;;
+    esac
+}
+
+not_run_note() {
+    # The fixed line for what the VM does not run, per repository.
+    case "$REPO" in
+        OpenTollGate/tollgate-module-basic-go)
+            printf '%s\n' 'go-test (src/tollwallet), go-test (src/merchant): not run — their tests talk to live Cashu mints, which the job VM cannot reach (egress allowlist).' ;;
+    esac
+}
+
+# --- one run ---------------------------------------------------------------------
+
+# The script the VM runs: every job in turn, each logged, timed and summed up
+# on the console; the logs and the results travel out with the artifacts.
+guest_script() {
+    # The two addresses the isolation probe tries come from the host, written
+    # first so the script has them before it uses them.
+    # … so are the sha and the commit's time: the workflow's own step "Derive
+    # SOURCE_DATE_EPOCH from source commit" — local mode carries no .git, so
+    # build-env.sh cannot derive it in the VM (2026-12-27, first run).
+    printf 'CI_MANUAL_HOST_IP=%s\nCI_MANUAL_LAN_IP=%s\nCI_MANUAL_SHA=%s\nSOURCE_DATE_EPOCH=%s\nexport CI_MANUAL_SHA SOURCE_DATE_EPOCH\n' \
+        "$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')" \
+        "$(ip route show default | awk '{print $3; exit}')" \
+        "$PR_SHA" "$(git -C "$(mirror_of)" show -s --format=%ct "$PR_SHA" 2>/dev/null || date +%s)"
+    cat <<'GUEST'
+set -u
+cd "$HOME/work" 2>/dev/null || cd /home/runner/work
+mkdir -p .ci-out/ci-manual/logs .ci-manual
+i=0
+run_job() {
+    i=$((i + 1))
+    name=$1; cmd=$2
+    # the log's name: the job's, with what a path cannot carry replaced
+    log=$(printf '%02d-%s' "$i" "$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '-')").log
+    printf 'CI_MANUAL: job %s begin\n' "$name"
+    s=$(date +%s)
+    ( cd "$PWD" && eval "$cmd" ) > ".ci-out/ci-manual/logs/$log" 2>&1
+    rc=$?
+    e=$(date +%s)
+    printf '%s\t%s\t%s\t%s\n' "$name" "$rc" "$((e - s))" "$log" >> .ci-out/ci-manual/results.tsv
+    printf 'CI_MANUAL: job %s rc=%s seconds=%s\n' "$name" "$rc" "$((e - s))"
+    if [ "$rc" != 0 ]; then echo "----- last lines of $name -----"; tail -n 30 ".ci-out/ci-manual/logs/$log"; echo "-----"; fi
+}
+# isolation, probed first and said on the console: the host, the LAN gateway
+# and the direct internet are unreachable; only the proxy is a way out
+host_ip="${CI_MANUAL_HOST_IP:-}"; gw_ip="${CI_MANUAL_LAN_IP:-}"
+[ -n "$host_ip" ] && { curl -s -o /dev/null -m 5 --noproxy '*' "http://$host_ip/" ; echo "CI_MANUAL: isolation host rc=$?"; }
+[ -n "$gw_ip" ] && { curl -s -o /dev/null -m 5 --noproxy '*' "http://$gw_ip/" ; echo "CI_MANUAL: isolation lan rc=$?"; }
+curl -s -o /dev/null -m 8 --noproxy '*' https://github.com/ ; echo "CI_MANUAL: isolation direct rc=$?"
+curl -s -o /dev/null -m 15 -x "$https_proxy" https://api.github.com/ ; echo "CI_MANUAL: isolation proxy rc=$?"
+build_targets() {
+    # The release lane's five targets (build-package.yml compile-binaries), with
+    # the repository's own flags from packaging/build-env.sh and its version
+    # fence; the binaries land in .ci-out/tg/<key>/.
+    TG_ROOT="$PWD"; export TG_ROOT
+    BUILD_VERSION="$(tr -d '[:space:]' < VERSION)-$(printf '%s' "$CI_MANUAL_SHA" | cut -c1-7)"; export BUILD_VERSION
+    . packaging/build-env.sh
+    LDFLAGS="$(go_ldflags "$BUILD_VERSION")"; CLI_LDFLAGS="$(cli_ldflags "$BUILD_VERSION")"
+    export TG_REQUIRE_VERSION_CONSISTENCY=1
+    for t in arm64 armv7 mipsle-softfloat mips-softfloat amd64; do
+        case "$t" in
+            arm64) goarch=arm64; goarm=; gomips= ;;
+            armv7) goarch=arm; goarm=7; gomips= ;;
+            mipsle-softfloat) goarch=mipsle; goarm=; gomips=softfloat ;;
+            mips-softfloat) goarch=mips; goarm=; gomips=softfloat ;;
+            amd64) goarch=amd64; goarm=; gomips= ;;
+        esac
+        echo "=== building $t (GOARCH=$goarch GOARM=${goarm:-} GOMIPS=${gomips:-}) ==="
+        mkdir -p ".ci-out/tg/$t"
+        GOOS=linux GOARCH=$goarch GOARM=${goarm:-} GOMIPS=${gomips:-} go build -C src -o "$TG_ROOT/.ci-out/tg/$t/tollgate-wrt" -trimpath -buildvcs=false -ldflags="$LDFLAGS" .
+        GOOS=linux GOARCH=$goarch GOARM=${goarm:-} GOMIPS=${gomips:-} go build -C src/cmd/tollgate-cli -o "$TG_ROOT/.ci-out/tg/$t/tollgate" -trimpath -buildvcs=false -ldflags="$CLI_LDFLAGS"
+        tg_assert_version_consistency "$TG_ROOT/.ci-out/tg/$t/tollgate-wrt" "$BUILD_VERSION"
+        tg_assert_version_consistency "$TG_ROOT/.ci-out/tg/$t/tollgate" "$BUILD_VERSION"
+        ( cd .ci-out/tg && sha256sum "$t"/tollgate-wrt "$t"/tollgate > "$t"/SHA256SUMS )
+    done
+}
+GUEST
+}
+
+guest_script_lines() {
+    local i
+    for i in "${!JOB_NAME[@]}"; do printf 'run_job %s %s\n' "$(printf '%q' "${JOB_NAME[$i]}")" "$(printf '%q' "${JOB_CMD[$i]}")"; done
+}
+
+need_root() { [ "$(id -u)" = 0 ] || die "needs root (the factory does)"; }
+
+run_one() {
+    # One run at the resolved sha. Sets RUN_DIR, RESULTS, PASS_N, FAIL_N,
+    # VM_RC (the VM's own exit: 125 is a VM that never ran its script).
+    local run_id console artifacts profile rc
+    need_root
+    need_cmds gh git python3 tar gzip split sha256sum flock jq curl "$NAK"
+    credential
+    [ -n "$REPO" ] || usage_die "--repo OWNER/NAME"
+    { [ -n "$PR" ] && [ -z "$REF" ]; } || [ -n "$REF" ] || usage_die "--pr N or --ref REF"
+    if [ -n "$PR" ]; then resolve_pr "$PR"; else resolve_ref "$REF"; fi
+    if [ ${#JOB_NAME[@]} -eq 0 ] && [ -z "$JOBS_FILE" ]; then jobs_builtin; fi
+    run_id=$(date -u +%Y%m%dT%H%M%SZ)
+    RUN_DIR=$ROOT/${REPO//\//-}/$PR_SHA/$run_id
+    mkdir -p "$RUN_DIR" || die "could not make $RUN_DIR"
+    log "run $run_id: $REPO @ ${PR_SHA:0:12} — ${PR_TITLE:0:80}${PR_DRAFT:+ (DRAFT)}; ${#JOB_NAME[@]} job(s); $RUN_DIR"
+    ensure_mirror
+    checkout_at "$RUN_DIR/src"
+    # the kind: given, else what the repository's workflows ask ci-jobvm for, else its code
+    [ -n "$KIND" ] || KIND=$(default_kind)
+    has_word "$(kind_list)" "$KIND" || die "unknown kind '$KIND' (known: $(kind_list))"
+    log "kind $KIND"
+    profile=$(image_profile_for "$REPO" "$KIND")
+    PROFILE=$profile
+    # the run's record: what render needs to speak of this run again
+    printf 'repo=%s\nsha=%s\nhead=%s\ndraft=%s\nurl=%s\npr=%s\ntitle=%s\nkind=%s\nprofile=%s\n' "$REPO" "$PR_SHA" "${PR_HEAD:-}" "${PR_DRAFT:-}" "${PR_URL:-}" "${PR:-}" "$PR_TITLE" "$KIND" "$(basename "$profile")" > "$RUN_DIR/run.conf"
+    log "image: $(basename "$profile") (the $( [ "$(man_get "$STORE/golden-$(basename "$profile" .sh).manifest" project_repo)" = "$REPO" ] && printf "repository's own layer" || printf "kind's own image"))"
+    artifacts=$RUN_DIR/artifacts.tgz
+    console=$RUN_DIR/console.log
+    {
+        guest_script
+        guest_script_lines
+        printf 'echo "CI_MANUAL: done jobs=%s"\n' "${#JOB_NAME[@]}"
+    } > "$RUN_DIR/vm-jobs.sh"
+    # The VM sees the checkout and nothing of the host's: the script travels
+    # IN the checkout — an untracked file, which local mode copies — and is
+    # removed from it afterwards, so the run's tree is the commit's.
+    cp "$RUN_DIR/vm-jobs.sh" "$RUN_DIR/src/.ci-manual-jobs.sh"
+    # The VM: the kind's image, the layer on the scratch, the artifacts over
+    # the second serial port, a hard limit on its life.
+    rc=0
+    bash "$CI_JOBVM" shell --profile "$profile" --dir "$RUN_DIR/src" \
+        --scratch-dir "$SCRATCH_DIR" --scratch-gb "$SCRATCH_GB" --disk-gb "$DISK_GB" \
+        --artifacts "$artifacts" --max-lifetime "$TIME_LIMIT" \
+        -- bash .ci-manual-jobs.sh > "$console" 2>&1 || rc=$?
+    rm -f "$RUN_DIR/src/.ci-manual-jobs.sh"
+    sed -i 's/\x1b\[[0-9;]*m//g' "$console"
+    # the results, from the console: one line per job
+    RESULTS=$RUN_DIR/results.tsv
+    : > "$RESULTS"
+    python3 - "$console" "$RESULTS" <<'PY'
+import re, sys
+text = open(sys.argv[1], errors="replace").read()
+seen = {}
+for m in re.finditer(r"CI_MANUAL: job (.+?) rc=(\d+) seconds=(\d+)", text):
+    seen[m.group(1)] = (int(m.group(2)), int(m.group(3)))
+with open(sys.argv[2], "w") as f:
+    for name, (rc, s) in seen.items():
+        f.write(f"{name}\t{rc}\t{s}\n")
+PY
+    PASS_N=$(awk -F'\t' '$2 == 0' "$RESULTS" | wc -l)
+    FAIL_N=$(awk -F'\t' '$2 != 0' "$RESULTS" | wc -l)
+    VM_RC=$rc
+    # a VM that reported no job at all never ran the script (its own exit says why): a failure
+    if [ ! -s "$RESULTS" ]; then VM_RC=125; FAIL_N=1; printf 'VM (no job ran)\t%s\t0\n' "${rc:-125}" > "$RESULTS"; fi
+    # artifacts: bytes over the serial port, checked as a tar before anything is extracted
+    out=$RUN_DIR/out
+    out=$RUN_DIR/out
+    mkdir -p "$out"
+    if [ -s "$artifacts" ]; then
+        if tar -tzf "$artifacts" > "$RUN_DIR/artifacts.list" 2>"$RUN_DIR/artifacts.err" \
+           && ! grep -qE '(^/|(^|/)\.\.(/|$))' "$RUN_DIR/artifacts.list" \
+           && ! grep -qvE '^\.ci-out/' "$RUN_DIR/artifacts.list"; then
+            tar -xzf "$artifacts" -C "$out" || log "note: the artifact archive could not be extracted: $(head -1 "$RUN_DIR/artifacts.err")"
+        else
+            log "note: what the VM handed out is not a tar of .ci-out/ — not extracted ($(head -1 "$RUN_DIR/artifacts.err"))"
+        fi
+    fi
+    log "jobs: $PASS_N passed, $FAIL_N failed (vm exit $rc); logs in $out/.ci-out/ci-manual/logs/; artifacts: $(cd "$out" 2>/dev/null && find .ci-out -type f ! -path '.ci-out/ci-manual/*' | wc -l) file(s)"
+    return 0
+}
+
+default_kind() {
+    # The kind a repository's jobs ask for, by its own workflows' runs-on
+    # lines; else by its code: go.mod → go, Cargo.toml → rust, else python.
+    local k
+    k=$(grep -rhoE 'ci-jobvm,[ ]*[a-z0-9-]+' "$RUN_DIR/src/.github/workflows" 2>/dev/null | sed -E 's/ci-jobvm,[ ]*//' | sort -u | head -1)
+    [ -n "$k" ] && { printf '%s\n' "$k"; return 0; }
+    if [ -e "$RUN_DIR/src/src/go.mod" ] || [ -e "$RUN_DIR/src/go.mod" ]; then printf 'go\n'
+    elif ls "$RUN_DIR"/src/Cargo.toml >/dev/null 2>&1; then printf 'rust\n'
+    else printf 'python\n'; fi
+}
+
+# --- Blossom ------------------------------------------------------------------------
+
+publish_file() {
+    # $1 = a file. Prints "url<TAB>sha256" per server that took it; the
+    # minimum-success rule is the caller's. The key is read here, passed in
+    # the environment of one sh, and never printed; stdin is /dev/null (nak
+    # refuses to take a file with piped stdin).
+    local f=$1 server k out n=0
+    [ -r "$KEY_FILE" ] || die "no Blossom key at $KEY_FILE"
+    k=$(tr -d '[:space:]' < "$KEY_FILE")
+    case "$k" in nsec*) k=$(nak_nostr_hex "$k") ;; esac
+    while IFS= read -r server; do
+        [ -n "$server" ] || continue
+        # $0 is the binary: nothing of the key is an argument of the shell
+        out=$(env K="$k" PATH="$(dirname "$NAK"):/usr/bin:/bin" sh -c '"$0" blossom upload --server "$1" --sec "$K" "$2" </dev/null' "$NAK" "$server" "$f" 2>>"$RUN_DIR/publish.err" | tail -n 1) || true
+        if printf '%s' "$out" | python3 -c 'import json,sys; j=json.loads(sys.stdin.read()); assert j.get("url") and j.get("sha256")' 2>/dev/null; then
+            printf '%s\t%s\n' "$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["url"])')" "$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha256"])')"
+            n=$((n + 1))
+        else
+            log "note: $server did not take $(basename "$f"): $(printf '%s' "$out" | cut -c1-120)"
+        fi
+    done < "$SERVERS_FILE"
+    [ "$n" -ge 1 ]
+}
+
+nak_nostr_hex() { python3 - "$1" <<'PY'
+import sys
+s = sys.argv[1]
+try:
+    import base64
+    alphabet = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'
+    def bech32_polymod(values):
+        GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+        chk = 1
+        for v in values:
+            b = chk >> 25
+            chk = (chk & 0x1ffffff) << 5 ^ v
+            for i in range(5):
+                chk ^= GEN[i] if ((b >> i) & 1) else 0
+        return chk
+    def bech32_hrp_expand(hrp): return [ord(x) >> 5 for x in hrp] + [0] + [ord(x) & 31 for x in hrp]
+    def bech32_decode(addr):
+        if addr != addr.lower() and addr != addr.upper(): return None
+        addr = addr.lower() if addr == addr.lower() else addr
+        pos = addr.rfind('1'); hrp = addr[:pos]
+        data = [alphabet.find(x) for x in addr[pos+1:]]
+        if bech32_polymod(bech32_hrp_expand(hrp) + data) != 1: return None
+        return hrp, data[:-6]
+    def convertbits(data, frombits, tobits, pad=True):
+        acc = 0; bits = 0; ret = []
+        maxv = (1 << tobits) - 1
+        for value in data:
+            acc = (acc << frombits) | value; bits += frombits
+            while bits >= tobits:
+                bits -= tobits; ret.append((acc >> bits) & maxv)
+        if pad and bits: ret.append((acc << (tobits - bits)) & maxv)
+        return ret
+    hrp, data = bech32_decode(s)
+    print(bytes(convertbits(data, 5, 8, False)).hex())
+except Exception:
+    print(s)
+PY
+}
+
+publish_run() {
+    # Publishes every artifact (parts of at most PART_MB) and one archive of
+    # the logs; records url and sha256 per part in $RUN_DIR/published.tsv.
+    # A local run whose upload did not succeed is kept and marked (publish.state).
+    local f mb name total=0 ok=0 line
+    : > "$RUN_DIR/published.tsv"; : > "$RUN_DIR/publish.err"
+    # the order of the table: the targets in the repository's order, then the binaries
+    sort_parts() { awk -F'\t' '{ k = ($1 ~ /^tg\//) ? $1 : "zz/" $1; sub(/^tg\//, "", k); split(k, p, "/"); order["arm64"]=1; order["armv7"]=2; order["mipsle-softfloat"]=3; order["mips-softfloat"]=4; order["amd64"]=5; bo["tollgate-wrt"]=1; bo["tollgate"]=2; bo["SHA256SUMS"]=3; printf "%d\t%d\t%s\n", order[p[1]], bo[p[2]], $0 }' | sort -n -k1,1 -k2,2 | cut -f3-; }
+    if [ ! -r "$SERVERS_FILE" ] || [ ! -s "$SERVERS_FILE" ]; then log "no Blossom server list at $SERVERS_FILE — nothing published; kept on the scratch"; printf 'unpublished: no server list\n' > "$RUN_DIR/publish.state"; return 0; fi
+    mkdir -p "$RUN_DIR/parts"
+    while IFS= read -r f; do
+        f=$RUN_DIR/out/$f
+        name=$(basename "$f"); mb=$(( ( $(stat -c %s "$f") + 1048575 ) / 1048576 ))
+        if [ "$mb" -le "$PART_MB" ]; then
+            if line=$(publish_file "$f" | head -n 1) && [ -n "$line" ]; then
+                printf '%s\t%s\t%s\t%s\t%s\n' "${f#"$RUN_DIR/out/.ci-out/"}" "$name" "$(stat -c %s "$f")" "${line#*$'\t'}" "${line%%$'\t'*}" >> "$RUN_DIR/published.tsv"; ok=$((ok + 1))
+            else
+                printf '%s\t%s\t%s\t-\t-\n' "${f#"$RUN_DIR/out/.ci-out/"}" "$name" "$(stat -c %s "$f")" >> "$RUN_DIR/published.tsv"; log "FAILED to publish $name — kept on the scratch, marked"
+            fi
+            total=$((total + 1))
+        else
+            # too big for one upload: parts of PART_MB, each its own sha256 and URL
+            rm -f "$RUN_DIR/parts/$name.part"*; split -b "${PART_MB}M" -d "$f" "$RUN_DIR/parts/$name.part"
+            for part in "$RUN_DIR/parts/$name.part"*; do
+                total=$((total + 1))
+                if line=$(publish_file "$part" | head -n 1) && [ -n "$line" ]; then
+                    printf '%s\t%s\t%s\t%s\t%s\n' "${f#"$RUN_DIR/out/.ci-out/"}" "$(basename "$part")" "$(stat -c %s "$part")" "${line#*$'\t'}" "${line%%$'\t'*}" >> "$RUN_DIR/published.tsv"; ok=$((ok + 1))
+                else
+                    printf '%s\t%s\t%s\t-\t-\n' "${f#"$RUN_DIR/out/.ci-out/"}" "$(basename "$part")" "$(stat -c %s "$part")" >> "$RUN_DIR/published.tsv"; log "FAILED to publish $(basename "$part") of $name — kept on the scratch, marked"
+                fi
+            done
+        fi
+    # relative to out/: an absolute pattern would match the root (/scratch/ci-manual) itself
+    done < <(cd "$RUN_DIR/out" 2>/dev/null && find .ci-out -type f ! -path '.ci-out/ci-manual/*' | sort)
+    # the logs: one archive — the job logs, the results, the console
+    # shellcheck disable=SC2046
+    tar -czf "$RUN_DIR/logs.tgz" -C "$RUN_DIR" results.tsv vm-jobs.sh console.log $(cd "$RUN_DIR" 2>/dev/null && ls -d out/.ci-out/ci-manual/logs 2>/dev/null) 2>/dev/null || true
+    total=$((total + 1))
+    if line=$(publish_file "$RUN_DIR/logs.tgz" | head -n 1) && [ -n "$line" ]; then
+        printf 'ci-manual/logs.tgz\t%s\t%s\t%s\t%s\n' "$(basename "$RUN_DIR/logs.tgz")" "$(stat -c %s "$RUN_DIR/logs.tgz")" "${line#*$'\t'}" "${line%%$'\t'*}" >> "$RUN_DIR/published.tsv"; ok=$((ok + 1))
+        LOG_URL=${line%%$'\t'*}
+    else
+        printf 'ci-manual/logs.tgz\t%s\t%s\t-\t-\n' "logs.tgz" "$(stat -c %s "$RUN_DIR/logs.tgz")" >> "$RUN_DIR/published.tsv"; log "FAILED to publish the logs archive — kept on the scratch, marked"
+    fi
+    sort_parts < "$RUN_DIR/published.tsv" > "$RUN_DIR/published.sorted" && mv -f "$RUN_DIR/published.sorted" "$RUN_DIR/published.tsv"
+    printf 'published %s of %s\n' "$ok" "$total" > "$RUN_DIR/publish.state"
+    log "published $ok of $total file(s) to Blossom — $RUN_DIR/published.tsv"
+    [ "$ok" = "$total" ] || return 1
+}
+
+# --- the report -----------------------------------------------------------------------
+
+device_of() {
+    # The target device(s) an artifact's key serves — by evidence from the
+    # bench registry (conwrt-bench/registry/devices/*.yaml) and the
+    # repository's own matrix.
+    case "$1" in
+        arm64) printf 'mt3000 (GL.iNet Flint 2: filogic, aarch64), ex5700 (ZyXEL EX5700-Telenor: MT7986A, aarch64_cortex-a53)' ;;
+        armv7) printf 'ws3915i (Extreme WS-AP3915i: IPQ4019, arm_cortex-a7_neon-vfpv4)' ;;
+        mipsle-softfloat) printf 'x1860 (D-Link COVR-X1860 A1: MT7621A, mipsel), nr7101 (Zyxel NR7101: MT7621, ramips/mt7621)' ;;
+        mips-softfloat) printf 'mips (big-endian: no device on the bench; the repository builds it)' ;;
+        amd64) printf 'amd64 (the repository builds it)' ;;
+        *) printf '%s' "${1%%/*}" ;;
+    esac
+}
+
+comment_text() {
+    # The fixed template, filled from the run: printed with --dry-run, posted
+    # otherwise. Factual; no prose of its own.
+    local state
+    state=PASS; [ "$FAIL_N" = 0 ] && [ "$VM_RC" = 0 ] || state=FAIL
+    {
+        printf '## ci-manual on the HP: %s%s\n' "$state" "${PR_DRAFT:+ — draft pull request}"
+        printf -- '- commit: [`%s`](%s) (`%s`) — %s\n' "$PR_SHA" "https://github.com/$REPO/commit/$PR_SHA" "${PR_HEAD:-?}" "${PR_TITLE}"
+        printf -- '- pull request: #%s — %s\n' "${PR:-—}" "${PR_URL:-https://github.com/$REPO}"
+        printf -- '- built and tested on the HP TG01 (`%s` image, one throwaway job VM per run) **outside GitHub Actions** — %s, %s job(s)\n' "$(basename "$PROFILE" .sh)" "$(date -u +%FT%TZ)" "$(wc -l < "$RESULTS")"
+        printf '| job | result | seconds |\n|---|---|---|\n'
+        sort -t$'\t' -k4,4 "$RUN_DIR/out/.ci-out/ci-manual/results.tsv" 2>/dev/null | while IFS=$'\t' read -r name rc s log; do
+            printf '| %s | %s | %s |\n' "$name" "$( [ "$rc" = 0 ] && printf 'pass' || printf '**fail**' )" "$s"
+        done
+        if [ -s "$RUN_DIR/out/.ci-out/ci-manual/results.tsv" ] && awk -F'\t' '$2 != 0' "$RUN_DIR/out/.ci-out/ci-manual/results.tsv" | grep -q .; then
+            printf '\nFailed step — last lines:\n'
+            while IFS=$'\t' read -r name rc s log; do
+                [ "$rc" = 0 ] || { printf '\n**%s** (exit %s):\n```\n%s\n```\n' "$name" "$rc" "$(tail -n 15 "$RUN_DIR/out/.ci-out/ci-manual/logs/$log" | sed 's/```/` ` `/g')"; }
+            done < "$RUN_DIR/out/.ci-out/ci-manual/results.tsv"
+        fi
+        if [ -s "$RUN_DIR/published.tsv" ]; then
+            printf '\nArtifacts (Blossom, sha256 is the URL and the checksum):\n'
+            printf '| artifact | target device / architecture | size | sha256 | URL |\n|---|---|---|---|---|\n'
+            while IFS=$'\t' read -r path name size sha url; do
+                case "$path" in ci-manual/*) continue ;; esac
+                key=$(printf '%s' "$path" | sed -nE 's#^tg/([^/]+)/.*#\1#p'); [ -n "$key" ] || key='—'
+                printf '| `%s` | %s | %s | `%s` | %s |\n' "$name" "$(device_of "$key")" "$size" "$sha" "${url:-—}"
+            done < "$RUN_DIR/published.tsv"
+            printf '\nFetch and verify (per artifact; parts of a split file are joined with `cat`):\n'
+            while IFS=$'\t' read -r path name size sha url; do
+                case "$path" in ci-manual/*) continue ;; esac
+                printf '```sh\ncurl -fsSL -o %s %s && echo "%s  %s" | sha256sum -c -\n```\n' "$name" "${url:-<not published>}" "$sha" "$name"
+            done < "$RUN_DIR/published.tsv"
+            grep -qE $'\t-$\t' "$RUN_DIR/published.tsv" && printf '\nNot published (kept on the HP scratch): %s\n' "$(awk -F'\t' '$4 == "-"{print $2}' "$RUN_DIR/published.tsv" | tr '\n' ' ')"
+        fi
+        [ -n "${LOG_URL:-}" ] && printf -- '- logs: %s\n' "$LOG_URL"
+        not_run_note | sed 's/^/- /'
+        printf -- '- run kept on the HP: `%s`\n' "$RUN_DIR"
+    } > "$RUN_DIR/comment.md"
+    cat "$RUN_DIR/comment.md"
+}
+
+post_report() {
+    # The commit status on the head sha, then ONE comment on the pull request.
+    local state desc
+    state=success; { [ "$FAIL_N" = 0 ] && [ "$VM_RC" = 0 ]; } || state=failure
+    desc="$(wc -l < "$RESULTS") jobs: $PASS_N pass, $FAIL_N fail — ci-manual on the HP (${KIND})"
+    gh_ api -X POST "repos/$REPO/statuses/$PR_SHA" -f state="$state" -f context="$CONTEXT_PREFIX/$REPO" -f description="$desc" -f target_url="${LOG_URL:-file://$RUN_DIR}" >/dev/null && log "commit status on ${PR_SHA:0:12}: $state ($CONTEXT_PREFIX/$REPO)"
+    if [ -n "$PR" ]; then
+        gh_ api -X POST "repos/$REPO/issues/$PR/comments" -F body=@"$RUN_DIR/comment.md" --jq .html_url | sed 's/^/comment: /'
+    fi
+}
+
+# --- the queue -----------------------------------------------------------------------
+
+queue_file() { printf '%s/%s/queue.tsv' "$ROOT" "${REPO//\//-}"; }
+
+queue_run() {
+    # Every open pull request, newest first, one after the other; the state
+    # after each in queue.tsv, under a lock so two queues never overlap.
+    local q lock; q=$(queue_file); lock=$ROOT/${REPO//\//-}/queue.lock
+    mkdir -p "$ROOT/${REPO//\//-}"
+    credential
+    exec 9>"$lock"; flock -n 9 || die "another queue is running for $REPO"
+    gh_ pr list --repo "$REPO" --state open --limit 200 --json number,title,headRefOid,isDraft,updatedAt \
+        --jq 'sort_by(.updatedAt) | reverse | .[] | [.number, .headRefOid, (.isDraft|tostring), .updatedAt, .title] | @tsv' > "$ROOT/${REPO//\//-}/prs.tsv"
+    [ -s "$ROOT/${REPO//\//-}/prs.tsv" ] || { log "no open pull request in $REPO"; return 0; }
+    [ -e "$q" ] || printf 'number\tsha\tdraft\tstate\tresult\trun\n' > "$q"
+    local n sha draft title
+    while IFS=$'\t' read -r n sha draft _updated title; do
+        state=$(awk -F'\t' -v n="$n" -v s="$sha" '$1 == n && $2 == s {print $4}' "$q")
+        case "$state" in done) continue ;; esac
+        log "queue: PR #$n ${sha:0:7} — $title"
+        printf '%s\t%s\t%s\trunning\t-\t-\n' "$n" "$sha" "$draft" >> "$q"
+        rcode=0
+        PR='' REF='' KIND=$KIND run_one || rcode=$?
+        res=fail; [ "$rcode" = 0 ] && res=pass
+        publish_run || true
+        if [ -n "$DRY_RUN" ]; then log "dry run: the comment as it would be posted:"; comment_text >/dev/null; cat "$RUN_DIR/comment.md"
+        else comment_text >/dev/null; post_report || log "note: the report did not go out for #$n"; fi
+        printf '%s\t%s\t%s\tdone\t%s\t%s\n' "$n" "$sha" "$draft" "$res" "$RUN_DIR" >> "$q"
+        log "queue: PR #$n $res — $RUN_DIR"
+    done < "$ROOT/${REPO//\//-}/prs.tsv"
+    flock -u 9
+    queue_status
+}
+
+queue_status() {
+    local q; q=$(queue_file)
+    [ -e "$q" ] || { log "no queue for $REPO"; return 0; }
+    awk -F'\t' 'NR == 1 || $4 != "done" || NR <= 12 {print}' "$q" | column -t -s$'\t' 2>/dev/null || cat "$q"
+    log "$(awk -F'\t' '$4 == "done"' "$q" | wc -l) done, $(awk -F'\t' '$4 == "running"' "$q" | wc -l) running, $(awk -F'\t' '$4 == "pending"' "$q" | wc -l) pending — $q"
+}
+
+prune_runs() {
+    # Older than KEEP_DAYS, or beyond the newest KEEP_RUNS per repository; and
+    # the oldest first, always, while the scratch is SCRATCH_HIGH_PCT full.
+    local repo_dir d now used_pct
+    for repo_dir in "$ROOT"/*/; do
+        [ -d "$repo_dir" ] || continue
+        case "$(basename "$repo_dir")" in *.git) continue ;; esac
+        now=$(date +%s)
+        for d in "$repo_dir"/*/*/; do
+            [ -d "$d" ] || continue
+            age=$(( (now - $(stat -c %Y "$d")) / 86400 ))
+            if [ "$age" -gt "$KEEP_DAYS" ]; then log "prune: $d (${age} days)"; rm -rf "$d"; fi
+        done
+        ls -1dt "$repo_dir"/*/*/ 2>/dev/null | tail -n +"$((KEEP_RUNS + 1))" | while read -r d; do log "prune: $d (beyond the newest $KEEP_RUNS)"; rm -rf "$d"; done
+    done
+    used_pct=$(df -P /scratch | awk 'NR==2{gsub(/%/,""); print $5}')
+    while [ "${used_pct:-0}" -gt "$SCRATCH_HIGH_PCT" ]; do
+        d=$(ls -1dt "$ROOT"/*/*/*/ 2>/dev/null | tail -n 1); [ -n "$d" ] || break
+        log "prune: $d (the scratch is ${used_pct}% full, over $SCRATCH_HIGH_PCT%)"; rm -rf "$d"
+        used_pct=$(df -P /scratch | awk 'NR==2{gsub(/%/,""); print $5}')
+    done
+    for repo_dir in "$ROOT"/*.git; do [ -d "$repo_dir" ] && git -C "$repo_dir" worktree prune; done
+    log "scratch: $(df -h /scratch | awk 'NR==2{print $3 " used of " $2 ", " $5}') — $ROOT holds $(du -sh "$ROOT" 2>/dev/null | cut -f1)"
+}
+
+# --- self-test -----------------------------------------------------------------------
+
+cmd_self_test() {
+    # No root, no network, no VM.
+    local tmp r
+    tmp=$(mktemp -d) || die "no temporary directory"
+    [ "$(printf 'a\nb\n' | has_word "$(printf 'x\na\n' | tr '\n' ' ')" a; echo $?)" = 0 ] || die "self-test: has_word"
+    r=$(printf 'nsec1qqqq' | { read -r x; nak_nostr_hex "$x"; })   # not a valid key: comes back as given
+    [ -n "$r" ] || die "self-test: nak_nostr_hex printed nothing"
+    r=$(echo "CI_MANUAL: job a rc=0 seconds=3
+CI_MANUAL: job b rc=1 seconds=4" | python3 -c 'import re,sys
+seen={}
+for m in re.finditer(r"CI_MANUAL: job (.+?) rc=(\d+) seconds=(\d+)", sys.stdin.read()): seen[m.group(1)]=(int(m.group(2)),int(m.group(3)))
+print(len(seen), seen.get("b")[0])')
+    [ "$r" = "2 1" ] || die "self-test: the results parser ($r)"
+    [ "$(device_of arm64)" != "" ] || die "self-test: device_of"
+    REPO=OpenTollGate/tollgate-module-basic-go; JOB_NAME=(); JOB_CMD=(); jobs_builtin
+    [ "${#JOB_NAME[@]}" = 9 ] || die "self-test: the tollgate builtin jobs (${#JOB_NAME[@]}, want 9)"
+    rm -rf "$tmp"
+    echo "ci-manual: self-test: the results parser, the device table, the built-in jobs; finished"
+}
+
+# --- arguments ---------------------------------------------------------------------
+
+CMD=${1:-}
+[ -n "$CMD" ] || usage
+shift
+case "$CMD" in
+    -h|--help) usage ;;
+    --self-test) cmd_self_test; exit $? ;;
+    run|status|prune|republish|render) ;;
+    *) usage_die "unknown command: $CMD" ;;
+esac
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --repo) REPO=${2:?}; shift 2 ;;
+        --pr) PR=${2:?}; shift 2 ;;
+        --ref) REF=${2:?}; shift 2 ;;
+        --all-prs) ALL_PRS=1; shift ;;
+        --kind) KIND=${2:?}; shift 2 ;;
+        --jobs) JOBS+=("${2:?}"); shift 2 ;;
+        --jobs-file) JOBS_FILE=${2:?}; shift 2 ;;
+        --time-limit) TIME_LIMIT=${2:?}; shift 2 ;;
+        --dry-run) DRY_RUN=1; shift ;;
+        --run) RUN_DIR_OPT=${2:?}; shift 2 ;;
+        --no-publish) NO_PUBLISH=1; shift ;;
+        *) usage_die "unknown option: $1" ;;
+    esac
+done
+if [ "$CMD" != republish ] && [ "$CMD" != render ]; then [[ $REPO =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || usage_die "--repo must be OWNER/NAME"; fi
+[[ $TIME_LIMIT =~ ^[0-9]+$ ]] && [ "$TIME_LIMIT" -ge 60 ] || usage_die "--time-limit must be a whole number of seconds, at least 60"
+for j in ${JOBS[@]+"${JOBS[@]}"}; do
+    case "$j" in *=*) add_job "${j%%=*}" "${j#*=}" ;; *) usage_die "--jobs must be name=command" ;; esac
+done
+if [ -n "$JOBS_FILE" ]; then
+    [ -r "$JOBS_FILE" ] || die "--jobs-file is not readable: $JOBS_FILE"
+    while IFS=$'\t' read -r n c || [ -n "$n" ]; do [ -n "$n" ] && add_job "$n" "$c"; done < <(grep -vE '^[[:space:]]*(#|$)' "$JOBS_FILE")
+fi
+RUN_DIR=''; LOG_URL=''; VM_RC=0; PROFILE=''; PASS_N=0; FAIL_N=0; RESULTS=/dev/null
+case "$CMD" in
+    republish)
+        # A run whose upload did not succeed, or made before the server was
+        # there: publish what it kept — the same parts, the same rule.
+        RUN_DIR=${RUN_DIR_OPT:-}
+        [ -n "$RUN_DIR" ] && [ -d "$RUN_DIR/out" ] || usage_die "republish needs --run DIR (a run directory)"
+        RUN_DIR=${RUN_DIR%/}; RUN_DIR=$(readlink -f "$RUN_DIR")
+        need_cmds python3 tar split sha256sum "$NAK"
+        publish_run || true
+        ;;
+    render)
+        # The comment, from what a run keeps — for reading before anything goes out.
+        RUN_DIR=${RUN_DIR_OPT:-}
+        [ -n "$RUN_DIR" ] && [ -r "$RUN_DIR/results.tsv" ] || usage_die "render needs --run DIR (a run directory)"
+        RUN_DIR=${RUN_DIR%/}; RUN_DIR=$(readlink -f "$RUN_DIR")
+        # from the run's own record (run.conf): the repository, the sha, the pull request, the kind
+        while IFS='=' read -r k v; do
+            case "$k" in repo) REPO=$v ;; sha) PR_SHA=$v ;; head) PR_HEAD=$v ;; draft) PR_DRAFT=$v ;; url) PR_URL=$v ;; pr) PR=$v ;; title) PR_TITLE=$v ;; kind) KIND=$v ;; profile) PROFILE=$v ;; esac
+        done < "$RUN_DIR/run.conf"
+        RESULTS=$RUN_DIR/results.tsv; PASS_N=$(awk -F'\t' '$2 == 0' "$RESULTS" | wc -l); FAIL_N=$(awk -F'\t' '$2 != 0' "$RESULTS" | wc -l)
+        VM_RC=0; grep -q 'CI_JOBVM_SHELL: exit 0' "$RUN_DIR/console.log" 2>/dev/null || VM_RC=125
+        mkdir -p "$RUN_DIR/out/.ci-manual"
+        [ -r "$RUN_DIR/out/.ci-out/ci-manual/results.tsv" ] || cp "$RESULTS" "$RUN_DIR/out/.ci-out/ci-manual/results.tsv"
+        [ -r "$RUN_DIR/published.tsv" ] || : > "$RUN_DIR/published.tsv"
+        LOG_URL=$(awk -F'\t' '$1 == "ci-manual/logs.tgz" {print $5}' "$RUN_DIR/published.tsv")
+        comment_text
+        ;;
+    status) queue_status ;;
+    prune) prune_runs ;;
+    run)
+        if [ -n "$ALL_PRS" ]; then queue_run; exit $?; fi
+        run_one
+        if [ -z "$NO_PUBLISH" ]; then publish_run || true; fi
+        if [ -n "$DRY_RUN" ]; then comment_text; exit 0; fi
+        comment_text >/dev/null
+        post_report
+        [ "$FAIL_N" = 0 ] && [ "$VM_RC" = 0 ]
+        ;;
+esac
