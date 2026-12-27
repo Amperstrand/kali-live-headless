@@ -38,7 +38,8 @@
 # Usage:
 #   tools/ci-jobvm-watch.sh [--repo OWNER/NAME]... [--standing-label L]
 #                    [--interval S] [--idle-timeout S] [--max-lifetime S]
-#                    [--max-jobs N] [--once] [--dry-run]
+#                    [--max-jobs N] [--scratch-dir DIR --scratch-gb N
+#                    [--disk-gb N]] [--once] [--dry-run]
 #   tools/ci-jobvm-watch.sh status
 #   tools/ci-jobvm-watch.sh stop
 #
@@ -58,6 +59,13 @@
 #                   first, the whole run ends at the second)
 #   --max-jobs      the most jobs one factory is started for (default 10)
 #   --max-runs      the most runs looked into per poll (default 10)
+#   --scratch-dir DIR, --scratch-gb N, --disk-gb N   passed to every factory
+#                   the watcher starts, as they are: the job VMs' layers on a
+#                   capped scratch on a disk instead of the RAM mount (for jobs
+#                   that build large things — Docker images, SDKs). The two
+#                   scratch options go together; raise --disk-gb with them, the
+#                   VM's own disk is 24 GB whatever the cap allows. ci-jobvm.sh
+#                   validates them where they are used.
 #   --once          poll once, log the decision, exit — for a look
 #   --dry-run       log every decision, start nothing
 #   status          the watcher (alive? since when?), each repository's
@@ -107,6 +115,9 @@ INTERVAL=15
 IDLE_TIMEOUT=600
 MAX_LIFETIME=7200
 MAX_JOBS=10
+SCRATCH_DIR=${CI_JOBVM_SCRATCH_DIR:-}
+SCRATCH_GB=${CI_JOBVM_SCRATCH_GB:-}
+DISK_GB=${CI_JOBVM_DISK_GB:-}
 ONCE=
 DRY_RUN=
 CMD=${1:-}
@@ -242,22 +253,25 @@ start_factory() {
     # output appended to the repository's factory log; flock holds the lock
     # for the factory's whole life, so it is found after this watcher dies.
     # The factory's own teardown (and ci-jobvm.sh's EXIT trap) does the rest.
-    local r=$1 n=$2 lock plog holder
+    local r=$1 n=$2 lock plog holder pass=()
     lock=$(lock_of "$r")
     plog=$(log_of "$r")
+    # the scratch, as given (ci-jobvm.sh validates and makes it)
+    [ -z "$SCRATCH_DIR$SCRATCH_GB" ] || pass=(--scratch-dir "$SCRATCH_DIR" --scratch-gb "$SCRATCH_GB")
+    [ -z "$DISK_GB" ] || pass+=(--disk-gb "$DISK_GB")
     mkdir -p "$LOG_DIR" "$STATE_DIR"
     if [ -n "$DRY_RUN" ]; then
-        log "dry run: would start a factory for $r — jobs $n, --standing-label $STANDING_LABEL, --idle-timeout $IDLE_TIMEOUT, --max-lifetime $MAX_LIFETIME, log $plog"
+        log "dry run: would start a factory for $r — jobs $n, --standing-label $STANDING_LABEL, --idle-timeout $IDLE_TIMEOUT, --max-lifetime $MAX_LIFETIME${pass:+ (${pass[*]})}, log $plog"
         return 0
     fi
     rm -f "$lock.pid"
     setsid nohup flock -n "$lock" sh -c 'echo $$ > "$1.pid"; shift; exec "$@"' _ "$lock" \
         bash "$CI_JOBVM" run --repo "$r" --jobs "$n" --standing-label "$STANDING_LABEL" \
-            --idle-timeout "$IDLE_TIMEOUT" --max-lifetime "$MAX_LIFETIME" >> "$plog" 2>&1 < /dev/null &
+            --idle-timeout "$IDLE_TIMEOUT" --max-lifetime "$MAX_LIFETIME" ${pass[@]+"${pass[@]}"} >> "$plog" 2>&1 < /dev/null &
     holder=$!
     FACTORY_PID[$r]=$holder
     STARTED="${STARTED:+$STARTED }$r"
-    log "started a factory for $r — jobs $n, --standing-label $STANDING_LABEL, --idle-timeout $IDLE_TIMEOUT, --max-lifetime $MAX_LIFETIME; lock holder pid $holder; factory log $plog"
+    log "started a factory for $r — jobs $n, --standing-label $STANDING_LABEL, --idle-timeout $IDLE_TIMEOUT, --max-lifetime $MAX_LIFETIME${pass:+ (${pass[*]})}; lock holder pid $holder; factory log $plog"
     sleep 2
     if ! kill -0 "$holder" 2>/dev/null; then
         log "note: the lock holder for $r is gone 2 s after starting — the factory exited at once; its log says why: $(tail -n 2 "$plog" 2>/dev/null | tr '\n' ' ')"
@@ -340,7 +354,7 @@ cmd_watch() {
     if ! ip netns list 2>/dev/null | grep -qw ci-jobvm; then
         log "note: the CI network is not up (ci-jobvm.sh net-up) — a factory started now refuses by itself; this watcher does not bring it up"
     fi
-    log "watching ${REPOS[*]} every $INTERVAL s for queued jobs naming $STANDING_LABEL (idle timeout $IDLE_TIMEOUT s, max lifetime $MAX_LIFETIME s, at most $MAX_JOBS jobs and $MAX_RUNS runs looked into per tick)${DRY_RUN:+ — DRY RUN: nothing is started}${ONCE:+ — once}; pid $$; state $STATE_DIR; factory logs $LOG_DIR"
+    log "watching ${REPOS[*]} every $INTERVAL s for queued jobs naming $STANDING_LABEL (idle timeout $IDLE_TIMEOUT s, max lifetime $MAX_LIFETIME s, at most $MAX_JOBS jobs and $MAX_RUNS runs looked into per tick${SCRATCH_DIR:+; layers on the scratch $SCRATCH_DIR capped at $SCRATCH_GB GiB, disk-gb ${DISK_GB:-24}})${DRY_RUN:+ — DRY RUN: nothing is started}${ONCE:+ — once}; pid $$; state $STATE_DIR; factory logs $LOG_DIR"
     printf '%s\n' "$$" > "$PID_FILE"
     trap on_term TERM INT
     local r
@@ -414,14 +428,18 @@ while [ $# -gt 0 ]; do
         --max-lifetime) [ $# -ge 2 ] && [[ $2 =~ ^[0-9]+$ ]] && [ "$2" -ge 60 ] || usage_die "--max-lifetime must be a whole number of seconds, at least 60"; MAX_LIFETIME=$2; shift 2 ;;
         --max-jobs) [ $# -ge 2 ] && [[ $2 =~ ^[1-9][0-9]*$ ]] || usage_die "--max-jobs must be a whole number, at least 1"; MAX_JOBS=$2; shift 2 ;;
         --max-runs) [ $# -ge 2 ] && [[ $2 =~ ^[1-9][0-9]*$ ]] || usage_die "--max-runs must be a whole number, at least 1"; MAX_RUNS=$2; shift 2 ;;
+        --scratch-dir) SCRATCH_DIR=${2:?}; shift 2 ;;
+        --scratch-gb) [ $# -ge 2 ] && [[ $2 =~ ^[1-9][0-9]*$ ]] || usage_die "--scratch-gb must be a whole number of GiB, at least 1"; SCRATCH_GB=$2; shift 2 ;;
+        --disk-gb) [ $# -ge 2 ] && [[ $2 =~ ^[1-9][0-9]*$ ]] || usage_die "--disk-gb must be a whole number of GB, at least 1"; DISK_GB=$2; shift 2 ;;
         --once) ONCE=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         *) usage_die "unknown option: $1" ;;
     esac
 done
 [ ${#REPOS[@]} -gt 0 ] || REPOS=(Amperstrand/ops)
+{ [ -n "$SCRATCH_DIR" ] && [ -n "$SCRATCH_GB" ]; } || [ -z "$SCRATCH_DIR$SCRATCH_GB" ] || usage_die "--scratch-dir and --scratch-gb go together"
 if [ "$CMD" = status ] || [ "$CMD" = stop ]; then
-    [ -z "$STANDING_LABEL$ONCE$DRY_RUN" ] && [ "$INTERVAL" = 15 ] && [ "$IDLE_TIMEOUT" = 600 ] && [ "$MAX_LIFETIME" = 7200 ] || usage_die "status and stop take --repo only"
+    [ -z "$STANDING_LABEL$ONCE$DRY_RUN$SCRATCH_DIR$SCRATCH_GB$DISK_GB" ] && [ "$INTERVAL" = 15 ] && [ "$IDLE_TIMEOUT" = 600 ] && [ "$MAX_LIFETIME" = 7200 ] || usage_die "status and stop take --repo only"
 fi
 case "$CMD" in
     watch) cmd_watch ;;
