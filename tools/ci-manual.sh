@@ -598,9 +598,15 @@ artifact_archive_ok() {
     if ! tar -tzf "$arc" > "$rdir/artifacts.list" 2>"$rdir/artifacts.err"; then
         printf '%s\n' 'not a gzip'"'"'d tar' > "$rdir/artifacts.why"; return 1
     fi
+    # the types are read into a file and grepped there — never piped into
+    # grep -q: it leaves on the first bad entry, tar dies of SIGPIPE, and
+    # under pipefail that reads as "no bad entry" (the archive passed,
+    # intermittently: AGENTS.md #45's class)
+    tar -tvzf "$arc" > "$rdir/artifacts.types" 2>>"$rdir/artifacts.err" || true
     if grep -qE '(^/|(^|/)\.\.(/|$))' "$rdir/artifacts.list"; then why='an absolute path, or one that climbs with ..'
     elif grep -qvE '^\.ci-out/' "$rdir/artifacts.list"; then why='an entry outside .ci-out/'
-    elif tar -tvzf "$arc" 2>>"$rdir/artifacts.err" | grep -qvE '^[-d]'; then why='an entry that is not a plain file or a directory: a link, a device or a fifo'
+    elif [ ! -s "$rdir/artifacts.types" ] && [ -s "$rdir/artifacts.list" ]; then why='a tar whose entries cannot be read a second time'
+    elif grep -qvE '^[-d]' "$rdir/artifacts.types"; then why='an entry that is not a plain file or a directory: a link, a device or a fifo'
     else return 0
     fi
     printf '%s\n' "$why" > "$rdir/artifacts.why"
@@ -1023,6 +1029,15 @@ N
     ln "$aa/w/.ci-out/bin" "$aa/w/.ci-out/hard"
     ( cd "$aa/w" && tar -czf "$aa/hard.tgz" .ci-out  || die "self-test: could not make the fixture archive {name}.tgz" ); rm -f "$aa/w/.ci-out/hard"
     artifact_archive_ok "$aa/hard.tgz" "$aa/keep" && die "self-test: an archive holding a hardlink is accepted"
+    # ... and the types are never read through a pipe. A large archive with its
+    # bad entry early: piped into grep -q, grep left first, tar died of
+    # SIGPIPE, and pipefail read that as "no bad entry" — intermittently on
+    # the small fixtures above (5 of 12 runs, 2026-12-27), every time here.
+    mkdir -p "$aa/big/.ci-out"; ln -s /etc/x "$aa/big/.ci-out/000link"
+    for i in $(seq 3000); do : > "$aa/big/.ci-out/f$i"; done
+    ( cd "$aa/big" && tar -czf "$aa/big.tgz" .ci-out ) || die "self-test: could not make the large fixture archive"
+    artifact_archive_ok "$aa/big.tgz" "$aa/keep" && die "self-test: a large archive holding a symlink early is accepted"
+    grep -q 'not a plain file' "$aa/keep/artifacts.why" || die "self-test: the large archive is refused as something else ($(cat "$aa/keep/artifacts.why"))"
     mkdir -p "$aa/w2/.ci-out"; printf 'x\n' > "$aa/w2/outside"
     ( cd "$aa/w2" && tar -czf "$aa/outside.tgz" .ci-out outside  || die "self-test: could not make the fixture archive outside.tgz" )
     artifact_archive_ok "$aa/outside.tgz" "$aa/keep" && die "self-test: an entry outside .ci-out/ is accepted"
