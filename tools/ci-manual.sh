@@ -579,26 +579,46 @@ default_kind() {
 # --- Blossom ------------------------------------------------------------------------
 
 publish_file() {
-    # $1 = a file. Prints "url<TAB>sha256" per server that took it; the
-    # minimum-success rule is the caller's. The key is read here, passed in
-    # the environment of one sh, and never printed; stdin is /dev/null (nak
-    # refuses to take a file with piped stdin).
-    local f=$1 server k out n=0
+    # $1 = a file. Prints "url<TAB>sha256" per server that took it — DATA
+    # ONLY: this function's output is captured by its caller, so a server
+    # that did not take the file, or that names another sha256, is said on
+    # standard error, never here (a log line is never data: one captured as
+    # the URL was 2026-12-27's reading of a two-server list). The
+    # minimum-success rule is the caller's. The sha256 recorded is the
+    # file's own, held against what the server names before it is printed.
+    # The key is read here, passed in the environment of one sh, and never
+    # printed; stdin is /dev/null (nak refuses to take a file with piped
+    # stdin).
+    local f=$1 server k out n=0 got want
     [ -r "$KEY_FILE" ] || die "no Blossom key at $KEY_FILE"
     k=$(tr -d '[:space:]' < "$KEY_FILE")
     case "$k" in nsec*) k=$(nak_nostr_hex "$k") ;; esac
+    want=$(sha256sum "$f" | cut -d' ' -f1)
     while IFS= read -r server; do
         [ -n "$server" ] || continue
         # $0 is the binary: nothing of the key is an argument of the shell
         out=$(env K="$k" PATH="$(dirname "$NAK"):/usr/bin:/bin" sh -c '"$0" blossom upload --server "$1" --sec "$K" "$2" </dev/null' "$NAK" "$server" "$f" 2>>"$RUN_DIR/publish.err" | tail -n 1) || true
-        if printf '%s' "$out" | python3 -c 'import json,sys; j=json.loads(sys.stdin.read()); assert j.get("url") and j.get("sha256")' 2>/dev/null; then
-            printf '%s\t%s\n' "$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["url"])')" "$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha256"])')"
-            n=$((n + 1))
+        got=$(printf '%s' "$out" | python3 -c 'import json,sys; j=json.loads(sys.stdin.read()); print(j["sha256"]) if j.get("url") and j.get("sha256") else sys.exit(1)' 2>/dev/null) || got=
+        if [ -z "$got" ]; then
+            log "note: $server did not take $(basename "$f"): $(printf '%s' "$out" | cut -c1-120)" >&2
+        elif [ "$got" != "$want" ]; then
+            log "note: $server took $(basename "$f") but names sha256 $got, not the file's $want — not counted" >&2
         else
-            log "note: $server did not take $(basename "$f"): $(printf '%s' "$out" | cut -c1-120)"
+            printf '%s\t%s\n' "$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["url"])')" "$got"
+            n=$((n + 1))
         fi
     done < "$SERVERS_FILE"
     [ "$n" -ge 1 ]
+}
+first_upload() {
+    # $1 = a file. The first "url<TAB>sha256" publish_file prints, or
+    # nothing (status 1). The WHOLE output is read first: piped to
+    # `head -n 1`, a second line met a closed pipe — SIGPIPE, and under
+    # pipefail a file that two servers had taken was marked FAILED.
+    local out
+    out=$(publish_file "$1") || return 1
+    [ -n "$out" ] || return 1
+    printf '%s\n' "${out%%$'\n'*}"
 }
 
 nak_nostr_hex() { python3 - "$1" <<'PY'
@@ -654,7 +674,7 @@ publish_run() {
         f=$RUN_DIR/out/$f
         name=$(basename "$f"); mb=$(( ( $(stat -c %s "$f") + 1048575 ) / 1048576 ))
         if [ "$mb" -le "$PART_MB" ]; then
-            if line=$(publish_file "$f" | head -n 1) && [ -n "$line" ]; then
+            if line=$(first_upload "$f") && [ -n "$line" ]; then
                 printf '%s\t%s\t%s\t%s\t%s\n' "${f#"$RUN_DIR/out/.ci-out/"}" "$name" "$(stat -c %s "$f")" "${line#*$'\t'}" "${line%%$'\t'*}" >> "$RUN_DIR/published.tsv"; ok=$((ok + 1))
             else
                 printf '%s\t%s\t%s\t-\t-\n' "${f#"$RUN_DIR/out/.ci-out/"}" "$name" "$(stat -c %s "$f")" >> "$RUN_DIR/published.tsv"; log "FAILED to publish $name — kept on the scratch, marked"
@@ -665,7 +685,7 @@ publish_run() {
             rm -f "$RUN_DIR/parts/$name.part"*; split -b "${PART_MB}M" -d "$f" "$RUN_DIR/parts/$name.part"
             for part in "$RUN_DIR/parts/$name.part"*; do
                 total=$((total + 1))
-                if line=$(publish_file "$part" | head -n 1) && [ -n "$line" ]; then
+                if line=$(first_upload "$part") && [ -n "$line" ]; then
                     printf '%s\t%s\t%s\t%s\t%s\n' "${f#"$RUN_DIR/out/.ci-out/"}" "$(basename "$part")" "$(stat -c %s "$part")" "${line#*$'\t'}" "${line%%$'\t'*}" >> "$RUN_DIR/published.tsv"; ok=$((ok + 1))
                 else
                     printf '%s\t%s\t%s\t-\t-\n' "${f#"$RUN_DIR/out/.ci-out/"}" "$(basename "$part")" "$(stat -c %s "$part")" >> "$RUN_DIR/published.tsv"; log "FAILED to publish $(basename "$part") of $name — kept on the scratch, marked"
@@ -678,7 +698,7 @@ publish_run() {
     # shellcheck disable=SC2046
     tar -czf "$RUN_DIR/logs.tgz" -C "$RUN_DIR" results.tsv vm-jobs.sh console.log $(cd "$RUN_DIR" 2>/dev/null && ls -d out/.ci-out/ci-manual/logs 2>/dev/null) 2>/dev/null || true
     total=$((total + 1))
-    if line=$(publish_file "$RUN_DIR/logs.tgz" | head -n 1) && [ -n "$line" ]; then
+    if line=$(first_upload "$RUN_DIR/logs.tgz") && [ -n "$line" ]; then
         printf 'ci-manual/logs.tgz\t%s\t%s\t%s\t%s\n' "$(basename "$RUN_DIR/logs.tgz")" "$(stat -c %s "$RUN_DIR/logs.tgz")" "${line#*$'\t'}" "${line%%$'\t'*}" >> "$RUN_DIR/published.tsv"; ok=$((ok + 1))
         LOG_URL=${line%%$'\t'*}
     else
@@ -877,6 +897,43 @@ print(len(seen), seen.get("b")[0])')
     [ "$(device_of arm64)" != "" ] || die "self-test: device_of"
     REPO=OpenTollGate/tollgate-module-basic-go; JOB_NAME=(); JOB_CMD=(); jobs_builtin
     [ "${#JOB_NAME[@]}" = 9 ] || die "self-test: the tollgate builtin jobs (${#JOB_NAME[@]}, want 9)"
+    # publish_file prints DATA only — a server's refusal or a wrong sha256
+    # is said on stderr — the sha256 is the file's own, and the caller reads
+    # the whole output (a second line used to meet `head -n 1`'s closed
+    # pipe: under pipefail a file two servers had taken was marked FAILED).
+    # A stand-in nak, no network; a value that is not a key.
+    local save_run=${RUN_DIR:-} save_key=$KEY_FILE save_nak=$NAK save_servers=$SERVERS_FILE pf=$tmp/publish.bin
+    mkdir -p "$tmp/nakbin"
+    cat > "$tmp/nakbin/nak" <<'N'
+#!/bin/sh
+# a stand-in for `nak blossom upload --server S --sec K FILE`: no network, no key (skipped, never printed)
+srv= f=
+while [ $# -gt 0 ]; do
+    case "$1" in blossom|upload) shift ;; --server) srv=$2; shift 2 ;; --sec) shift 2 ;; *) f=$1; shift ;; esac
+done
+case "$srv" in
+    https://refuses.invalid) echo 'refused by the stand-in' >&2; exit 1 ;;
+    https://lies.invalid) printf '{"sha256":"%s","url":"%s/x"}\n' 0000000000000000000000000000000000000000000000000000000000000000 "$srv" ;;
+    *) sleep 0.2; sha=$(sha256sum "$f" | cut -d' ' -f1); printf '{"sha256":"%s","url":"%s/%s"}\n' "$sha" "$srv" "$sha" ;;
+esac
+N
+    chmod +x "$tmp/nakbin/nak"
+    printf 'artifact bytes\n' > "$pf"
+    RUN_DIR=$tmp/publish.run KEY_FILE=$tmp/publish.key NAK=$tmp/nakbin/nak SERVERS_FILE=$tmp/publish.servers
+    mkdir -p "$RUN_DIR"; printf '%s\n' 'not-a-key-stand-in' > "$KEY_FILE"
+    want=$(sha256sum "$pf" | cut -d' ' -f1); want_line="https://takes.invalid/$want"$'\t'"$want"
+    for servers in 'https://refuses.invalid https://takes.invalid' 'https://lies.invalid https://takes.invalid' 'https://takes.invalid https://takes2.invalid'; do
+        printf '%s\n' "$servers" | tr ' ' '\n' > "$SERVERS_FILE"
+        rc=0; out=$(first_upload "$pf" 2>"$tmp/publish.err") || rc=$?
+        { [ "$rc" = 0 ] && [ "$out" = "$want_line" ]; } || die "self-test: with servers [$servers] the file is not published once with its own sha256 (rc=$rc: $out)"
+        case "$servers" in *refuses*) grep -q 'refuses.invalid did not take' "$tmp/publish.err" || die "self-test: a server that refused is not said on stderr" ;; esac
+        case "$servers" in *lies*) grep -q 'names sha256' "$tmp/publish.err" || die "self-test: a server naming another sha256 is not said on stderr" ;; esac
+    done
+    printf '%s\n' https://refuses.invalid > "$SERVERS_FILE"
+    out=$(first_upload "$pf" 2>/dev/null) && die "self-test: a file no server took was published"
+    [ -z "$out" ] || die "self-test: a refusal came back as data ($out)"
+    RUN_DIR=$save_run KEY_FILE=$save_key NAK=$save_nak SERVERS_FILE=$save_servers
+    echo "ci-manual: self-test: publish_file prints data only — a refusal or a wrong sha256 is said on stderr, never read as a URL; the sha256 is the file's own; a file two servers took is published"
     # The verdict is asymmetric, and the poster has a kill switch: a pass
     # only on positive evidence — one missing piece holds the run — and
     # nothing is posted without the switch, whatever the verdict. A stand-in
