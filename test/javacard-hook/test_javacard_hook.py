@@ -23,7 +23,8 @@ LIST_OPEN = "<<'DIGESTS'"
 LIST_CLOSE = "DIGESTS"
 
 # kit.json's own: Amperstrand/amperstrand-ops reports/javacard-farm/
-# kit.json — its six files, then its two archives, verbatim. The same eight
+# kit.json — its nine files (the six a lane uses and the bundled 32-bit
+# OpenSSL jcsl loads), then its two archives, verbatim. The same eleven
 # were read back from the staged kit on ai-legion (2026-12-27).
 KIT_JSON = [
     ("sim/runtime/bin/jcsl",
@@ -38,6 +39,12 @@ KIT_JSON = [
      "df73c8cdf88e55a29b85e86468c3a45f5f582b8079d5a1234fce7b38d651b8e7"),
     ("sim/tools/Configurator.jar",
      "f9d402cd9d1ef7a9a874a1849c9801a1fc9982e572f784ef8bad8d00fe8defbf"),
+    ("sim/runtime/bin/libcrypto.so.3",
+     "1db701616f4f1f5672855a58cc60db998a8c9d50c83c049ba1957c3b6c886871"),
+    ("sim/runtime/bin/libssl.so.3",
+     "1e6f45d6fe0c7ab2c5fb1106161d508ef5b25eb47d7520dd45082f6f586cf5ec"),
+    ("sim/runtime/bin/legacy.so",
+     "f29a0f52d76edbc82239b63296762b6f3ebff48ba96ad1e3605b860db8dbd203"),
     ("java_card_devkit_simulator-linux-bin-v26.1-b_921-02-NOV-2026.tar.gz",
      "1a66f9d543d5c4967493dff56d3ace5a8fa4cea301f0a8254c8e3b17a32a06ec"),
     ("java_card_devkit_tools-bin-v26.1-b_857-02-NOV-2026.zip",
@@ -192,13 +199,13 @@ class TestJavacardHook(unittest.TestCase):
         self.assertIn("is not a directory", r.stdout)
 
     def test_a_short_list_passes_nothing(self):
-        # seven entries that all match, and the eighth file left alone: the
+        # seven entries that all match, and the other files left alone: the
         # check reads its own list back, and a short one is a broken check
         self.write_check([(rel, sha256(self.content[rel])) for rel, _ in KIT_JSON[:7]])
         r = self.run_check("sh", kit=self.kit)
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stdout,
-                         "javacard kit: FAIL the digest list is 7 entries, not 8 — "
+                         "javacard kit: FAIL the digest list is 7 entries, not 11 — "
                          "the check is broken; nothing of the kit is used\n")
 
 

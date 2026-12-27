@@ -68,10 +68,11 @@ cat > /usr/local/bin/javacard-kit-check <<'JAVACARD_KIT_CHECK'
 # as a licensed input, and this is the gate a session passes before
 # anything of it is started. Nothing of a kit that fails is to be used. The
 # digests are Amperstrand/amperstrand-ops reports/javacard-farm/kit.json's
-# (schema amperstrand.javacard.kit/v1): its six files and its two archives,
+# (schema amperstrand.javacard.kit/v1): its nine files — the six a lane
+# uses and the bundled 32-bit OpenSSL jcsl loads — and its two archives,
 # verbatim. The archives too, so that a directory is the kit as licensed and
-# unpacked, not a selection of it; the kit's bundled OpenSSL and the CAPs
-# beside it are not in that list and are not covered here.
+# unpacked, not a selection of it; the CAPs beside it are not in that list
+# and are not covered here.
 #
 #   JAVACARD_KIT=DIR          the kit, as the host attached it (read-only)
 #   JAVACARD_KIT_REQUIRED=1   no kit is a failure, not an absence (any set
@@ -116,13 +117,16 @@ sim/drivers/IFDHandler/libjcsdkifdh.so 83b04ffa07a40151020b36b639e0588e689ebd447
 sim/client/COMService/socketprovider.jar 89ab2d43f6f2e6a6e561cec19201faa4236070c79ba291084aabf25c24e86c60
 sim/client/AMService/amservice.jar df73c8cdf88e55a29b85e86468c3a45f5f582b8079d5a1234fce7b38d651b8e7
 sim/tools/Configurator.jar f9d402cd9d1ef7a9a874a1849c9801a1fc9982e572f784ef8bad8d00fe8defbf
+sim/runtime/bin/libcrypto.so.3 1db701616f4f1f5672855a58cc60db998a8c9d50c83c049ba1957c3b6c886871
+sim/runtime/bin/libssl.so.3 1e6f45d6fe0c7ab2c5fb1106161d508ef5b25eb47d7520dd45082f6f586cf5ec
+sim/runtime/bin/legacy.so f29a0f52d76edbc82239b63296762b6f3ebff48ba96ad1e3605b860db8dbd203
 java_card_devkit_simulator-linux-bin-v26.1-b_921-02-NOV-2026.tar.gz 1a66f9d543d5c4967493dff56d3ace5a8fa4cea301f0a8254c8e3b17a32a06ec
 java_card_devkit_tools-bin-v26.1-b_857-02-NOV-2026.zip daf58641246807ec554553aa85182db97c4c0c6f1c57610e39b1e6162e2d92e1
 DIGESTS
-# The list is the list: eight entries were read, or the check itself is
+# The list is the list: eleven entries were read, or the check itself is
 # broken — and a broken check passes nothing.
-if [ "$n" -ne 8 ]; then
-    say "FAIL the digest list is $n entries, not 8 — the check is broken; nothing of the kit is used"
+if [ "$n" -ne 11 ]; then
+    say "FAIL the digest list is $n entries, not 11 — the check is broken; nothing of the kit is used"
     exit 1
 fi
 if [ "$fail" != 0 ]; then

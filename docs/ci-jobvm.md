@@ -536,8 +536,8 @@ allowlisted hosts — `libc6:i386` (the simulator's one i386 need; its
 OpenSSL is its own), a headless OpenJDK 25, `pcscd`, `libpcsclite-dev` and
 the Python pysatochip names — and, from GitHub, GlobalPlatformPro v25.10.20
 at one digest. Its hook bakes in `/usr/local/bin/javacard-kit-check`: at
-boot, `JAVACARD_KIT=DIR` names the kit and the check hashes its eight
-entries (the six files and the two archives of `kit.json`) — every one
+boot, `JAVACARD_KIT=DIR` names the kit and the check hashes its eleven
+entries (the nine files and the two archives of `kit.json`) — every one
 present and equal: `javacard kit: ok <path>`, exit 0; anything else: every
 reason, exit 1; with `JAVACARD_KIT_REQUIRED=1` and no kit: exit 1. Nothing
 of a kit that fails is to be used. `test/javacard-hook/` runs the check
