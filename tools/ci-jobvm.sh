@@ -3825,13 +3825,25 @@ VLOG
     [ "$(kind_list | sort | tr '\n' ' ')" = "go python rust " ] || die "self-test: the kinds table does not read as go python rust (got: $(kind_list | tr '\n' ' '))"
     [ "$(kind_profile rust)" = core ] && [ "$(kind_profile python)" = ops ] && [ "$(kind_profile go)" = tollgate-module-basic-go ] || die "self-test: a kind does not name the profile whose image serves it"
     [ -z "$(kind_profile no-such-kind)" ] || die "self-test: an unknown kind names a profile"
-    # the kinds an image serves: written by the build, else derived from what it carries
+    # The kinds an image serves: written by the build, else derived from what
+    # it carries — its features, and python3 from a package list: the image's
+    # own, else the core's. Hermetic: a store written for these checks, never
+    # the host's. (Until 2026-12-27 these read the real store, and were green
+    # only on a host whose core image had been built — on a fresh machine,
+    # and in a container, "rust python" came out "rust".)
+    store_before_kinds=$STORE; STORE=$tmp/kinds-store; rm -rf "$STORE"; mkdir -p "$STORE"
+    kinds_of() { manifest_kinds "$1" | tr '\n' ' ' | sed -E 's/ +$//'; }
     printf 'profile=t\nlayer=project\nfeatures=rust cargo-tools\n' > "$tmp/m.kinds"
-    [ "$(manifest_kinds "$tmp/m.kinds" | tr '\n' ' ')" = "rust python " ] || die "self-test: a rust image's kinds are not derived as rust python (got: $(manifest_kinds "$tmp/m.kinds"))"
+    [ "$(kinds_of "$tmp/m.kinds")" = "rust" ] || die "self-test: with no package list anywhere, an image's kinds are not its features' alone (got: $(kinds_of "$tmp/m.kinds"))"
+    printf 'python3=3.13.1\n' > "$tmp/m.kinds.packages"
+    [ "$(kinds_of "$tmp/m.kinds")" = "rust python" ] || die "self-test: a rust image's kinds are not derived as rust python from its own package list (got: $(kinds_of "$tmp/m.kinds"))"
+    rm -f "$tmp/m.kinds.packages"
+    printf 'python3=3.13.1\n' > "$STORE/golden-core.packages"
     printf 'profile=t\nlayer=project\nfeatures=go docker\n' > "$tmp/m.kinds"
-    [ "$(manifest_kinds "$tmp/m.kinds" | tr '\n' ' ')" = "go python " ] || die "self-test: a go image's kinds are not derived as go python (got: $(manifest_kinds "$tmp/m.kinds"))"
+    [ "$(kinds_of "$tmp/m.kinds")" = "go python" ] || die "self-test: a go image's kinds are not derived as go python from the core's package list (got: $(kinds_of "$tmp/m.kinds"))"
     printf 'profile=t\nlayer=project\nfeatures=go\nkinds=go special\n' > "$tmp/m.kinds"
     [ "$(manifest_kinds "$tmp/m.kinds")" = "go special" ] || die "self-test: the kinds a build wrote are not read as written"
+    STORE=$store_before_kinds
     store_kinds=$STORE
     core_fake "$tmp"
     printf 'profile=x\nlayer=project\nfeatures=rust\nproject_repo=Amperstrand/x\n' > "$STORE/golden-x.manifest"
