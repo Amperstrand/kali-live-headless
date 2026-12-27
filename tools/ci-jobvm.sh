@@ -409,40 +409,6 @@ org_refusal() {
         "$1" "$ORGS_FILE" "$(grep -vE '^[[:space:]]*(#|$)' "$ORGS_FILE" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')"
 }
 
-as_vm_user() {
-    # Sets VM_LAUNCH: the prefix of both launch chains (the proxy, a job VM
-    # with every nc QEMU spawns for guestfwd). It begins with `env -i`: a
-    # process running as the VM user sees nothing of this shell's
-    # environment, so nothing of it can be read from inside a VM (the
-    # registration credential in particular; 2026-12-06: they inherited it
-    # whole). env comes BEFORE setpriv: the environment is dropped while the
-    # process is still root's, not once it has become the VM user's.
-    # Everything a chain needs is passed explicitly; --self-test runs both
-    # chains with stubs and reads back what they saw.
-    VM_LAUNCH=(env -i "PATH=$VM_PATH" setpriv --reuid="$VM_USER" --regid="$VM_USER" --init-groups)
-}
-
-# --- the registration credential -----------------------------------------------
-# CI_JOBVM_GH_TOKEN (or _FILE) is a token for ONE repository. It lives in
-# REG_TOKEN, a plain shell variable, and goes to gh per call (reg_gh): in that
-# one call's environment and in no other process. It is never put into this
-# shell's environment, so no child of this tool inherits it. A token given as
-# a variable is taken out of the environment before anything else runs; across
-# the re-exec into the CI namespace it travels on a file descriptor.
-REG_TOKEN=
-if [ -n "${CI_JOBVM_GH_TOKEN:-}" ]; then
-    REG_TOKEN=$CI_JOBVM_GH_TOKEN
-    unset CI_JOBVM_GH_TOKEN
-fi
-if [ "${CI_JOBVM_TOKEN_FD:-}" = 1 ]; then
-    t=
-    { IFS= read -r t <&3; } 2>/dev/null || t=
-    { exec 3<&-; } 2>/dev/null || true
-    unset CI_JOBVM_TOKEN_FD
-    [ -n "$t" ] || { printf 'ci-jobvm: the registration credential did not survive the entry into the namespace\n' >&2; exit 3; }
-    REG_TOKEN=$t
-fi
-
 
 as_vm_user() {
     # Sets VM_LAUNCH: the prefix of both launch chains (the proxy, a job VM
