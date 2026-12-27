@@ -296,20 +296,27 @@ on_term() {
     # deregister). Waited for, with a bound; what remains is named.
     trap - TERM INT
     log "stopping: tearing down the factories this watcher started ($(printf '%s\n' $STARTED | grep -c . || true))"
-    local r pid alive
+    # The signal goes to the FACTORY's own pid (the one it wrote beside its
+    # lock), never to the flock holder: flock(1) forwards no signal — killed,
+    # it would release the lock and leave the factory running, orphaned and
+    # unlocked (a second factory could then start beside it). The factory's
+    # SIGTERM path is ci-jobvm.sh's own teardown (VM, layer, runner,
+    # deregister); when it exits, flock exits and the lock is free — after
+    # the teardown, not before it. Waited for on the holder, with a bound.
+    local r fpid holder alive
     for r in $STARTED; do
-        pid=${FACTORY_PID[$r]:-}
-        [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
+        fpid=$(head -n 1 "$(lock_of "$r").pid" 2>/dev/null) || fpid=
+        [ -n "$fpid" ] && kill -0 "$fpid" 2>/dev/null && kill -TERM "$fpid" || true
     done
     for _ in $(seq 1 90); do
         alive=
-        for r in $STARTED; do pid=${FACTORY_PID[$r]:-}; [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && alive=1; done
+        for r in $STARTED; do holder=${FACTORY_PID[$r]:-}; [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null && alive=1; done
         [ -n "$alive" ] || break
         sleep 1
     done
     for r in $STARTED; do
-        pid=${FACTORY_PID[$r]:-}
-        [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && log "the factory for $r (pid $pid) is still running after 90 s — its log says why: $(log_of "$r")"
+        holder=${FACTORY_PID[$r]:-}
+        [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null && log "the factory for $r (lock holder $holder) is still running after 90 s — its log says why: $(log_of "$r")"
     done
     rm -f "$PID_FILE"
     log "watcher stopped"
