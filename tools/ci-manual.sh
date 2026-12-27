@@ -794,19 +794,29 @@ device_of() {
     esac
 }
 
+md_escape() {
+    # $1 = text. Every markdown-active character escaped with a backslash, so
+    # it renders as itself and acts as nothing: no mention, no link, no
+    # emphasis, no table break. For what the comment did not write — on a
+    # public repository the pull request's title is a stranger's text, and
+    # the artifact names are the pull request's own files — posted under
+    # OUR account.
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/[][`*_@<>~|]/\\&/g'
+}
 comment_text() {
     # The fixed template, filled from the run: printed with --dry-run, posted
-    # otherwise. Factual; no prose of its own.
+    # otherwise. Factual; no prose of its own. What it did not write, it
+    # quotes (md_escape).
     local state
     state=PASS; [ "$FAIL_N" = 0 ] && [ "$VM_RC" = 0 ] || state=FAIL
     {
         printf '## ci-manual on the HP: %s%s\n' "$state" "${PR_DRAFT:+ — draft pull request}"
-        printf -- '- commit: [`%s`](%s) (`%s`) — %s\n' "$PR_SHA" "https://github.com/$REPO/commit/$PR_SHA" "${PR_HEAD:-?}" "${PR_TITLE}"
+        printf -- '- commit: [`%s`](%s) (`%s`) — %s\n' "$PR_SHA" "https://github.com/$REPO/commit/$PR_SHA" "${PR_HEAD:-?}" "$(md_escape "${PR_TITLE:-}")"
         printf -- '- pull request: #%s — %s\n' "${PR:-—}" "${PR_URL:-https://github.com/$REPO}"
         printf -- '- built and tested on the HP TG01 (`%s` image, one throwaway job VM per run) **outside GitHub Actions** — %s, %s job(s)\n' "$(basename "$PROFILE" .sh)" "$(date -u +%FT%TZ)" "$(wc -l < "$RESULTS")"
         printf '| job | result | seconds |\n|---|---|---|\n'
         sort -t$'\t' -k4,4 "$RUN_DIR/out/.ci-out/ci-manual/results.tsv" 2>/dev/null | while IFS=$'\t' read -r name rc s _log || [ -n "$name" ]; do
-            printf '| %s | %s | %s |\n' "$name" "$( [ "$rc" = 0 ] && printf 'pass' || printf '**fail**' )" "$s"
+            printf '| %s | %s | %s |\n' "$(md_escape "$name")" "$( [ "$rc" = 0 ] && printf 'pass' || printf '**fail**' )" "$s"
         done
         if [ -s "$RUN_DIR/out/.ci-out/ci-manual/results.tsv" ] && awk -F'\t' '$2 != 0' "$RUN_DIR/out/.ci-out/ci-manual/results.tsv" | grep -q .; then
             printf '\nFailed step — last lines:\n'
@@ -820,12 +830,16 @@ comment_text() {
             while IFS=$'\t' read -r c_path c_name c_size c_sha c_url || [ -n "$c_path" ]; do
                 case "$c_path" in ci-manual/*) continue ;; esac
                 key=$(printf '%s' "$c_path" | sed -nE 's#^tg/([^/]+)/.*#\1#p'); [ -n "$key" ] || key='—'
-                printf '| `%s` | %s | %s | `%s` | %s |\n' "$c_name" "$(device_of "$key")" "$c_size" "$c_sha" "${c_url:-—}"
+                printf '| %s | %s | %s | `%s` | %s |\n' "$(md_escape "$c_name")" "$(device_of "$key")" "$c_size" "$c_sha" "${c_url:-—}"
             done < "$RUN_DIR/published.tsv"
             printf '\nFetch and verify (per artifact; parts of a split file are joined with `cat`):\n'
             while IFS=$'\t' read -r c_path c_name c_size c_sha c_url || [ -n "$c_path" ]; do
                 case "$c_path" in ci-manual/*) continue ;; esac
-                printf '```sh\ncurl -fsSL -o %s %s && echo "%s  %s" | sha256sum -c -\n```\n' "$c_name" "${c_url:-<not published>}" "$c_sha" "$c_name"
+                # a fetch line only for a name a shell line can carry: another is listed above, not put in a fence
+                case "$c_name" in
+                    *[!A-Za-z0-9._+-]*) printf '%s\n' "$(md_escape "$c_name"): not named in a shell line here — its name has a character one cannot carry; fetch it by hand from ${c_url:-the run directory}" ;;
+                    *) printf '```sh\ncurl -fsSL -o %s %s && echo "%s  %s" | sha256sum -c -\n```\n' "$c_name" "${c_url:-<not published>}" "$c_sha" "$c_name" ;;
+                esac
             done < "$RUN_DIR/published.tsv"
             awk -F'\t' '$4 == "-" || $5 == "-"' "$RUN_DIR/published.tsv" | grep -q . && printf '\nNot published (kept on the HP scratch): %s\n' "$(awk -F'\t' '$4 == "-"{print $2}' "$RUN_DIR/published.tsv" | tr '\n' ' ')"
         fi
@@ -1164,6 +1178,26 @@ PY
     [ -z "$(ROOT=$tmp/no-such-root oldest_run_dir)" ] || die "self-test: an empty root names a run directory"
     ROOT=$save_root2
     echo "ci-manual: self-test: prune's scratch-full loop names the oldest run directory and never a mirror's own, however old the mirror"
+    # the comment QUOTES what it did not write: the pull request's title (a
+    # stranger's text, posted under our account) and the artifact names (the
+    # pull request's own files). A fetch line only for a name a shell line
+    # can carry.
+    mkdir -p "$tmp/c/out/.ci-out/ci-manual"
+    printf '%s\n' 'x	a`b|c	10	deadbeef	https://takes.invalid/deadbeef' 'y	ok-bin	20	feedface	https://takes.invalid/feedface' 'y	sp ace	5	cafe	-' > "$tmp/c/published.tsv"
+    title='Fix @everyone [x](http://evil) <b>`t`*e*|p'
+    ( REPO=owner/name PR=7 PR_SHA=abc123 PR_HEAD=br PR_TITLE=$title PR_URL='' PR_DRAFT='' PROFILE=/x/y.sh FAIL_N=0 PASS_N=1 VM_RC=0 KIND=go RESULTS=$tmp/c/r.tsv RUN_DIR=$tmp/c LOG_URL=''
+      printf 'job\t0\t3\tlog\n' > "$RESULTS"; comment_text >/dev/null ) || die "self-test: the comment could not be rendered"
+    cmd=$tmp/c/comment.md
+    want='Fix \@everyone \[x\](http://evil) \<b\>\`t\`\*e\*\|p'
+    grep -qF -- "$want" "$cmd" || die "self-test: the pull request's title is not quoted in the comment ($(grep -- '- commit:' "$cmd" | cut -c1-160))"
+    grep -qF -- '[x](http://evil)' "$cmd" && die "self-test: a link in the pull request's title acts in the comment"
+    grep -qF -- '| a\`b\|c |' "$cmd" || die "self-test: an artifact name is not quoted in the table"
+    grep -qF -- '| `a`b|c` |' "$cmd" && die "self-test: an artifact name is rendered raw inside a code span"
+    grep -qF -- '| sp ace |' "$cmd" || die "self-test: an artifact name with a space is not in the table"
+    grep -qF -- '-o ok-bin https://takes.invalid/feedface' "$cmd" || die "self-test: a plain artifact name has no fetch line"
+    grep -qF -- '-o a`b|c ' "$cmd" && die "self-test: a fetch line carries a name a shell line cannot"
+    grep -qF -- 'a\`b\|c: not named in a shell line here' "$cmd" || die "self-test: an artifact without a fetch line is not said to be"
+    echo "ci-manual: self-test: the comment quotes the pull request's title and the artifact names — a mention, a link, HTML, emphasis, a table break act as nothing; a fetch line only for a name a shell line can carry"
     # The verdict is asymmetric, and the poster has a kill switch: a pass
     # only on positive evidence — one missing piece holds the run — and
     # nothing is posted without the switch, whatever the verdict. A stand-in
