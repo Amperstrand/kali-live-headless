@@ -59,7 +59,9 @@
 #   tools/ci-jobvm-watch.sh status
 #   tools/ci-jobvm-watch.sh stop
 #   tools/ci-jobvm-watch.sh --self-test   no root, no network: the kinds, the
-#                   sort of queued jobs by kind, the locks' and logs' names#
+#                   sort of queued jobs by kind, the locks' and logs' names,
+#                   which factories are ours and what a pid file may signal,
+#                   the rate pause, the gh lane
 #   --repo          a private repository of ours (repeatable); default:
 #                   Amperstrand/ops. It must be in an organisation that
 #                   tools/ci-jobvm-orgs.txt names (owner's ruling 2026-12-27:
@@ -476,7 +478,7 @@ sort_jobs() {
     # $1 = repo, $2 = the queued jobs (one per line: run id, job id, job name,
     # labels). Prints, per line, "kind<TAB>count<TAB>the jobs" for every kind
     # the jobs name — ours are those with ci-jobvm and exactly one known kind
-    # — and sets ODD to what was left out and why (jobs that name ci-jobvm
+    # — and says what was left out on an "odd" line (jobs that name ci-jobvm
     # with no kind this host knows, or two kinds: never started for, always
     # said).
     local k nk kind labels
@@ -837,6 +839,9 @@ G
     { [ "$rc" = 3 ] && [ "$(cat "$tmp/lane")" = 'ci-jobvm-watch set' ] && printf '%s\n' "$out" | grep -q 'GitHub does not accept the registration credential'; } \
         || die "self-test: the credential check at start — rc=$rc, lane '$(cat "$tmp/lane")'"
     echo "ci-jobvm-watch: self-test: every gh call of the watcher carries the lane ci-jobvm-watch (CI_JOBVM_WATCH_GUARD_LANE names another) with the credential in its environment alone"
+    # an option that wants a value and has none is a usage error that says so — like every other option
+    rc=0; out=$("$0" --scratch-dir 2>&1 >/dev/null) || rc=$?
+    { [ "$rc" = 2 ] && case "$out" in *'--scratch-dir must be a directory'*) true ;; *) false ;; esac; } || die "self-test: --scratch-dir without a value did not refuse as usage (rc=$rc: $(printf '%s\n' "$out" | head -1 | cut -c1-120))"
     rm -rf "$tmp"
     echo "ci-jobvm-watch: self-test: the kinds read from the table; a lock and a log per (repository, kind); a job is ours with ci-jobvm and exactly one kind — counted by kind; no kind, or two, is odd and said; a hosted job is nothing"
     echo "ci-jobvm-watch: self-test finished"
@@ -865,7 +870,7 @@ while [ $# -gt 0 ]; do
         --max-jobs) [ $# -ge 2 ] && [[ $2 =~ ^[1-9][0-9]*$ ]] || usage_die "--max-jobs must be a whole number, at least 1"; MAX_JOBS=$2; shift 2 ;;
         --max-vm) [ $# -ge 2 ] && [[ $2 =~ ^[1-9][0-9]*$ ]] || usage_die "--max-vm must be a whole number, at least 1"; MAX_VM=$2; shift 2 ;;
         --max-runs) [ $# -ge 2 ] && [[ $2 =~ ^[1-9][0-9]*$ ]] || usage_die "--max-runs must be a whole number, at least 1"; MAX_RUNS=$2; shift 2 ;;
-        --scratch-dir) SCRATCH_DIR=${2:?}; shift 2 ;;
+        --scratch-dir) [ $# -ge 2 ] || usage_die "--scratch-dir must be a directory — where the job VMs' layers go, with --scratch-gb"; SCRATCH_DIR=$2; shift 2 ;;
         --scratch-gb) [ $# -ge 2 ] && [[ $2 =~ ^[1-9][0-9]*$ ]] || usage_die "--scratch-gb must be a whole number of GiB, at least 1"; SCRATCH_GB=$2; shift 2 ;;
         --disk-gb) [ $# -ge 2 ] && [[ $2 =~ ^[1-9][0-9]*$ ]] || usage_die "--disk-gb must be a whole number of GB, at least 1"; DISK_GB=$2; shift 2 ;;
         --once) ONCE=1; shift ;;
