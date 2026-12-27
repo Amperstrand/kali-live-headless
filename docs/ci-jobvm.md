@@ -727,7 +727,10 @@ check the `runs-on:` lines first.
 For fork pull requests the `if:` in a workflow is convenience, not the
 boundary (a fork's author edits the file): the boundary is the per-job VM and
 the allowlist. To run a fork's code at all, gate it on a maintainer label in
-a `pull_request_target`-style trusted workflow — not implemented.
+a `pull_request_target`-style trusted workflow — not implemented, and for
+one repository waived by the owner: OpenTollGate/tollgate-module-basic-go is
+declared TRUSTED, its fork PRs need no maintainer-label gate (2026-12-27,
+below).
 
 ### JIT on the HP (2026-12-27)
 
@@ -794,19 +797,20 @@ free address was `10.99.2.4`, taken for the HP. Its key was made inside the
 build root (`/etc/wireguard/wgci.key` there, i.e.
 `/toolchain/vmhost/etc/wireguard/wgci.key` on the HP, persistent), and the
 peer added live: `wg set wgci peer <the HP's public key> allowed-ips
-10.99.2.4/32`. **Not persisted in `/etc/wireguard/wgci.conf`:** inr2's root
-filesystem was 100 % full (`/dev/sda1` 38 G of 38 G, `Avail 0`) — the backup
-the procedure starts with (`cp` to `/root/wgci.conf.bak-…`) failed with
-`No space left on device`, so nothing was written to the hub's conf. The
-peer is live only: **it is gone at the hub's next reboot** until someone
-frees space on inr2, backs the conf up, and appends the block in the conf's
-own form:
+10.99.2.4/32`. Persisting it in `/etc/wireguard/wgci.conf` did not work at
+first: inr2's root filesystem was 100 % full (`/dev/sda1` 38 G of 38 G,
+`Avail 0`) and the backup the procedure starts with failed with `No space
+left on device`, so nothing was written to the hub's conf that day. The
+owner freed the disk later the same day (two obsolete mint units were
+crash-looping and filling it) and the peer is now in the conf, in its own
+form, with the backup `/root/wgci.conf.bak-20261227T084230Z` beside it:
 
 ```
 [Peer]
 # HP TG01 hp-tg01-01 (ci-jobvm, Debian build root on /toolchain), 2026-12-27
 PublicKey = <the HP's public key: wg pubkey < /etc/wireguard/wgci.key in the build root>
 AllowedIPs = 10.99.2.4/32
+PersistentKeepalive = 25
 ```
 
 No firewall rule changed (the rules are per interface, section 4). On the
@@ -906,7 +910,8 @@ construction (section 4), and the dry run measures the VM's end of it.
 - a boot hook in the signed image: after an HP reboot someone runs
   `/toolchain/ops-ci/start.sh` by hand (binds, clock, tunnel, watcher;
   `stop.sh` and `status.sh` beside it);
-- the hub peer persisted in `wgci.conf` (above — blocked on inr2's full disk);
+- ~~the hub peer persisted in `wgci.conf`~~ — done the same day, once inr2's disk
+  was freed (above);
 - the credential: for now the agents' own `gh` token lives on the HP
   (`/toolchain/ops-ci/secrets/gh-token`, mode 0600), by the owner's word —
   the target is a just-in-time fine-grained credential;
@@ -915,6 +920,97 @@ construction (section 4), and the dry run measures the VM's end of it.
   branch"), so the smoke ran on a `push` to its own branch, guarded by `if:`;
 - the budget guard: no `gh` budget guard is installed on the HP, so nothing
   counts the watcher's or the factory's calls there but GitHub itself.
+
+### A public repository on the same VM: OpenTollGate/tollgate-module-basic-go (2026-12-27)
+
+**Owner decisions (2026-12-27, after the HP ran its first job).** The QEMU-escape
+residual risk is accepted — the HP is for testing and CI.
+OpenTollGate/tollgate-module-basic-go is **TRUSTED**: no maintainer-label gate
+for fork PRs (the one waiver of section 7's fork rule). Jobs may build large
+things in Docker, so a job VM gets a **large, disk-backed scratch** for its
+layer, and the tooling the jobs need is **baked into the image**. Egress may
+gain the hosts this repository's own workflows demonstrably need — each tied
+to the workflow step that needs it, never a guess. Everything else of
+sections 1 and 4 stands: one VM per job, the one-time registration, the
+tunnel as the only way out, the allowlist, no sudo inside.
+
+**The scratch (`--scratch-dir DIR --scratch-gb N`; run, dry-run, shell).** A
+sparse file of N GiB under DIR, ext4 on a loop device, mounted for the run
+and deleted at its end. ONLY the job VMs' copy-on-write layers go there —
+what a job writes, which is data; the seed (the one-time configuration) and
+the logs stay on the RAM mount, `noswap`, as ever. The cap is a filesystem's
+size: a job that fills it gets an I/O error, never a full host disk; DIR
+must have the cap free and 2 GiB to spare, or the run refuses to start, and a
+directory on a tmpfs is refused. The profile's measured need is held against
+the cap. `status` lists the scratch mounts; `clean` takes those of dead runs
+away (unmount, loop device, image file). Raise `--disk-gb` with it: the VM's
+own disk stays 24 GB by default, whatever the cap allows. On the HP the
+scratch is `/scratch` (btrfs, ~412 GB free), `--scratch-gb 120`.
+
+**Two features.** `go`: the pinned toolchain from go.dev/dl —
+`PROFILE_GO_VERSION` (MAJOR.MINOR.PATCH) and `PROFILE_GO_SHA256`, the digest
+the repository's own manifest names — verified, unpacked to `/usr/local/go`,
+on every user's PATH, recorded in the manifest (`go_version`, `go_sha256`)
+and in `/etc/ci-jobvm/go`. Never a distro's (Debian 13's golang-go is 1.24).
+`docker`: `docker.io` **and `docker-cli`** (on Debian 13 docker.io is the
+daemon alone; the CLI is a Recommends of it, and nothing here installs
+recommends — found by the first build), `docker-buildx`, the daemon enabled at
+boot, and **the runner user in the docker group — the one relaxation of "the
+runner user is in no privileged group"** the owner allowed. No sudo, ever.
+The daemon does the pulls, so the job VM's start-up script writes it a
+systemd drop-in with this run's proxy port and restarts it; a pull goes
+through the proxy, allowlisted and logged, like everything else. The daemon's
+data root is the VM's disk — the run's layer, so with a scratch it is the
+scratch.
+
+**`image verify`, by feature.** With `docker`, the docker group is allowed and
+the daemon must answer the runner user — the verification boot has no network
+and needs none for that (`docker version` against the local socket). Without
+it, a runner in any group but its own fails: the old rule, now explicit. Go is
+held to the manifest's version (what the runner sees, and the image's record),
+cgo enabled (the `-race` builds need it), and a hello-world build as the
+runner user. Sudo never.
+
+**The allowlist, with the step that needs each host (2026-12-27):**
+
+| Host | Needed by |
+|---|---|
+| `proxy.golang.org`, `sum.golang.org` | every `go build` / `go test` step: test.yml `go-test`, `main-test`, `build-purity`, `deps-and-imports`; count-soak.yml; build-package.yml `compile-binaries`; repro-check.yml `binaries`, `path-parity`. `GOTOOLCHAIN=auto` fetches a toolchain through the proxy as well |
+| `go.dev`, `dl.google.com` | the toolchain tarball the repository's manifest names (`packaging/build-inputs.json`; go.dev redirects to dl.google.com): repro-check.yml "Install pinned Go from manifest", selfhosted-probe.yml "Manifest toolchain fetch", and the image build's `go` feature |
+| Docker Hub | the registry hosts the pulls actually touch — **measured from the proxy log, below** |
+
+Not added, because the jobs that need them stay on GitHub's hosted runners:
+`nodejs.org` and the npm registry (build-portal, contract-lint, repro-check
+`packages`), PyPI and the playwright CDN (happy-path, router-happy-path-selftest,
+spec-quote), the OpenWrt feeds and download hosts (repro-check `binaries`' feed
+audit, package-ipk, package-apk), and the release channel's blossom mirrors
+(publish-metadata, verify-publication).
+
+**The budget question, answered without a push (2026-12-27 08:43Z).** The
+repository's Actions have been stalled since 2026-08-27: 29 runs queued, none
+completed. A runner was registered by hand for it — `run --repo
+OpenTollGate/tollgate-module-basic-go --label tbmg`, and GitHub listed the VM
+`online` with `[self-hosted, Linux, X64, ci-jobvm, ci-14b5ea2b, tbmg]`: the
+registration works, the admin token is good — then the probe workflow was
+dispatched from `main`: `gh workflow run selfhosted-probe.yml --ref main` →
+**`HTTP 422: Actions has been disabled for this repository.`** No run was
+created. The repository's own setting reads `enabled: true`
+(`actions/permissions`), so the switch is at the organization's level — not
+readable with this token (not an org admin) — which is what a billing block on
+the org looks like. A self-hosted runner does not get past it: the dispatch is
+refused before any job exists. That is the owner's billing decision to make;
+the factory tore down cleanly (runner deregistered, 0 VMs).
+
+**Measured on the HP (2026-12-27):** the `tollgate-module-basic-go` layer on
+the core — `features=go docker`, `go_version=1.26.10` — 194 MB, about 2 min
+40 s; its build VM's egress decisions: `deb.debian.org` ×3 (apt: docker.io,
+docker-cli, buildx), `go.dev` ×1 and `dl.google.com` ×1 (the tarball and its
+redirect) — nothing else asked, nothing refused. In the verification boot:
+`go go version go1.26.10 linux/amd64`, `CGO_ENABLED=1`, `docker
+26.1.5+dfsg1`, `docker-info 26.1.5 overlay2`, `runner groups runner docker`,
+`sudo group 0`. The local-mode proofs (the repository's own build and tests;
+a real pull and build) are recorded below, with their scratch use and the
+proxy's decisions.
 
 ## 8. The stick
 
