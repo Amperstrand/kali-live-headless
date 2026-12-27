@@ -136,3 +136,114 @@ fi
 say "ok $kit"
 JAVACARD_KIT_CHECK
 chmod 755 /usr/local/bin/javacard-kit-check
+
+# How the kit reaches the VM: as a licensed input, on the seed disc
+# (tools/ci-jobvm.sh run|shell --licensed jcdk=DIR; docs/ci-jobvm.md, "A
+# licensed input"). What takes it off the disc is the image's own, baked in
+# whole between a marker it cannot contain: the slot service runs it at boot,
+# and a session may run it by hand. The image has no xorriso and is never
+# expected to: root mounts the disc read-only.
+cat > /usr/local/bin/ci-jobvm-licensed <<'CI_JOBVM_LICENSED'
+#!/bin/sh
+# ci-jobvm-licensed — take a licensed input off this VM's seed disc.
+#
+#   ci-jobvm-licensed [--to USER] NAME [DEST]
+#
+# A licensed input (tools/ci-jobvm.sh run|shell --licensed NAME=PATH) reaches
+# the VM on the seed disc NoCloud reads (LABEL=cidata): a file as NAME, a
+# directory as one tar stream NAME.tar. This finds the disc, takes the entry
+# to DEST/NAME — DEST is /run/ci-jobvm-licensed by default: a tmpfs, root's
+# alone, mode 700 — a stream unpacked, a file copied; unmounts the disc; and
+# prints the path. With --to USER the directory becomes USER's, for a session
+# whose own user reads the input.
+#
+#   CI_JOBVM_SEED=ISO|DIR   the disc, or a directory that stands for one (a
+#                            test); found by its label otherwise
+#   root mounts the disc read-only; not root, a directory is read where it is
+#   and an ISO is read with `xorriso -osirrox` when there is one — the image
+#   carries none, so the not-root path is a test's
+#
+#   exit 0   the path, on stdout, and nothing else there
+#   exit 1   NAME is not a name, is not on the disc, or could not be taken
+#            off — one line, why, on stderr; nothing half-written stays
+set -u
+fail() { printf 'ci-jobvm-licensed: FAIL %s\n' "$*" >&2; exit 1; }
+to='' name='' dest=${CI_JOBVM_LICENSED_DIR:-/run/ci-jobvm-licensed}
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --to) [ $# -ge 2 ] || fail "--to wants a user"; to=$2; shift 2 ;;
+        --to=*) to=${1#--to=}; shift ;;
+        -*) fail "unknown option: $1 (ci-jobvm-licensed [--to USER] NAME [DEST])" ;;
+        *) if [ -z "$name" ]; then name=$1; else dest=$1; fi; shift ;;
+    esac
+done
+[ -n "$name" ] || fail "no NAME (ci-jobvm-licensed [--to USER] NAME [DEST])"
+case "$name" in ''|.|..|*[!A-Za-z0-9._+-]*) fail "not a name: $name (letters, digits, dot, underscore, plus, minus)" ;; esac
+if [ -n "$to" ]; then
+    case "$to" in ''|.|..|*[!A-Za-z0-9._+-]*) fail "not a user: $to" ;; esac
+    id -u "$to" >/dev/null 2>&1 || fail "no user $to on this system"
+fi
+seed=${CI_JOBVM_SEED:-}
+if [ -z "$seed" ]; then
+    seed=$(blkid -L cidata 2>/dev/null || true)
+    [ -n "$seed" ] && [ -b "$seed" ] || seed=/dev/disk/by-label/cidata
+    [ -b "$seed" ] || [ -e "$seed" ] || fail "no seed disc (nothing is labelled cidata); CI_JOBVM_SEED names one"
+fi
+[ -e "$seed" ] || fail "no seed at $seed"
+umask 077
+mkdir -p "$dest" 2>/dev/null || fail "could not make $dest"
+# everything is taken into a scratch directory of this take's own and moved
+# into place at the end: a take that fails leaves nothing half-written
+part=$dest/.take.$$
+mnt=
+cleanup() { [ -z "$mnt" ] || { umount "$mnt" 2>/dev/null || true; rmdir "$mnt" 2>/dev/null || true; }; rm -rf "$part"; }
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM
+mkdir "$part" || fail "could not make $part"
+if [ -d "$seed" ]; then
+    src=$seed
+elif [ "$(id -u)" = 0 ]; then
+    mnt=$dest/.seed.$$
+    mkdir "$mnt" || fail "could not make $mnt"
+    mount -o ro "$seed" "$mnt" 2>/dev/null || fail "could not mount $seed read-only"
+    src=$mnt
+else
+    command -v xorriso >/dev/null 2>&1 || fail "not root, $seed is not a directory and there is no xorriso: the disc cannot be read"
+    mkdir "$part/disc" || fail "could not make $part/disc"
+    xorriso -osirrox on -indev "$seed" -extract "/$name.tar" "$part/disc/$name.tar" 2>/dev/null \
+        || xorriso -osirrox on -indev "$seed" -extract "/$name" "$part/disc/$name" 2>/dev/null \
+        || fail "$name is not on the seed disc"
+    src=$part/disc
+fi
+if [ -f "$src/$name.tar" ]; then
+    mkdir "$part/unpack" || fail "could not make $part/unpack"
+    tar -xpf "$src/$name.tar" -C "$part/unpack" --no-same-owner || fail "could not unpack $name.tar"
+    rm -rf "${dest:?}/$name"
+    mv "$part/unpack" "$dest/$name" || fail "could not move the unpacked $name into $dest"
+elif [ -f "$src/$name" ]; then
+    cp "$src/$name" "$part/$name" || fail "could not copy $name"
+    chmod 600 "$part/$name"
+    rm -f "${dest:?}/$name"
+    mv "$part/$name" "$dest/$name" || fail "could not move $name into $dest"
+else
+    fail "$name is not on the seed disc"
+fi
+[ -z "$mnt" ] || { umount "$mnt" || fail "could not unmount $mnt"; rmdir "$mnt" || true; mnt=; }
+if [ -n "$to" ]; then
+    chown -R "$to:" "$dest/$name" || fail "could not give $dest/$name to $to"
+else
+    chmod 700 "$dest" 2>/dev/null || true
+fi
+printf '%s\n' "$dest/$name"
+CI_JOBVM_LICENSED
+chmod 755 /usr/local/bin/ci-jobvm-licensed
+run_step 'ci-jobvm-licensed: sh -n' sh -n /usr/local/bin/ci-jobvm-licensed
+# ... and it works in this image, as the user a job runs as, on a directory
+# that stands for the disc (the image has no xorriso: a real disc is root's to
+# mount, and the slot service is the one that does).
+run_step 'ci-jobvm-licensed: takes an entry off a disc' as_runner sh -c '
+    rm -rf /tmp/ci-jobvm-licensed-test && mkdir -p /tmp/ci-jobvm-licensed-test/disc/sub
+    printf "a licensed input\n" > /tmp/ci-jobvm-licensed-test/disc/jcdk.tar
+    out=$(CI_JOBVM_SEED=/tmp/ci-jobvm-licensed-test/disc /usr/local/bin/ci-jobvm-licensed jcdk /tmp/ci-jobvm-licensed-test/out) || exit 1
+    [ "$out" = /tmp/ci-jobvm-licensed-test/out/jcdk ] && cmp -s /tmp/ci-jobvm-licensed-test/disc/jcdk.tar "$out" && echo "took jcdk off the disc: $out"
+    rm -rf /tmp/ci-jobvm-licensed-test'

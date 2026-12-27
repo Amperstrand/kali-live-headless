@@ -43,11 +43,12 @@
 #                      [--label L]... [--image IMAGE] [--smp N] [--mem MB]
 #                      [--disk-gb N] [--idle-timeout S] [--job-timeout S]
 #                      [--max-lifetime S] [--ram-limit-gb N]
+#                      [--licensed NAME=PATH]...
 #   tools/ci-jobvm.sh status --repo OWNER/NAME
 #   tools/ci-jobvm.sh clean [--repo OWNER/NAME]
 #   tools/ci-jobvm.sh shell --profile FILE [--dir CHECKOUT] [--smp N] [--mem MB]
 #                       [--max-lifetime S] [--layer-tmpfs] [--import NAME=FILE]...
-#                       [--ram-limit-gb N] [-- COMMAND…]
+#                       [--licensed NAME=PATH]... [--ram-limit-gb N] [-- COMMAND…]
 #   tools/ci-jobvm.sh fuzz [SECONDS] [--seed N] [--min-cases N]
 #   tools/ci-jobvm.sh --self-test
 #
@@ -132,7 +133,8 @@
 #             shared and nothing comes back — what changes inside the VM is
 #             lost with it. Its layer is on disk, under
 #             $CI_JOBVM_STORE/run/, and removed afterwards — or in memory,
-#             as a job VM's is, with --layer-tmpfs or with an --import.
+#             as a job VM's is, with --layer-tmpfs, an --import or a
+#             --licensed input.
 #             With -- COMMAND…: the command runs as runner in
 #             /home/runner/work with the job's proxy environment; the
 #             console is streamed to stdout and the tool exits with the
@@ -181,6 +183,18 @@
 #               goes. The VM's layer is in memory for it, as with --layer-tmpfs.
 #               An image holds no credential: every session imports what it
 #               needs, every time it boots.
+#   --licensed NAME=PATH  for run and shell (repeatable): a licensed input —
+#               the Oracle Java Card kit — that a VM may see, no image may hold
+#               and nothing in this tree downloads. PATH is a readable file, or
+#               a directory, packed as one uncompressed tar stream. It goes on
+#               the run's seed disc as NAME (a directory: NAME.tar), beside the
+#               checkout, and nowhere else: never onto the layer, into the
+#               store or a log; what is staged for the run lives on the run's
+#               bounded mount and dies with it. An image takes it off the disc
+#               with its /usr/local/bin/ci-jobvm-licensed. Not a credential —
+#               that is --import's, and an import never goes on the disc.
+#               Checked before anything is made; with it a shell's layer is
+#               in memory, as with an import.
 #   --        for shell: what follows is the command the VM runs
 #   --label   extra runner label (repeatable). Jobs target ONE run: its
 #               session label is part of the address:
@@ -349,6 +363,12 @@ SHELL_TARBALL_MAX=2147483647     # bytes: a file over 2 GiB does not go onto the
 BOOT_TIMEOUT=120          # `shell`: a VM that has not reached its start-up script by then is ended
 IMPORTS=()                # `shell --import NAME=FILE`: what the session sends in after boot
 IMPORT_MAX_BYTES=4194304  # an import is a credential or a config, not a checkout: at most 4 MiB
+LICENSED=()               # `run`/`shell --licensed NAME=PATH`: licensed inputs that go on every seed disc of the run
+LICENSED_NAMES=()         # their names on the disc: NAME (a file), NAME.tar (a directory)
+LICENSED_STAGED=()        # `run`/`shell`: where each is staged on the run's mount; a job directory takes a hard link of it
+LICENSED_MAX=$SHELL_TARBALL_MAX   # bytes: a licensed input goes onto the ISO 9660 seed disc whole, as the checkout does
+LICENSED_DIR=licensed     # on the run's mount: where the inputs of a run are staged once
+SEED_PROXY=ci-jobvm-proxy # on every seed made with a proxy: the proxy as the VM reaches it, for what runs there before the guest script
 IMPORT_PORT=ci-jobvm-import   # the virtio-serial port the guest reads its imports from
 SHELL_TMPFS=              # `shell --layer-tmpfs`: the VM's layer on a bounded, noswap tmpfs of this run's, as a job VM's is
 CONSOLE_SEEN=0            # `shell`: console lines already streamed
@@ -1222,6 +1242,96 @@ import_names_unique() {
     done
 }
 
+# --- licensed inputs: what goes on the seed disc beside the checkout -------------
+# An import is a credential and never goes on the seed disc. A licensed input is
+# the other thing a session may hand a VM that no image may hold: a proprietary
+# kit an operator has the right to use on that host (the Oracle Java Card
+# Development Kit, docs/ci-jobvm.md, "A licensed input"). It is not a secret,
+# and it is not small: the Oracle kit is a directory of 30 MiB. So it rides on
+# the seed disc — read-only, in the run's own bounded mount, gone with the VM —
+# and an image takes it off with its ci-jobvm-licensed. What is staged for a
+# run is written once onto the run's mount and linked into each job directory:
+# nothing of it reaches the layer, the store or a log.
+
+licensed_name_ok() {
+    # $1 = the NAME of --licensed NAME=PATH. A plain token, as an import's
+    # (import_name_ok) — and not a name the seed directory already has:
+    # user-data, meta-data, the seed ISO, the checkout (as NAME.tar too) and
+    # the proxy file make_seed writes. NAME becomes a file name on the disc.
+    local n=$1
+    import_name_ok "$n" || return 1
+    case "$n" in user-data|meta-data|seed.iso|"$SHELL_TARBALL"|"$SEED_PROXY"|list) return 1 ;; esac
+    case "$n.tar" in "$SHELL_TARBALL") return 1 ;; esac
+    return 0
+}
+
+licensed_ok() {
+    # $1 = NAME=PATH. Status 0 when it may go on the disc: a plain NAME, and a
+    # path root can read — a regular file of at most LICENSED_MAX bytes (what
+    # an ISO 9660 image carries whole), or a directory (its size is bounded
+    # where it is packed, on the run's mount). Status 1, and why, otherwise.
+    local spec=$1 name path size
+    name=${spec%%=*} path=${spec#*=}
+    licensed_name_ok "$name" || { printf 'ci-jobvm: --licensed NAME=PATH: not a name: %q (letters, digits, dot, underscore, plus, minus; not user-data, meta-data, seed.iso or the checkout)\n' "$name" >&2; return 1; }
+    [ -n "$path" ] && [ "$path" != "$spec" ] || { printf 'ci-jobvm: --licensed NAME=PATH: no path in %q\n' "$spec" >&2; return 1; }
+    case "$path" in *$'\n'*) printf 'ci-jobvm: --licensed NAME=PATH: a path with a line break in it: %q\n' "$path" >&2; return 1 ;; esac
+    if [ -d "$path" ]; then
+        { [ -r "$path" ] && [ -x "$path" ]; } || { printf 'ci-jobvm: --licensed NAME=PATH: not a directory root can read: %q\n' "$path" >&2; return 1; }
+        return 0
+    fi
+    { [ -f "$path" ] && [ -r "$path" ]; } || { printf 'ci-jobvm: --licensed NAME=PATH: not a readable file or directory: %q\n' "$path" >&2; return 1; }
+    size=$(stat -c %s "$path" 2>/dev/null) || size=
+    case "${size:-}" in ''|*[!0-9]*) size= ;; esac
+    { [ -n "${size:-}" ] && [ "$size" -le "$LICENSED_MAX" ]; } \
+        || { printf 'ci-jobvm: --licensed NAME=PATH: %s is %s bytes — at most %s goes onto the seed disc whole\n' "$path" "${size:-?}" "$LICENSED_MAX" >&2; return 1; }
+}
+
+licensed_stage() {
+    # $1 = the run's layer mount. Every --licensed input is staged once on the
+    # mount — a file as itself, a directory as one uncompressed tar stream
+    # NAME.tar — so that its bytes are the mount's (bounded, noswap) and each
+    # job directory takes a hard link, not a copy. Sets LICENSED_STAGED and
+    # LICENSED_NAMES. A stream over LICENSED_MAX bytes is refused, as a file
+    # that large is; a directory too large for the mount fails where it is
+    # written. Root's, mode 600: only make_seed, which runs as root, reads it.
+    local spec name path out size
+    [ ${#LICENSED[@]} -gt 0 ] || return 0
+    install -d -m 700 "$1/$LICENSED_DIR"
+    LICENSED_STAGED=() LICENSED_NAMES=()
+    for spec in "${LICENSED[@]}"; do
+        name=${spec%%=*} path=${spec#*=}
+        if [ -d "$path" ]; then
+            out=$1/$LICENSED_DIR/$name.tar
+            # the archive carries root as every file's owner: the kit is the
+            # operator's on the host, and the guest's copy is root's alone
+            tar -C "$path" --owner=0 --group=0 --numeric-owner -cf "$out" . \
+                || { rm -rf "${1:?}/$LICENSED_DIR"; die "could not pack $path onto the run's mount for the seed disc"; }
+            size=$(stat -c %s "$out" 2>/dev/null) || size=
+            if ! { [ -n "${size:-}" ] && [ "$((10#${size:-0}))" -le "$LICENSED_MAX" ]; }; then
+                rm -rf "${1:?}/$LICENSED_DIR"
+                die "$path does not go onto the seed disc: its tar stream is ${size:-?} bytes, over the $LICENSED_MAX an ISO 9660 image carries a file whole"
+            fi
+        else
+            out=$1/$LICENSED_DIR/$name
+            cp -- "$path" "$out" || { rm -rf "${1:?}/$LICENSED_DIR"; die "could not copy $path onto the run's mount for the seed disc"; }
+        fi
+        chmod 600 "$out"
+        LICENSED_STAGED+=("$out")
+        LICENSED_NAMES+=("$(basename "$out")")
+    done
+}
+
+licensed_link() {
+    # $1 = a job directory on the run's mount. Every staged input is linked
+    # into it, under the name the disc carries; make_seed removes the link
+    # once the disc is made. The staged copy stays for the next VM of the run.
+    local staged
+    [ ${#LICENSED_STAGED[@]} -gt 0 ] || return 0
+    for staged in "${LICENSED_STAGED[@]}"; do
+        ln "$staged" "$1/$(basename "$staged")" || die "could not link $(basename "$staged") into $1"
+    done
+}
+
 send_imports() {
     # $1 = the VM's directory. The guest has said it reads its import port.
     # Each file goes now: name, length, bytes — END at the last — to the
@@ -1392,16 +1502,35 @@ IMPORT
 
 make_seed() {
     # $1 = job dir, holding user-data and meta-data. NoCloud (cidata).
+    # $2 = the port the VM reaches the egress proxy on (empty: none — a
+    # verification boot). It goes on the disc as one file, SEED_PROXY: for
+    # what runs in the guest before the user-data script does — an image's
+    # boot-time service, which the proxy variables of the guest script have
+    # not reached yet. The address is the VM's own view of its proxy, no
+    # secret.
+    # Then NAME...: the licensed inputs staged in the directory (--licensed,
+    # licensed_stage): a file as NAME, a directory as NAME.tar, on the same
+    # disc — NoCloud reads its two files, the guest script reads the checkout
+    # itself, and an image's own tools (ci-jobvm-licensed) the rest.
     # A directory that also holds the checkout tarball (local mode) puts it
-    # on the same disc: NoCloud reads its two files, the guest script reads
-    # the third itself.
-    local seed_extra=()
+    # on the disc too. Never an import: a credential travels on a port after
+    # the boot (--self-test reads this function and runs it).
+    local seed_extra=() name
     [ ! -e "$1/$SHELL_TARBALL" ] || seed_extra=("$SHELL_TARBALL")
+    for name in "${@:3}"; do
+        [ -e "$1/$name" ] || die "internal: $name is not staged in $1 (licensed_stage, then licensed_link, come first)"
+        seed_extra+=("$name")
+    done
     printf 'instance-id: %s\nlocal-hostname: ci-jobvm\n' "$(basename "$1")" > "$1/meta-data"
+    if [ -n "${2:-}" ]; then
+        printf 'http://%s:%s\n' "$PROXY_IN_VM" "$2" > "$1/$SEED_PROXY"
+        seed_extra+=("$SEED_PROXY")
+    fi
     (cd "$1" && genisoimage -quiet -output seed.iso -volid cidata -joliet -rock user-data meta-data ${seed_extra[@]+"${seed_extra[@]}"} >/dev/null 2>&1) \
         || die "could not write the seed ISO"
     [ -s "$1/seed.iso" ] || die "the seed ISO is empty"
-    rm -f "$1/user-data" "$1/$SHELL_TARBALL"      # the one-time configuration now lives only in the ISO (tmpfs, dir 700)
+    rm -f "$1/user-data" "$1/$SHELL_TARBALL" "$1/$SEED_PROXY"      # the one-time configuration now lives only in the ISO (tmpfs, dir 700)
+    for name in "${@:3}"; do rm -f "$1/$name"; done                 # the licensed inputs too: what remains of each on the mount is the staged copy
 }
 
 start_vm() {
@@ -1967,7 +2096,7 @@ cmd_dry_run() {
     # the probe fills the disk up to the limit, and no further than its cap: the dry run stays short
     PROBE_TARGET_MB=$(( RAM_LIMIT_MB < PROBE_CAP_MB ? RAM_LIMIT_MB : PROBE_CAP_MB ))
     guest_script_dry "$port" "$host_ip" "$lan_ip" "$PROBE_TARGET_MB" "$RAM_LIMIT_MB" > "$dir/user-data"
-    make_seed "$dir"
+    make_seed "$dir" "$port"
     log "dry run: booting $name from $(basename "$IMAGE") — ${SMP} vCPU, ${MEM} MB, layer in $RAM_MOUNT; the guest will fill its disk up to $PROBE_TARGET_MB MiB"
     start_vm "$dir" "$port"
     wait_vm "$dir"
@@ -2054,6 +2183,13 @@ cmd_run() {
     need_root
     need_cmds qemu-system-x86_64 qemu-img genisoimage nc socat python3 gh mount umount findmnt df
     [ -n "$REPO_SLUG" ] || usage
+    # The licensed inputs that go on every seed disc of the run: refused
+    # here, whole, before anything is made or asked of GitHub — a name that
+    # is not a name, a path root cannot read, one too large for the disc.
+    if [ ${#LICENSED[@]} -gt 0 ]; then
+        import_names_unique "${LICENSED[@]}" || die "a name is given twice in --licensed NAME=PATH"
+        for spec in "${LICENSED[@]}"; do licensed_ok "$spec" || exit 2; done
+    fi
     # The image built for this repository, if there is exactly one. With
     # several projects on a host, "the newest image" is the wrong default.
     if [ -z "${IMAGE:-}" ]; then
@@ -2100,6 +2236,11 @@ cmd_run() {
     trap cleanup EXIT INT TERM
     ram_mount "run-$$"
     need_tmpfs_ram
+    # The licensed inputs, staged once on the run's mount before the first
+    # VM: from here their bytes are the mount's, and the room every VM asks
+    # for on the mount is asked with them there.
+    licensed_stage "$RAM_MOUNT"
+    [ ${#LICENSED[@]} -eq 0 ] || log "licensed inputs on every seed disc of this run: ${#LICENSED[@]} — $(for spec in "${LICENSED_STAGED[@]}"; do printf '%s (%s bytes) ' "$(basename "$spec")" "$(stat -c %s "$spec")"; done)— never onto a layer, into the store or a log"
     local port done=0 id dir jit labels started pick
     port=$(free_port)
     mkdir -p "$STORE/logs"
@@ -2126,6 +2267,7 @@ cmd_run() {
         CUR_ID=$id
         need_tmpfs_ram                         # every VM anew: the mount is still this run's own, and has the room
         install -d -m 700 -o "$VM_USER" -g "$VM_USER" "$dir"
+        licensed_link "$dir"
         # What the call prints goes to a file first: the factory passes it on
         # (the log has all of it) and its first line is the reason it dies
         # with — whatever the call said, not a guess.
@@ -2139,7 +2281,7 @@ cmd_run() {
         # environment) until the VM is gone: what the VM then hands out as its
         # runner logs is kept only if it does not hold that value (diag_keep).
         printf '%s\n' "$jit" | guest_script_run "$port" "$id" > "$dir/user-data"
-        make_seed "$dir"
+        make_seed "$dir" "$port" ${LICENSED_NAMES[@]+"${LICENSED_NAMES[@]}"}
         start_vm "$dir" "$port" "$STORE/logs/$id-diag.tgz"
         log "job VM $id is booting and will wait for a job"
         wait_vm "$dir"
@@ -2290,11 +2432,11 @@ wait_shell_vm() {
 
 shell_layer_in_ram() {
     # `shell`: whether the VM's layer is in host memory, as a job VM's is —
-    # asked for (--layer-tmpfs), or implied by an import: what a session
-    # sends in is a credential, and where the VM writes it is no place on a
-    # disk. (The layer on disk is the default for a session without imports:
-    # a build's output is no secret, and memory is the host's to keep.)
-    [ -n "$SHELL_TMPFS" ] || [ ${#IMPORTS[@]} -gt 0 ]
+    # asked for (--layer-tmpfs), or implied by an import or a licensed input:
+    # what a session sends in is a credential, and a licensed kit may persist
+    # in no disk layer. (The layer on disk is the default for a session with
+    # neither: a build's output is no secret, and memory is the host's to keep.)
+    [ -n "$SHELL_TMPFS" ] || [ ${#IMPORTS[@]} -gt 0 ] || [ ${#LICENSED[@]} -gt 0 ]
 }
 
 cmd_shell() {
@@ -2319,6 +2461,11 @@ cmd_shell() {
     if [ ${#IMPORTS[@]} -gt 0 ]; then
         import_names_unique "${IMPORTS[@]}" || die "a name is given twice in --import NAME=FILE"
         for spec in "${IMPORTS[@]}"; do import_ok "$spec" || exit 2; done
+    fi
+    # ... and the licensed inputs that go on the seed disc: likewise, whole.
+    if [ ${#LICENSED[@]} -gt 0 ]; then
+        import_names_unique "${LICENSED[@]}" || die "a name is given twice in --licensed NAME=PATH"
+        for spec in "${LICENSED[@]}"; do licensed_ok "$spec" || exit 2; done
     fi
     # one local-mode VM at a time — on the disk, or on a tmpfs of its own
     for stale in "$SHELL_RUNS"/*/qemu.pid "$SHELL_RUNS"/*.tmpfs.pid; do
@@ -2347,6 +2494,11 @@ cmd_shell() {
     CUR_ID=$id CUR_DIR=$dir
     trap cleanup EXIT INT TERM
     install -d -m 700 -o "$VM_USER" -g "$VM_USER" "$dir"
+    # The licensed inputs, staged once on the run's mount (a --licensed input
+    # put the layer in memory: shell_layer_in_ram), linked into this VM's
+    # directory, and onto its seed disc.
+    licensed_stage "$RAM_MOUNT"
+    licensed_link "$dir"
     n=$(checkout_tar "$dir_abs" "$dir/$SHELL_TARBALL" "$dir/list")
     port=$(free_port)
     if [ "$mode" = command ]; then
@@ -2354,7 +2506,7 @@ cmd_shell() {
     else
         guest_script_shell "$port" shell "${TERM:-linux}" "$(stty size </dev/tty 2>/dev/null || true)" > "$dir/user-data"
     fi
-    make_seed "$dir"
+    make_seed "$dir" "$port" ${LICENSED_NAMES[@]+"${LICENSED_NAMES[@]}"}
     prepare_allowlist
     start_proxy "$port" "$dir/egress.log"
     sleep 0.5
@@ -2366,6 +2518,7 @@ cmd_shell() {
     fi
     note "egress: the job's boundary ($ALLOWLIST); the VM ends after ${MAX_LIFETIME} s at most$( [ "$mode" = shell ] && printf ' — or earlier: leaving the shell makes it power off; Ctrl-A x ends it from here')"
     [ ${#IMPORTS[@]} -eq 0 ] || note "imports: ${#IMPORTS[@]} file(s) go in after boot, when the guest says it reads its port — never before, never on the seed disc"
+    [ ${#LICENSED[@]} -eq 0 ] || note "licensed inputs: ${#LICENSED[@]} on the seed disc of this VM ($(for spec in "${LICENSED_STAGED[@]}"; do printf '%s (%s bytes) ' "$(basename "$spec")" "$(stat -c %s "$spec")"; done))— never onto the layer, into the store or a log"
     start_vm "$dir" "$port" "" "$tty" "${IMPORTS[0]:+import}"
     [ -z "${RAM_MOUNT:-}" ] || cp -f "$dir/qemu.pid" "$SHELL_RUNS/$id.tmpfs.pid"    # a layer in memory: the one-at-a-time marker lives on the disk
     # the console up to the command's exit line; the VM's own shutting down is not shown
@@ -4807,6 +4960,125 @@ PORT
     { [ -n "$l_io" ] && [ -n "$l_rm" ] && [ -n "$l_sp" ] && [ -n "$l_sv" ] && [ "$l_io" -lt "$l_rm" ] && [ "$l_io" -lt "$l_sp" ] && [ "$l_io" -lt "$l_sv" ]; } \
         || die "self-test: something is made before the imports are checked (lines: check $l_io, mount $l_rm, proxy $l_sp, VM $l_sv)"
     echo "ci-jobvm: self-test: --import is shell's alone, NAME=FILE with a plain NAME, a readable regular FILE of at most $IMPORT_MAX_BYTES bytes, each name once — refused before anything is made, saying which and why; --layer-tmpfs and an import put the layer in memory, where --ram-limit-gb applies"
+    # --licensed NAME=PATH: a licensed input — what goes on every seed disc of
+    # a run, beside the checkout, and nowhere else. run's and shell's alone; a
+    # plain NAME that is not the seed directory's own; a readable file of at
+    # most LICENSED_MAX bytes, or a directory; each name once; refused before
+    # anything is made, saying which and why. And with it a shell's layer is
+    # in memory, as with an import.
+    for args in "dry-run --licensed a=f" "image build --profile p --licensed a=f" "status --repo o/r --licensed a=f" "clean --licensed a=f" "shell --licensed" "run --repo o/r --licensed"; do
+        # shellcheck disable=SC2086
+        rc=0; "$0" $args >/dev/null 2>&1 || rc=$?
+        [ "$rc" = 2 ] || die "self-test: '$args' was not refused as a usage error (rc=$rc)"
+    done
+    rc=0; out=$("$0" --help 2>&1) || rc=$?
+    { [ "$rc" = 2 ] && case "$out" in *'--licensed NAME=PATH'*'never onto the layer'*'import never goes on the disc'*) true;; *) false;; esac; } \
+        || die "self-test: the usage does not say what --licensed is and where its bytes go (rc=$rc)"
+    mkdir -p "$tmp/lic/kit with a space/sim/runtime/bin" "$tmp/lic/dir"
+    printf 'simulator\n' > "$tmp/lic/kit with a space/sim/runtime/bin/jcsl"
+    printf 'top\n' > "$tmp/lic/kit with a space/README"
+    printf 'a path with = in it\n' > "$tmp/lic/a=b"
+    ln -s "$tmp/lic/nothing" "$tmp/lic/dangling"
+    for good in "jcdk=$tmp/imports/a.txt" "a.b_c-d+e=$tmp/imports/a.txt" "x=$tmp/lic/a=b" "jcdk=$tmp/lic/kit with a space" "jcdk=$tmp/lic/dir"; do
+        out=$(licensed_ok "$good" 2>&1) || die "self-test: --licensed '$good' was refused: $out"
+    done
+    import_names_unique "a=$tmp/imports/a.txt" "b=$tmp/imports/a.txt" || die "self-test: two licensed inputs of different names are taken for one name given twice"
+    for bad in "a/b=$tmp/imports/a.txt" "a b=$tmp/imports/a.txt" "..=$tmp/imports/a.txt" ".=$tmp/imports/a.txt" "user-data=f" "meta-data=f" "seed.iso=f" "checkout=f" "ci-jobvm-proxy=f" "list=f" \
+               "jcdk=" "=f" "jcdk" "jcdk=$tmp/imports/no-such-file" "jcdk=$tmp/lic/dangling" "jcdk=$tmp/imports/a.txt"$'\n'"more"; do
+        rc=0; out=$(licensed_ok "$bad" 2>&1) || rc=$?
+        { [ "$rc" = 1 ] && [ -n "$out" ]; } || die "self-test: --licensed '$(printf '%q' "$bad")' was taken for a licensed input, or refused without a word (rc=$rc)"
+    done
+    import_names_unique "a=$tmp/imports/a.txt" "a=$tmp/lic/dir" && die "self-test: a name given twice in --licensed is not refused"
+    keep=$LICENSED_MAX; LICENSED_MAX=100
+    rc=0; out=$(licensed_ok "big=$tmp/imports/too-big" 2>&1) || rc=$?
+    LICENSED_MAX=$keep
+    { [ "$rc" = 1 ] && case "$out" in *'at most 100 goes onto the seed disc'*) true;; *) false;; esac; } || die "self-test: a file too large for the seed disc is not refused, saying the bound (rc=$rc: $out)"
+    SHELL_TMPFS='' IMPORTS=() LICENSED=(a=/x)
+    shell_layer_in_ram || die "self-test: a licensed input does not put the layer in memory"
+    LICENSED=()
+    # Before anything is made: the inputs are checked before an image is
+    # looked for, a mount made or a configuration minted (read from the
+    # source: running it needs root, a namespace and a tunnel), staged on the
+    # run's mount, linked into the job directory, and the seed made with them.
+    l_lic=$(body_of cmd_run | grep -n -F 'licensed_ok "$spec" || exit 2' | sed -n '1{s/:.*//;p;}')
+    l_ifr=$(body_of cmd_run | grep -n -F 'pick=$(image_for_repo' | cut -d: -f1)
+    l_rm=$(body_of cmd_run | grep -n -F 'ram_mount ' | cut -d: -f1); l_mj=$(body_of cmd_run | grep -n -F 'if ! jit=$(mint_jit' | cut -d: -f1)
+    l_ls=$(body_of cmd_run | grep -n -F 'licensed_stage "$RAM_MOUNT"' | cut -d: -f1); l_ll=$(body_of cmd_run | grep -n -F 'licensed_link "$dir"' | cut -d: -f1)
+    l_ms=$(body_of cmd_run | grep -n -F 'make_seed "$dir" "$port" ${LICENSED_NAMES[@]+"${LICENSED_NAMES[@]}"}' | cut -d: -f1); l_sv=$(body_of cmd_run | grep -n -F 'start_vm "$dir" "$port" "$STORE/logs/$id-diag.tgz"' | cut -d: -f1)
+    { [ -n "$l_lic" ] && [ -n "$l_ifr" ] && [ -n "$l_rm" ] && [ -n "$l_mj" ] && [ -n "$l_ls" ] && [ -n "$l_ll" ] && [ -n "$l_ms" ] && [ -n "$l_sv" ] \
+        && [ "$l_lic" -lt "$l_ifr" ] && [ "$l_lic" -lt "$l_rm" ] && [ "$l_lic" -lt "$l_mj" ] && [ "$l_rm" -lt "$l_ls" ] && [ "$l_ls" -lt "$l_ll" ] && [ "$l_ll" -lt "$l_ms" ] && [ "$l_ms" -lt "$l_sv" ]; } \
+        || die "self-test: a licensed input is not checked before anything is made, staged on the run's mount, linked into its job directory and put on its seed before the VM (lines: check $l_lic, image $l_ifr, mount $l_rm, stage $l_ls, link $l_ll, seed $l_ms, mint $l_mj, VM $l_sv)"
+    l_lic=$(body_of cmd_shell | grep -n -F 'licensed_ok "$spec" || exit 2' | cut -d: -f1)
+    l_rm=$(body_of cmd_shell | grep -n -F 'ram_mount ' | cut -d: -f1); l_ll=$(body_of cmd_shell | grep -n -F 'licensed_link "$dir"' | cut -d: -f1)
+    l_ms=$(body_of cmd_shell | grep -n -F 'make_seed "$dir" "$port" ${LICENSED_NAMES[@]+"${LICENSED_NAMES[@]}"}' | cut -d: -f1); l_sv=$(body_of cmd_shell | grep -n -F 'start_vm "$dir" "$port" "" "$tty"' | cut -d: -f1)
+    { [ -n "$l_lic" ] && [ -n "$l_rm" ] && [ -n "$l_ll" ] && [ -n "$l_ms" ] && [ -n "$l_sv" ] \
+        && [ "$l_lic" -lt "$l_rm" ] && [ "$l_rm" -lt "$l_ll" ] && [ "$l_ll" -lt "$l_ms" ] && [ "$l_ms" -lt "$l_sv" ]; } \
+        || die "self-test: in local mode a licensed input is not checked before anything is made, linked into the VM's directory and put on its seed before the VM (lines: check $l_lic, mount $l_rm, link $l_ll, seed $l_ms, VM $l_sv)"
+    # make_seed takes the port and the names; every caller names the port
+    # (read into a variable first: a `grep -q` that stops early SIGPIPEs the
+    # sed behind it, and pipefail would turn the match into a failure)
+    while read -r fn call; do
+        body=$(body_of "$fn")
+        printf '%s\n' "$body" | sed 's/^[[:space:]]*//' | grep -cF -- "$call" >/dev/null \
+            || die "self-test: $fn no longer makes its seed as written ($call)"
+    done <<'SEEDS'
+cmd_dry_run make_seed "$dir" "$port"
+cmd_image_build make_seed "$bdir" "$port"
+cmd_image_verify make_seed "$dir" ""
+SEEDS
+    echo "ci-jobvm: self-test: --licensed is run's and shell's alone, NAME=PATH with a plain NAME, a readable file of at most $LICENSED_MAX bytes or a directory, each name once — refused before anything is made, saying which and why; checked before the image, staged on the run's mount, linked into each job directory; a licensed input puts a local mode's layer in memory"
+    # What the disc carries, built here: a directory as NAME.tar and a file as
+    # NAME, staged once on "the run's mount", linked — not copied — into the
+    # job directory, listed on the disc with the proxy the VM reaches and
+    # the disc's own files; gone from the job directory after seeding, the
+    # staged copy still there for the next VM; a disc without them lists
+    # none, and one made without a proxy names none; and an import never
+    # rides on it.
+    if command -v genisoimage >/dev/null 2>&1 && command -v xorriso >/dev/null 2>&1; then
+        rm -rf "$tmp/licseed"; mkdir -p "$tmp/licseed/mount/job" "$tmp/licseed/none" "$tmp/licseed/plain"
+        LICENSED=("jcdk=$tmp/lic/kit with a space" "lic.txt=$tmp/imports/a.txt")
+        licensed_stage "$tmp/licseed/mount"
+        { [ "${#LICENSED_STAGED[@]}" = 2 ] && [ "${LICENSED_NAMES[*]}" = "jcdk.tar lic.txt" ] && [ -f "$tmp/licseed/mount/$LICENSED_DIR/jcdk.tar" ] \
+            && [ "$(stat -c %a "$tmp/licseed/mount/$LICENSED_DIR/jcdk.tar")" = 600 ] && cmp -s "$tmp/imports/a.txt" "$tmp/licseed/mount/$LICENSED_DIR/lic.txt"; } \
+            || die "self-test: licensed inputs are not staged once on the run's mount — a directory as NAME.tar, a file as NAME, root's and mode 600 (staged: ${LICENSED_NAMES[*]:-none})"
+        tar -tf "$tmp/licseed/mount/$LICENSED_DIR/jcdk.tar" | LC_ALL=C sort > "$tmp/licseed/members"
+        printf '%s\n' ./ ./README ./sim/ ./sim/runtime/ ./sim/runtime/bin/ ./sim/runtime/bin/jcsl | LC_ALL=C sort > "$tmp/licseed/members.want"
+        cmp -s "$tmp/licseed/members" "$tmp/licseed/members.want" || die "self-test: a licensed directory is not packed whole, from its top, as one tar stream (got: $(tr '\n' ' ' < "$tmp/licseed/members"))"
+        { [ "$(tar --numeric-owner -tvf "$tmp/licseed/mount/$LICENSED_DIR/jcdk.tar" | awk '{print $2}' | sort -u)" = "0/0" ]; } || die "self-test: the tar stream carries the host's owner, not root's"
+        licensed_link "$tmp/licseed/mount/job"
+        { [ -f "$tmp/licseed/mount/job/jcdk.tar" ] && [ "$(stat -c %h "$tmp/licseed/mount/job/lic.txt")" = 2 ]; } || die "self-test: a licensed input is copied into a job directory, not linked to the staged copy"
+        cp "$tmp/dry" "$tmp/licseed/mount/job/user-data"
+        IMPORTS=("a.txt=$tmp/imports/a.txt"); cp "$tmp/imports/a.txt" "$tmp/licseed/mount/job/a.txt"     # an import's file, left in the directory by a mistake: never carried
+        make_seed "$tmp/licseed/mount/job" 3128 "${LICENSED_NAMES[@]}"
+        xorriso -indev "$tmp/licseed/mount/job/seed.iso" -ls 2>/dev/null | sed "s/'//g" > "$tmp/licseed/listed"
+        for name in jcdk.tar lic.txt "$SEED_PROXY" user-data meta-data; do
+            grep -qx -- "$name" "$tmp/licseed/listed" || die "self-test: a seed made with --licensed does not list $name (listed: $(tr '\n' ' ' < "$tmp/licseed/listed"))"
+        done
+        ! grep -qx -- a.txt "$tmp/licseed/listed" || die "self-test: an import goes onto the seed disc"
+        { [ ! -e "$tmp/licseed/mount/job/jcdk.tar" ] && [ ! -e "$tmp/licseed/mount/job/lic.txt" ] && [ ! -e "$tmp/licseed/mount/job/$SEED_PROXY" ] && [ -e "$tmp/licseed/mount/$LICENSED_DIR/jcdk.tar" ]; } \
+            || die "self-test: the links and the proxy file are not removed from the job directory after seeding, or the staged copy is gone"
+        mkdir "$tmp/licseed/out"
+        xorriso -osirrox on -indev "$tmp/licseed/mount/job/seed.iso" -extract /jcdk.tar "$tmp/licseed/out/jcdk.tar" 2>/dev/null \
+            && cmp -s "$tmp/licseed/out/jcdk.tar" "$tmp/licseed/mount/$LICENSED_DIR/jcdk.tar" \
+            || die "self-test: what the disc carries is not the bytes that were staged"
+        xorriso -osirrox on -indev "$tmp/licseed/mount/job/seed.iso" -extract "/$SEED_PROXY" "$tmp/licseed/out/proxy" 2>/dev/null \
+            && [ "$(cat "$tmp/licseed/out/proxy")" = "http://$PROXY_IN_VM:3128" ] \
+            || die "self-test: the seed does not name the proxy as the VM reaches it"
+        LICENSED=() LICENSED_NAMES=() LICENSED_STAGED=() IMPORTS=()
+        cp "$tmp/dry" "$tmp/licseed/none/user-data"
+        make_seed "$tmp/licseed/none" 3128
+        xorriso -indev "$tmp/licseed/none/seed.iso" -ls 2>/dev/null | sed "s/'//g" > "$tmp/licseed/listed.none"
+        { grep -qx -- "$SEED_PROXY" "$tmp/licseed/listed.none" && ! grep -qE 'jcdk|lic' "$tmp/licseed/listed.none"; } \
+            || die "self-test: a seed made without --licensed lists a licensed entry, or not the proxy (listed: $(tr '\n' ' ' < "$tmp/licseed/listed.none"))"
+        cp "$tmp/dry" "$tmp/licseed/plain/user-data"
+        make_seed "$tmp/licseed/plain" ""
+        xorriso -indev "$tmp/licseed/plain/seed.iso" -ls 2>/dev/null | sed "s/'//g" > "$tmp/licseed/listed.plain" || true
+        ! grep -qx -- "$SEED_PROXY" "$tmp/licseed/listed.plain" || die "self-test: a seed made without a proxy names one"
+        for d in "$tmp/licseed/none" "$tmp/licseed/plain"; do [ -s "$d/seed.iso" ] && [ ! -e "$d/user-data" ] || die "self-test: the seed is empty or its user-data file is left behind in $d"; done
+        echo "ci-jobvm: self-test: a licensed input is staged once on the run's mount, linked into each job directory and carried on the seed disc — a directory as NAME.tar, a file as NAME — with the proxy the VM reaches; removed from the job directory after seeding; a disc without it lists none, and an import never rides on it"
+    else
+        echo "ci-jobvm: self-test: the licensed seed check skipped (genisoimage/xorriso missing)"
+    fi
     if command -v genisoimage >/dev/null 2>&1 && command -v xorriso >/dev/null 2>&1; then
         cp "$tmp/dry" "$tmp/user-data"; printf 'instance-id: t\n' > "$tmp/meta-data"
         printf 'not a tarball, but a file of that name\n' > "$tmp/$SHELL_TARBALL"
@@ -5754,7 +6026,7 @@ cmd_image_build() {
         log "image build: $bid — the $PROFILE layer, on the core built $(man_get "$STORE/golden-core.manifest" built); ${SMP} vCPU, ${MEM} MB"
     fi
     log "rust $PROFILE_RUST_TOOLCHAIN — $(rust_source_note)"
-    make_seed "$bdir"
+    make_seed "$bdir" "$port"
     start_vm "$bdir" "$port"
     wait_vm "$bdir"
     [ "${VM_RC:-1}" = 0 ] && grep -q 'CI_JOBVM_IMAGE: DONE' "$bdir/serial.log" \
@@ -5869,7 +6141,7 @@ cmd_image_verify() {
     install -d -m 700 -o "$VM_USER" -g "$VM_USER" "$dir"
     IMAGE=$img
     guest_script_verify > "$dir/user-data"
-    make_seed "$dir"
+    make_seed "$dir" ""                # no proxy: this boot has no network at all
     log "verify: booting $name from $(basename "$img")"
     start_vm "$dir" ""
     wait_vm "$dir"
@@ -6038,6 +6310,11 @@ while [ $# -gt 0 ]; do
             [ "$cmd" = shell ] || { printf 'ci-jobvm: --import is an option of shell, not of %s\n\n' "$cmd" >&2; usage; }
             [ $# -ge 2 ] || usage
             IMPORTS+=("${2:?}"); shift 2 ;;
+        --licensed)
+            # what goes on every seed disc of the run; checked by the command, whole
+            [ "$cmd" = run ] || [ "$cmd" = shell ] || { printf 'ci-jobvm: --licensed is an option of run and shell, not of %s\n\n' "$cmd" >&2; usage; }
+            [ $# -ge 2 ] || usage
+            LICENSED+=("${2:?}"); shift 2 ;;
         --layer-tmpfs)
             [ "$cmd" = shell ] || { printf 'ci-jobvm: --layer-tmpfs is an option of shell, not of %s\n\n' "$cmd" >&2; usage; }
             SHELL_TMPFS=1; shift ;;
@@ -6062,10 +6339,10 @@ if [ -n "$SESSION_LABEL" ]; then
 fi
 # Only a run whose layers are on a mount takes a limit: `image build` keeps
 # its on disk; `shell` keeps its on disk unless its layer is in memory
-# (--layer-tmpfs, or an --import).
+# (--layer-tmpfs, an --import or a --licensed input).
 if [ -n "$RAM_LIMIT_GIVEN" ] && [ "$cmd" != run ] && [ "$cmd" != dry-run ] && [ "$cmd" != image-verify ] \
         && { [ "$cmd" != shell ] || ! shell_layer_in_ram; }; then
-    printf 'ci-jobvm: --ram-limit-gb is an option of run, dry-run and image verify — and of shell whose layer is in memory (--layer-tmpfs, or an --import) — not of %s\n\n' "$cmd" >&2; usage
+    printf 'ci-jobvm: --ram-limit-gb is an option of run, dry-run and image verify — and of shell whose layer is in memory (--layer-tmpfs, an --import or a --licensed input) — not of %s\n\n' "$cmd" >&2; usage
 fi
 # `shell`: the profile names the image, a command (if any) follows `--`, and
 # --dir is nobody else's — all refused here, whole, before anything is made.
