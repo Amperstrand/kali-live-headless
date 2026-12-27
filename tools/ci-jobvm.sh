@@ -747,9 +747,16 @@ start_proxy() {
     # Inside the namespace its 127.0.0.1 is the namespace's own: nothing
     # outside can reach the proxy.
     [ -r "$LIB/ci-jobvm-egress.py" ] || { printf 'ci-jobvm: %s is missing — tools/ci-jobvm.sh install\n' "$LIB/ci-jobvm-egress.py" >&2; exit 3; }
+    # The list in force is the run's: the installed default, or — when
+    # prepare_allowlist made one — its copy with the run's additions. (Until
+    # 2026-12-27 this handed the proxy the default whatever the run had
+    # prepared, and a run's additions never took effect: the note said one
+    # list, the proxy held another.)
+    local list=$LIB/ci-jobvm-allow.list
+    [ "$ALLOWLIST" = "$LIB/ci-jobvm-allow.list.run" ] && list=$ALLOWLIST
     as_vm_user
     "${VM_LAUNCH[@]}" python3 "$LIB/ci-jobvm-egress.py" --listen "127.0.0.1:$1" \
-        --allow "$LIB/ci-jobvm-allow.list" 2>>"$2" &
+        --allow "$list" 2>>"$2" &
     PROXY_PID=$!
 }
 
@@ -2564,6 +2571,20 @@ CALLS
             nprof=$((nprof + 1))
         done
         echo "ci-jobvm: self-test: $nprof profile(s): build scripts parse under $(readlink -f /bin/sh)"
+        # A profile declares itself first: a file that does not begin with
+        # PROFILE_NAME is refused before any of its lines runs. This loop's
+        # own glob takes every file of the profiles' directory in turn, and
+        # whatever runs in load_profile runs on the host — the marker says
+        # whether anything of the file ran, and PROFILE_NAME, set late,
+        # saves it not.
+        printf '#!/bin/sh\ntouch %s\nPROFILE_NAME=late\n' "$tmp/not-profile-ran" > "$tmp/not-a-profile.sh"
+        rc=0; out=$( load_profile "$tmp/not-a-profile.sh" 2>&1 ) || rc=$?
+        { [ "$rc" != 0 ] && case "$out" in *'not a profile: '"$tmp"'/not-a-profile.sh does not begin with PROFILE_NAME'*) true;; *) false;; esac && [ ! -e "$tmp/not-profile-ran" ]; } \
+            || die "self-test: a file that is not a profile is not refused before any of it runs (rc=$rc: $(printf '%s' "$out" | sed -n '1p' | cut -c1-160); ran: $([ -e "$tmp/not-profile-ran" ] && echo yes || echo no))"
+        rc=0; out=$( load_profile "$tmp/no-such-profile.sh" 2>&1 ) || rc=$?
+        { [ "$rc" != 0 ] && case "$out" in *'no profile at '"$tmp"'/no-such-profile.sh'*) true;; *) false;; esac; } \
+            || die "self-test: a profile that is not there is not refused as such (rc=$rc: $(printf '%s' "$out" | sed -n '1p' | cut -c1-160))"
+        echo "ci-jobvm: self-test: a profile declares itself first — a file that does not begin with PROFILE_NAME is refused before any of it runs; a missing one is refused as such"
         load_profile "$HERE/ci-jobvm-profiles/core.sh"
         resolve_rust_toolchain
         guest_core_script 3128 > "$tmp/image"
@@ -3133,7 +3154,7 @@ EOS
     for c in setpriv python3 qemu-img qemu-system-x86_64; do
         case "$c" in
             setpriv) body='while [ $# -gt 0 ]; do case "$1" in -*) shift;; *) break;; esac; done; exec "$@"';;
-            python3) body='env > "'"$tmp"'/chain/python3.env"; exec sleep 1000';;
+            python3) body='env > "'"$tmp"'/chain/python3.env"; printf "%s\n" "$@" > "'"$tmp"'/chain/python3.args"; exec sleep 1000';;
             qemu-img) body='env > "'"$tmp"'/chain/qemu-img.env"; : > disk.qcow2';;
             *) body='env > "'"$tmp"'/chain/qemu.env"; printf "%s\\n" "$@" > "'"$tmp"'/chain/qemu.args"; exec sleep 1000';;
         esac
@@ -3193,6 +3214,39 @@ EOS
     echo "ci-jobvm: self-test: a shell's VM has its console on the terminal (-serial mon:stdio) and a second serial line for its shell's end, nothing else; every other VM keeps serial.log and a monitor socket"
     echo "ci-jobvm: self-test: a job VM's QEMU has a second serial port writing to the file on disk, by name ($DIAG_PORT); a VM that is not a job VM has none"
     echo "ci-jobvm: self-test: the launch chains pass an explicit environment and no credential — the proxy [$(names "$tmp/chain/python3.env")], QEMU [$(names "$tmp/chain/qemu.env")]"
+    # The proxy enforces the list in force: the installed default, or — when
+    # a run made one — that run's copy with its additions. (Found 2026-12-27:
+    # the proxy was handed the default whatever the run had prepared, and a
+    # run's additions never reached a VM.) Run here as the tool runs it,
+    # behind the stand-ins, with LIB on a directory of this test's own.
+    proxy_list() { sed -n '/^--allow$/{n;p;}' "$tmp/chain/python3.args"; }
+    [ "$(proxy_list)" = "$HERE/ci-jobvm-allow.list" ] \
+        || die "self-test: without a run's list the proxy is not handed the installed default (got: $(proxy_list))"
+    mkdir -p "$tmp/lib" "$tmp/lists"
+    cp "$HERE/ci-jobvm-egress.py" "$HERE/ci-jobvm-allow.list" "$tmp/lib/"
+    { cat "$HERE/ci-jobvm-allow.list"; printf '%s\n' 'self-test-added.example'; } > "$tmp/lists/added.list"
+    printf '%s\n' 'self-test-only.example' > "$tmp/lists/short.list"
+    rc=0; out=$( LIB=$tmp/lib CI_JOBVM_ALLOWLIST=$tmp/lists/added.list prepare_allowlist 2>&1 ) || rc=$?
+    { [ "$rc" = 0 ] && printf '%s\n' "$out" | grep -qF "egress allowlist for this factory run: $tmp/lists/added.list — " \
+        && printf '%s\n' "$out" | grep -q '; added: self-test-added.example *$'; } \
+        || die "self-test: a list that adds to the default is not prepared, saying what it added (rc=$rc: $(printf '%s' "$out" | sed -n '1p' | cut -c1-200))"
+    grep -qx 'self-test-added.example' "$tmp/lib/ci-jobvm-allow.list.run" || die "self-test: the run's list does not hold the run's addition"
+    { cat "$HERE/ci-jobvm-allow.list"; printf '%s\n' 'self-test-added.example'; } | cmp -s - "$tmp/lib/ci-jobvm-allow.list.run" || die "self-test: the run's list is not the given one, as it was"
+    [ "$(stat -c %a "$tmp/lib/ci-jobvm-allow.list.run")" = 644 ] || die "self-test: the run's list is not one the unprivileged proxy can read (mode $(stat -c %a "$tmp/lib/ci-jobvm-allow.list.run"))"
+    ! grep -qx 'self-test-added.example' "$tmp/lib/ci-jobvm-allow.list" || die "self-test: the run's addition went into the installed default"
+    ( PATH="$stub:$PATH" LIB=$tmp/lib VM_PATH="$stub:$VM_PATH" ALLOWLIST=$tmp/lib/ci-jobvm-allow.list.run
+      start_proxy 3128 "$tmp/chain/egress.log"; p=$PROXY_PID; sleep 0.3; kill "$p" 2>/dev/null; wait "$p" 2>/dev/null || true )
+    [ "$(proxy_list)" = "$tmp/lib/ci-jobvm-allow.list.run" ] \
+        || die "self-test: a run made its own list, and the proxy is handed another (got: $(proxy_list))"
+    ( PATH="$stub:$PATH" LIB=$tmp/lib VM_PATH="$stub:$VM_PATH" ALLOWLIST=$tmp/lib/ci-jobvm-allow.list
+      start_proxy 3128 "$tmp/chain/egress.log"; p=$PROXY_PID; sleep 0.3; kill "$p" 2>/dev/null; wait "$p" 2>/dev/null || true )
+    [ "$(proxy_list)" = "$tmp/lib/ci-jobvm-allow.list" ] \
+        || die "self-test: without a run's list the proxy is handed another list than the default (got: $(proxy_list))"
+    rm -f "$tmp/lib/ci-jobvm-allow.list.run"
+    rc=0; out=$( LIB=$tmp/lib CI_JOBVM_ALLOWLIST=$tmp/lists/short.list prepare_allowlist 2>&1 ) || rc=$?
+    { [ "$rc" != 0 ] && case "$out" in *'may add to the default list, not remove from it; missing: '*'github.com'*) true;; *) false;; esac && [ ! -e "$tmp/lib/ci-jobvm-allow.list.run" ]; } \
+        || die "self-test: a list without every default entry is not refused, saying which is missing (rc=$rc: $(printf '%s' "$out" | sed -n '1p' | cut -c1-200))"
+    echo "ci-jobvm: self-test: the proxy is handed the list in force — the installed default, or a run's own copy with its additions; a list that drops a default entry is refused"
     # The command itself. A namespace that does not exist: should the refusal
     # ever be gone, nothing can start (no tunnel, no VM) — the check fails.
     rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" run --repo Amperstrand/x --session-label 'ci-ABC' 2>&1 >/dev/null) || rc=$?
@@ -4369,12 +4423,24 @@ cargo_tool_ok() {
 load_profile() {
     # $1 = profile file. Sources it and checks every value: declared and well
     # formed, or empty. A token that reaches a guest script is a plain token.
-    local p=$1 f t
+    local p=$1 f t first
     # Nothing of a profile loaded before may survive into this one.
     unset PROFILE_NAME PROFILE_LAYER PROFILE_FEATURES PROFILE_PACKAGES PROFILE_RUST_TOOLCHAIN \
         PROFILE_RUST_COMPONENTS PROFILE_RUST_TARGETS PROFILE_RUST_EXTRA_TOOLCHAINS PROFILE_CARGO_INSTALL \
         PROFILE_PROJECT_URL PROFILE_PROJECT_REF PROFILE_RUNNER_VERSION PROFILE_RUNNER_SHA256 \
         RUST_TOOLCHAIN_SOURCE RUST_TOOLCHAIN_BLOB RUST_TOOLCHAIN_VERSION
+    # A profile declares itself first — its first line that says anything
+    # is PROFILE_NAME — and a file that does not is refused before any of
+    # its lines runs. --self-test takes every file of the profiles'
+    # directory in turn, and whatever a file does when it is loaded runs on
+    # the host: a list of steps left there is not a profile, and must not
+    # get as far as its first one.
+    [ -r "$p" ] || die "no profile at $p"
+    first=$(grep -vE '^[[:space:]]*(#|$)' "$p" | head -n 1 || true)
+    case "$first" in
+        PROFILE_NAME=*) ;;
+        *) die "not a profile: $p does not begin with PROFILE_NAME" ;;
+    esac
     # shellcheck source=/dev/null
     . "$p"
     PROFILE_FILE=$p
