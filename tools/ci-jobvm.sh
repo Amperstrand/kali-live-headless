@@ -303,12 +303,19 @@ EXIT_IP=${CI_JOBVM_EXIT_IP:-}               # the hub's public address; net-pin 
 EXIT_IP_FILE=/etc/ci-jobvm/exit-ip
 WG_DNS=${CI_JOBVM_DNS:-9.9.9.9 149.112.112.112}
 GOLDEN=${CI_JOBVM_IMAGE:-$STORE/golden.qcow2}
-BASE_IMAGE=$STORE/base/debian-13-genericcloud-amd64.qcow2
-BASE_NAME=debian-13-genericcloud-amd64.qcow2
-BASE_DIR_URL=https://cloud.debian.org/images/cloud/trixie/latest
-# Pinned 2026-12-05 from $BASE_DIR_URL/SHA512SUMS (fetched over TLS; the
-# directory publishes no detached signature). The base is what every golden
-# image is built from, so a different file must never be accepted silently.
+BASE_IMAGE=$STORE/base/debian-13-genericcloud-amd64.qcow2   # what it is called here
+BASE_NAME=debian-13-genericcloud-amd64-20261130-2678.qcow2  # what it is called there
+# The DATED build the pin below names — never `latest`: that symlink moves
+# with every Debian point release, and on 2026-12-08 it moved to
+# 20261208-2686, so `image base` refused the download on a fresh machine
+# (2026-12-27, the HP TG01). The dated file was fetched from this directory
+# and verified byte for byte against the unchanged pin; nothing in the pin
+# moved, only the URL now names what it always meant. To bump the base is a
+# deliberate act: change the directory, the name AND the pin together.
+BASE_DIR_URL=https://cloud.debian.org/images/cloud/trixie/20261130-2678
+# Pinned 2026-12-05 from the trixie directory's SHA512SUMS (fetched over TLS;
+# the directory publishes no detached signature). The base is what every
+# golden image is built from, so a different file must never be accepted silently.
 BASE_SHA512=f5bb8e84eb2b99de53f38b2cfaad68364bdcebace3007235c367678f03b628d18b09fc20ee214c25c85a6f3e6eb4cdb68fce9978337e8939ca1f35d76ecf8407
 PROFILE=
 PROFILE_FILE=
