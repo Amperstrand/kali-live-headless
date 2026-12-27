@@ -66,9 +66,12 @@
 #
 # The queue (--all-prs): every open pull request, newest first, one after
 # the other, one VM at a time; the state is checkpointed after each
-# (queue.tsv), so a stop loses nothing and the next call resumes at the next.
-# A pull request whose run was held is recorded as held — not retried, and
-# never posted; it waits in $ROOT/HELD.tsv for review.
+# (queue.tsv). A stop loses nothing: the pull request in flight keeps its
+# `running` row and the next call takes it again. A pull request whose run
+# was held is recorded as held — not retried, and never posted; it waits in
+# $ROOT/HELD.tsv for review. One the queue itself dies on (it will not
+# resolve, its sha will not fetch) is held the same way, with the reason —
+# not taken again, to die again, at the top of every later list.
 #
 # Jobs: --jobs 'name=command' (repeatable) or a file of `name<TAB>command`
 # lines; without either, the repository's own (jobs_builtin): for
@@ -95,7 +98,7 @@
 set -euo pipefail
 
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-die() { printf 'ci-manual: %s\n' "$*" >&2; exit 1; }
+die() { printf 'ci-manual: %s\n' "$*" >&2; DIE_WHY=$*; exit 1; }
 log() { printf 'ci-manual: [%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 usage() { sed -n '2,/^# Exit codes/p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 usage_die() { printf 'ci-manual: %s\n\n' "$*" >&2; usage; }
@@ -860,6 +863,36 @@ post_report() {
 
 queue_file() { printf '%s/%s/queue.tsv' "$ROOT" "${REPO//\//-}"; }
 
+queue_on_exit() {
+    # The queue's exit path. A run the tool itself could not finish — it
+    # died on that pull request: one that will not resolve, a sha that will
+    # not fetch — is recorded HELD with its reason, in HELD.tsv and in the
+    # queue, exactly as a run that failed is: it waits for review and the
+    # queue does not run it again. Before, the queue's own exit left the row
+    # "running", so the next call — and every one after it — took the same
+    # pull request and died on it, and the older ones were never reached. A
+    # queue that is STOPPED (a signal) leaves the row running: the next call
+    # takes that pull request again, as before. $1 = the exit status when
+    # the EXIT trap does not supply it (the self-test).
+    local rc=${1:-$?} qn qsha qdraft
+    trap - EXIT
+    [ -n "${Q_INFLIGHT:-}" ] || return 0
+    IFS=$'\t' read -r qn qsha qdraft <<< "$Q_INFLIGHT"
+    if [ -n "${Q_SIGNALED:-}" ]; then
+        log "queue: stopped with PR #$qn in flight — its row stays running; the next call takes it again"
+        return 0
+    fi
+    # a run that died before it had a directory gets one to be reviewed in
+    [ -n "${RUN_DIR:-}" ] && [ -d "$RUN_DIR" ] || { RUN_DIR=$ROOT/${REPO//\//-}/held/$(date -u +%Y%m%dT%H%M%SZ)-pr$qn; mkdir -p "$RUN_DIR"; }
+    [ -n "${RESULTS:-}" ] && [ "$RESULTS" != /dev/null ] || RESULTS=$RUN_DIR/results.tsv
+    [ -e "$RESULTS" ] || : > "$RESULTS"
+    VERDICT=held; HELD_WHY="the run did not finish: ${DIE_WHY:-the queue exited with status $rc on it}"
+    hold_run "$qn"
+    printf '%s\t%s\t%s\theld\theld\t%s\n' "$qn" "$qsha" "$qdraft" "$RUN_DIR" >> "$(queue_file)"
+    log "queue: PR #$qn held — $RUN_DIR (the queue will not run it again; it waits in $HELD_TSV)"
+    return 0
+}
+
 queue_run() {
     # Every open pull request, newest first, one after the other; the state
     # after each in queue.tsv, under a lock so two queues never overlap.
@@ -873,6 +906,12 @@ queue_run() {
     [ -s "$ROOT/${REPO//\//-}/prs.tsv" ] || { log "no open pull request in $REPO"; return 0; }
     [ -e "$q" ] || printf 'number\tsha\tdraft\tstate\tresult\trun\n' > "$q"
     local qn qsha qdraft qtitle state rcode
+    # the pull request whose run is in flight, and whether the queue is being
+    # stopped: for the exit path (queue_on_exit)
+    Q_INFLIGHT='' Q_SIGNALED='' DIE_WHY=''
+    trap queue_on_exit EXIT
+    trap 'Q_SIGNALED=1; exit 130' INT
+    trap 'Q_SIGNALED=1; exit 143' TERM
     while IFS=$'\036' read -r qn qsha qdraft _updated qtitle; do
         # a done row of that pull request decides, whatever running rows came
         # after it (a running row with no live queue is a stale one: a queue
@@ -883,6 +922,7 @@ queue_run() {
         case "$state" in done) continue ;; esac
         log "queue: PR #$qn ${qsha:0:7} — $qtitle"
         printf '%s\t%s\t%s\trunning\t-\t-\n' "$qn" "$qsha" "$qdraft" >> "$q"
+        Q_INFLIGHT=$qn$'\t'$qsha$'\t'$qdraft
         rcode=0
         PR=$qn; REF=''; KIND=${KIND_QUEUE:-}
         run_one || rcode=$?
@@ -908,8 +948,10 @@ queue_run() {
             printf '%s\t%s\t%s\theld\theld\t%s\n' "$qn" "$qsha" "$qdraft" "$RUN_DIR" >> "$q"
             log "queue: PR #$qn held — $RUN_DIR"
         fi
+        Q_INFLIGHT=''   # its row is written: nothing of it is in flight any more
     done < <(tsv_lines "$ROOT/${REPO//\//-}/prs.tsv")
     flock -u 9
+    trap - EXIT INT TERM
     queue_status
 }
 
@@ -1053,6 +1095,26 @@ PY
     printf 'not a tar at all\n' > "$aa/no.tgz"
     artifact_archive_ok "$aa/no.tgz" "$aa/keep" && die "self-test: something that is not a tar is accepted"
     echo "ci-manual: self-test: an artifact archive is extracted only when it is a tar of plain files and directories under .ci-out/ — a symlink, a hardlink, an entry outside, a climbing or absolute member, a non-tar are each refused saying why"
+    # The queue's exit path: a run the tool died on is held — HELD.tsv, a
+    # HELD.md to review, a held row — and the queue does not take that pull
+    # request again; a queue that is stopped leaves the row running.
+    local save_root=$ROOT save_repo=${REPO:-} save_held=$HELD_TSV d
+    ROOT=$tmp/q; REPO=owner/name; HELD_TSV=$ROOT/HELD.tsv
+    mkdir -p "$ROOT/owner-name"; printf 'number\tsha\tdraft\tstate\tresult\trun\n' > "$ROOT/owner-name/queue.tsv"
+    Q_INFLIGHT=$'7\tabc123\tfalse' Q_SIGNALED='' RUN_DIR='' RESULTS=/dev/null PR='' PR_SHA='' DIE_WHY='could not read pull request #7 of owner/name'
+    queue_on_exit 1 >"$tmp/q.out" 2>&1
+    [ "$(awk -F'\t' '$1 == 7 && $4 == "held"' "$ROOT/owner-name/queue.tsv" | wc -l)" = 1 ] || die "self-test: a run the tool died on is not recorded held in the queue ($(cat "$tmp/q.out"))"
+    awk -F'\t' '$3 == 7 && index($5, "could not read pull request #7") && $7 == "-"' "$HELD_TSV" | grep -q . || die "self-test: HELD.tsv has no line for the run the tool died on ($(cat "$HELD_TSV" 2>/dev/null))"
+    d=$(awk -F'\t' '$1 == 7 && $4 == "held" { print $6 }' "$ROOT/owner-name/queue.tsv")
+    [ -r "$d/HELD.md" ] && grep -q 'could not read pull request #7' "$d/HELD.md" || die "self-test: the held run has no HELD.md saying why ($d)"
+    Q_INFLIGHT=$'8\tdef456\tfalse' Q_SIGNALED=1 RUN_DIR='' RESULTS=/dev/null
+    queue_on_exit 143 >/dev/null 2>&1
+    [ "$(wc -l < "$ROOT/owner-name/queue.tsv")" = 2 ] || die "self-test: a queue that was stopped wrote a row for the pull request in flight"
+    Q_INFLIGHT='' Q_SIGNALED=''; queue_on_exit 1 >/dev/null 2>&1 || die "self-test: the exit path failed with nothing in flight"
+    [ "$(wc -l < "$ROOT/owner-name/queue.tsv")" = 2 ] || die "self-test: the exit path wrote a row with nothing in flight"
+    trap - EXIT; Q_INFLIGHT='' Q_SIGNALED='' DIE_WHY=''
+    ROOT=$save_root REPO=$save_repo HELD_TSV=$save_held
+    echo "ci-manual: self-test: a run the queue dies on is held with its reason in HELD.tsv, in HELD.md and in the queue, and is not run again; a stopped queue leaves the row running"
     # The verdict is asymmetric, and the poster has a kill switch: a pass
     # only on positive evidence — one missing piece holds the run — and
     # nothing is posted without the switch, whatever the verdict. A stand-in
