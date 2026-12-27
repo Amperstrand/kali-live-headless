@@ -9,11 +9,14 @@
 #                  [--kind K] [--jobs 'name=command']... [--jobs-file FILE]
 #                  [--time-limit S]
 #                  [--no-publish] [--dry-run]
+#                      --dry-run: the VM runs and a pass is published; the
+#                      comment is printed and nothing is posted
 #   tools/ci-manual.sh run --repo OWNER/NAME --all-prs       # the queue
 #   tools/ci-manual.sh republish --run DIR    # publish (again) what a run kept
 #   tools/ci-manual.sh render --run DIR       # the comment as it would be posted
 #   tools/ci-manual.sh post --repo OWNER/NAME --run DIR       # re-post a PASS
 #   tools/ci-manual.sh post-held --repo OWNER/NAME --run DIR  # post a reviewed held run
+#   tools/ci-manual.sh post-missing --repo OWNER/NAME  # the PASSes of the queue that have no comment yet
 #   tools/ci-manual.sh status --repo OWNER/NAME
 #   tools/ci-manual.sh prune [--repo OWNER/NAME]
 #   tools/ci-manual.sh --self-test
@@ -60,7 +63,8 @@
 #   6. reports on the pull request — a commit status on the head sha
 #      (context ci-hp/<repo>) and ONE comment from a fixed template — a PASS
 #      only, and only with posting armed (see "Posting is ASYMMETRIC" above);
-#      --dry-run prints it instead;
+#      --dry-run prints the comment instead and posts nothing (a pass is
+#      published all the same);
 #   7. keeps everything under $ROOT/<owner>-<name>/<sha>/<timestamp>/ until
 #      prune.
 #
@@ -255,7 +259,7 @@ image_profile_for() {
         has_word "$(manifest_kinds "$m")" "$2" || continue
         found=$(man_get "$m" profile); n=$((n + 1))
     done
-    [ "$n" -le 1 ] || die "$n layers of $1 serve the kind $2 — give one with --kind-profile"
+    [ "$n" -le 1 ] || die "$n layers of $1 serve the kind $2 and this tool cannot choose between them — give the jobs a kind only one of them serves, or remove a layer (its golden-<profile>.manifest in the store)"
     [ -n "$found" ] || found=$kp
     [ -r "$HERE/ci-jobvm-profiles/$found.sh" ] && [ -r "$STORE/golden-$found.qcow2" ] \
         || die "no image serves the kind $2 here (profile $found) — build it: ci-jobvm.sh image build --profile tools/ci-jobvm-profiles/$found.sh"
