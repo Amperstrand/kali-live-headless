@@ -6269,9 +6269,6 @@ fi
 if [ -n "$ARTIFACTS" ]; then
     [ "$cmd" = shell ] || { printf 'ci-jobvm: --artifacts is an option of shell, not of %s\n\n' "$cmd" >&2; usage; }
 fi
-# A repository outside tools/ci-jobvm-orgs.txt is refused here, whole — before
-# the namespace, a tunnel, a registration or a VM (owner's ruling 2026-12-27).
-if [ -n "$REPO_SLUG" ]; then org_allowed "$REPO_SLUG" || die "$(org_refusal "$REPO_SLUG")"; fi
 # --scratch-dir and --scratch-gb go together, and are for the commands that
 # boot a VM on a layer of the run's: run, dry-run, shell.
 if [ -n "$SCRATCH_DIR$SCRATCH_GB" ]; then
@@ -6285,6 +6282,10 @@ if [ "$cmd" = shell ]; then
 elif [ -n "$SHELL_DIR" ]; then
     printf 'ci-jobvm: --dir is an option of shell, not of %s\n\n' "$cmd" >&2; usage
 fi
+# A repository outside tools/ci-jobvm-orgs.txt is refused here, whole — before
+# the namespace, a tunnel, a registration or a VM (owner's ruling 2026-12-27).
+if [ -n "$REPO_SLUG" ]; then org_allowed "$REPO_SLUG" || die "$(org_refusal "$REPO_SLUG")"; fi
+
 # Everything that can carry job traffic runs inside the CI namespace, or not
 # at all. This re-executes the same command there; inside, need_tunnel proves
 # the egress address before any VM starts.
