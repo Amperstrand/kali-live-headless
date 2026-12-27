@@ -550,19 +550,38 @@ PY
     if [ ! -s "$RESULTS" ]; then VM_RC=125; FAIL_N=1; printf 'VM (no job ran)\t%s\t0\n' "${rc:-125}" > "$RESULTS"; fi
     # artifacts: bytes over the serial port, checked as a tar before anything is extracted
     out=$RUN_DIR/out
-    out=$RUN_DIR/out
     mkdir -p "$out"
     if [ -s "$artifacts" ]; then
-        if tar -tzf "$artifacts" > "$RUN_DIR/artifacts.list" 2>"$RUN_DIR/artifacts.err" \
-           && ! grep -qE '(^/|(^|/)\.\.(/|$))' "$RUN_DIR/artifacts.list" \
-           && ! grep -qvE '^\.ci-out/' "$RUN_DIR/artifacts.list"; then
+        if artifact_archive_ok "$artifacts" "$RUN_DIR"; then
             tar -xzf "$artifacts" -C "$out" || log "note: the artifact archive could not be extracted: $(head -1 "$RUN_DIR/artifacts.err")"
         else
-            log "note: what the VM handed out is not a tar of .ci-out/ — not extracted ($(head -1 "$RUN_DIR/artifacts.err"))"
+            log "note: what the VM handed out is not a tar of plain files under .ci-out/ ($(cat "$RUN_DIR/artifacts.why" 2>/dev/null)) — not extracted"
         fi
     fi
     log "jobs: $PASS_N passed, $FAIL_N failed (vm exit $rc); logs in $out/.ci-out/ci-manual/logs/; artifacts: $(cd "$out" 2>/dev/null && find .ci-out -type f ! -path '.ci-out/ci-manual/*' | wc -l) file(s)"
     return 0
+}
+
+artifact_archive_ok() {
+    # $1 = the archive the VM handed out, $2 = the run directory (the listing
+    # and the refusal are kept there). Status 0 when it may be extracted —
+    # as root, on the host: it reads as a tar, every entry lies under
+    # .ci-out/, no path is absolute or climbs with "..", and every entry is
+    # a regular file or a directory. A symlink or a hardlink member is a way
+    # out of the extraction root; a device or a fifo is none of a build's.
+    # The archive is written by code from a pull request — on a public
+    # repository, a stranger's.
+    local arc=$1 rdir=$2 why
+    if ! tar -tzf "$arc" > "$rdir/artifacts.list" 2>"$rdir/artifacts.err"; then
+        printf '%s\n' 'not a gzip'"'"'d tar' > "$rdir/artifacts.why"; return 1
+    fi
+    if grep -qE '(^/|(^|/)\.\.(/|$))' "$rdir/artifacts.list"; then why='an absolute path, or one that climbs with ..'
+    elif grep -qvE '^\.ci-out/' "$rdir/artifacts.list"; then why='an entry outside .ci-out/'
+    elif tar -tvzf "$arc" 2>>"$rdir/artifacts.err" | grep -qvE '^[-d]'; then why='an entry that is not a plain file or a directory: a link, a device or a fifo'
+    else return 0
+    fi
+    printf '%s\n' "$why" > "$rdir/artifacts.why"
+    return 1
 }
 
 default_kind() {
@@ -957,6 +976,35 @@ N
     [ "$(printf '%s\n' "$out" | sed -n '3,4p')" = "$(printf '%s\n' 'export CI_MANUAL_SHA SOURCE_DATE_EPOCH' 'run_job a b')" ] || die "self-test: the published script differs beyond the two addresses"
     [ "$(sed -n '1p' "$tmp/redact/vm-jobs.sh")" = 'CI_MANUAL_HOST_IP=192.0.2.10' ] || die "self-test: the run directory's script was changed"
     echo "ci-manual: self-test: the logs archive carries the job script with the host's own two probe addresses withheld, and nothing else changed"
+    # The artifact archive is extracted as root on the host: plain files and
+    # directories under .ci-out/ only. A link member is a way out of the
+    # extraction root; a member that climbs is made by hand (tar refuses to).
+    local aa=$tmp/artifacts; rm -rf "$aa"; mkdir -p "$aa/w/.ci-out/dir" "$aa/keep"
+    printf 'bin\n' > "$aa/w/.ci-out/bin"; printf 'x\n' > "$aa/w/.ci-out/dir/x"
+    ( cd "$aa/w" && tar -czf "$aa/plain.tgz" .ci-out  || die "self-test: could not make the fixture archive {name}.tgz" )
+    artifact_archive_ok "$aa/plain.tgz" "$aa/keep" || die "self-test: an archive of plain files and directories under .ci-out/ is refused ($(cat "$aa/keep/artifacts.why"))"
+    ln -s /etc/passwd "$aa/w/.ci-out/link"
+    ( cd "$aa/w" && tar -czf "$aa/link.tgz" .ci-out  || die "self-test: could not make the fixture archive {name}.tgz" ); rm -f "$aa/w/.ci-out/link"
+    artifact_archive_ok "$aa/link.tgz" "$aa/keep" && die "self-test: an archive holding a symlink is accepted"
+    grep -q 'not a plain file' "$aa/keep/artifacts.why" || die "self-test: a symlink is refused without saying it ($(cat "$aa/keep/artifacts.why"))"
+    ln "$aa/w/.ci-out/bin" "$aa/w/.ci-out/hard"
+    ( cd "$aa/w" && tar -czf "$aa/hard.tgz" .ci-out  || die "self-test: could not make the fixture archive {name}.tgz" ); rm -f "$aa/w/.ci-out/hard"
+    artifact_archive_ok "$aa/hard.tgz" "$aa/keep" && die "self-test: an archive holding a hardlink is accepted"
+    mkdir -p "$aa/w2/.ci-out"; printf 'x\n' > "$aa/w2/outside"
+    ( cd "$aa/w2" && tar -czf "$aa/outside.tgz" .ci-out outside  || die "self-test: could not make the fixture archive outside.tgz" )
+    artifact_archive_ok "$aa/outside.tgz" "$aa/keep" && die "self-test: an entry outside .ci-out/ is accepted"
+    python3 - "$aa/climb.tgz" "$aa/absolute.tgz" <<'PY'
+import io, sys, tarfile
+for path, name in ((sys.argv[1], '.ci-out/../../x'), (sys.argv[2], '/etc/x')):
+    t = tarfile.open(path, 'w:gz'); m = tarfile.TarInfo(name); m.size = 0
+    t.addfile(m, io.BytesIO(b'')); t.close()
+PY
+    artifact_archive_ok "$aa/climb.tgz" "$aa/keep" && die "self-test: a member that climbs with .. is accepted"
+    grep -q 'climbs' "$aa/keep/artifacts.why" || die "self-test: a climbing member is refused as something else ($(cat "$aa/keep/artifacts.why"))"
+    artifact_archive_ok "$aa/absolute.tgz" "$aa/keep" && die "self-test: an absolute member is accepted"
+    printf 'not a tar at all\n' > "$aa/no.tgz"
+    artifact_archive_ok "$aa/no.tgz" "$aa/keep" && die "self-test: something that is not a tar is accepted"
+    echo "ci-manual: self-test: an artifact archive is extracted only when it is a tar of plain files and directories under .ci-out/ — a symlink, a hardlink, an entry outside, a climbing or absolute member, a non-tar are each refused saying why"
     # The verdict is asymmetric, and the poster has a kill switch: a pass
     # only on positive evidence — one missing piece holds the run — and
     # nothing is posted without the switch, whatever the verdict. A stand-in
