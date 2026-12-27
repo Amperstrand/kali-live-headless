@@ -40,9 +40,9 @@
 #   tools/ci-jobvm.sh image info [--image IMAGE]
 #   tools/ci-jobvm.sh dry-run [--image IMAGE] [--smp N] [--mem MB] [--ram-limit-gb N]
 #   tools/ci-jobvm.sh run --repo OWNER/NAME [--session-label L] [--jobs N]
-#                      [--label L]... [--image IMAGE] [--smp N] [--mem MB]
-#                      [--disk-gb N] [--idle-timeout S] [--job-timeout S]
-#                      [--max-lifetime S] [--ram-limit-gb N]
+#                      [--label L]... [--standing-label L] [--image IMAGE]
+#                      [--smp N] [--mem MB] [--disk-gb N] [--idle-timeout S]
+#                      [--job-timeout S] [--max-lifetime S] [--ram-limit-gb N]
 #   tools/ci-jobvm.sh status --repo OWNER/NAME
 #   tools/ci-jobvm.sh clean [--repo OWNER/NAME]
 #   tools/ci-jobvm.sh shell --profile FILE [--dir CHECKOUT] [--smp N] [--mem MB]
@@ -160,6 +160,15 @@
 #   --label   extra runner label (repeatable). Jobs target ONE run: its
 #               session label is part of the address:
 #               runs-on: [self-hosted, Linux, X64, ci-jobvm, <session label>]
+#   --standing-label L   the machine's own runner label, so a job can ask for
+#               the machine by name — runs-on: [self-hosted, Linux, X64,
+#               ci-jobvm, hp-tg01] — while the session label still names one
+#               run. Every VM of the run registers with it right after the
+#               session label. [a-z0-9][a-z0-9-]{1,39}]: a lower-case letter
+#               or a digit first, 2–40 characters; never ci- and 8 hex digits
+#               (a session label's shape), never one of the five labels every
+#               VM carries. Refused before anything else happens. (run only.)
+#               This is what a watcher keys on (tools/ci-jobvm-watch.sh).
 #   --session-label L   the run's session label: ci- and 8 lower-case hex
 #               digits, anything else is refused. (run only.)
 #   --ram-limit-gb N   how much the layers of one run may hold, in whole
@@ -306,6 +315,7 @@ PACKAGES_SHA256=                # the installed package list of the image just b
 CACHE_COMMIT=                   # what the crates-cache clone of that build resolved to
 REPO_SLUG=
 EXTRA_LABELS=()
+STANDING_LABEL=               # --standing-label: the machine's own label, after the session label; empty on a hand-started run
 SESSION_LABEL=                # empty until `run` resolves it (given, or made)
 IMAGE=
 QEMU_PID=
@@ -1521,6 +1531,34 @@ session_label_ok() {
     return 1
 }
 
+standing_label_ok() {
+    # $1 = the value of --standing-label: the machine's own runner label, so a
+    # job can ask for the machine by name (runs-on: [..., hp-tg01]) while the
+    # session label still names one run. Lower-case letters, digits and "-",
+    # a letter or a digit first, 2–40 characters — and never a session
+    # label's shape (ci- and 8 hex digits names ONE run and must stay
+    # one-time), never one of the labels every job VM carries anyway.
+    # Character lists, not ranges: no locale can widen them. Prints the label,
+    # or with status 1 why the value is refused.
+    local why=
+    case "$1" in
+        '') why='it is empty' ;;
+        *[!abcdefghijklmnopqrstuvwxyz0123456789-]*) why='it has a character other than a lower-case letter, a digit or "-"' ;;
+        [!abcdefghijklmnopqrstuvwxyz0123456789]*) why='it does not start with a letter or a digit' ;;
+        ?) why='it has one character' ;;
+        ?????????????????????????????????????????*) why='it has more than 40 characters' ;;
+    esac
+    [ -z "$why" ] || { printf 'ci-jobvm: --standing-label must be a runner label of the machine — [a-z0-9][a-z0-9-]{1,39} — %s: %q\n' "$why" "$1"; return 1; }
+    case "$1" in
+        self-hosted|linux|x64|ci-jobvm) printf 'ci-jobvm: --standing-label is a label every job VM carries anyway: %q\n' "$1"; return 1 ;;
+    esac
+    if session_label_ok "$1"; then
+        printf 'ci-jobvm: --standing-label has the shape of a one-time session label (ci- and 8 hex digits), which names ONE run — a machine must not: %q\n' "$1"
+        return 1
+    fi
+    printf '%s\n' "$1"
+}
+
 new_session_label() { printf 'ci-%s\n' "$(python3 -c 'import secrets; print(secrets.token_hex(4))')"; }
 
 max_lifetime_ok() {
@@ -1557,10 +1595,20 @@ announce_session_label() {
 jit_request_body() {
     # $1 = runner name, $2 = the session label, then extra labels. Prints the
     # JSON body of the request for a one-time configuration: the VM registers
-    # with [self-hosted, Linux, X64, ci-jobvm, <session label>, extras]. The
-    # one place the label set is written, and a function of its own so the
-    # self-test can read exactly what leaves for GitHub.
+    # with [self-hosted, Linux, X64, ci-jobvm, <session label>, <standing
+    # label>, extras]. The standing label (the machine's own,
+    # --standing-label) is absent on a hand-started run; when given it sits
+    # right after the session label, so the session label stays the one-time
+    # part of the address and the machine's name the lasting part.
+    # The one place the label set is written, and a function of its own so the
+    # self-test can read exactly what leaves for GitHub. A standing label is
+    # validated here again — it was when parsed — so no run registers a
+    # malformed machine name whatever set the variable.
     session_label_ok "$2" || die "no session label, so no runner: a one-time configuration is requested with [self-hosted, Linux, X64, ci-jobvm, <session label>]"
+    if [ -n "${STANDING_LABEL:-}" ]; then
+        standing_label_ok "$STANDING_LABEL" >/dev/null || die "not a standing label: $(printf '%q' "$STANDING_LABEL") — lower-case letters, digits and \"-\", a letter or digit first, 2–40 characters, never a session label's shape"
+        set -- "$1" "$2" "$STANDING_LABEL" "${@:3}"
+    fi
     python3 - "$LABEL" "$@" <<'PY'
 import json, sys
 lane, name, session, *extra = sys.argv[1:]
@@ -1849,7 +1897,8 @@ cmd_run() {
     sleep 0.5
     kill -0 "$PROXY_PID" 2>/dev/null || die "the egress proxy did not start"
     local labels="$LABEL, $SESSION_LABEL"
-    [ ${#EXTRA_LABELS[@]} -gt 0 ] && labels="$LABEL, $SESSION_LABEL, ${EXTRA_LABELS[*]}"
+    [ -n "$STANDING_LABEL" ] && labels="$labels, $STANDING_LABEL"
+    [ ${#EXTRA_LABELS[@]} -gt 0 ] && labels="$labels, ${EXTRA_LABELS[*]}"
     FACTORY_STARTED=$(date +%s)
     log "factory: up to $JOBS job(s) for $REPO_SLUG on [self-hosted, Linux, X64, $labels]; egress allowlist $ALLOWLIST; stops by itself after ${MAX_LIFETIME} s (--max-lifetime)"
     while [ "$done" -lt "$JOBS" ]; do
@@ -2937,6 +2986,36 @@ VLOG
     python3 -c 'import json,sys; b = json.load(open(sys.argv[1])); assert b["labels"] == ["self-hosted", "Linux", "X64", "ci-jobvm", "ci-0badf00d"], b' "$tmp/gh.body" \
         || die "self-test: without extra labels the body is not exactly the five labels"
     [ -z "$(cat "$tmp/gh.token")" ] || die "self-test: without a registration credential gh is still handed one"
+    # A standing label: the machine's own, right after the session label and
+    # before the extras. Refused unless it is [a-z0-9][a-z0-9-]{1,39}; never a
+    # session label's shape (that names one run), never one of the labels
+    # every VM carries anyway.
+    forty=$(printf 'a%.0s' $(seq 40)); fortyone="${forty}a"
+    for bad in '' -hp HP hp_tg01 hp.tg01 'hp tg01' h ci-0badf00d ci-jobvm self-hosted linux x64 "$fortyone" 'hp-tg01-'"$forty"; do
+        ( standing_label_ok "$bad" ) >/dev/null 2>&1 && die "self-test: accepted as a standing label: $(printf '%q' "$bad")"
+    done
+    for good in hp-tg01 hp-tg01-01 tg01 hp2 a1 a-1 0a "$forty"; do
+        [ "$(standing_label_ok "$good")" = "$good" ] || die "self-test: refused as a standing label: $good"
+    done
+    ( standing_label_ok HP ) >"$tmp/standing.err" && die "self-test: an upper-case standing label was accepted"
+    grep -q 'lower-case letter' "$tmp/standing.err" || die "self-test: a refused standing label does not say what a standing label is (got: $(cat "$tmp/standing.err"))"
+    echo "ci-jobvm: self-test: a standing label is [a-z0-9][a-z0-9-]{1,39} — never a session label's shape, never one of the labels every VM carries"
+    ( STANDING_LABEL=hp-tg01 jit_request_body ci-jobvm-t ci-0badf00d hw-x ) > "$tmp/jit.json"
+    python3 -c 'import json,sys; b = json.load(open(sys.argv[1])); assert b["labels"] == ["self-hosted", "Linux", "X64", "ci-jobvm", "ci-0badf00d", "hp-tg01", "hw-x"], b' "$tmp/jit.json" \
+        || die "self-test: a standing label does not sit right after the session label, before the extras"
+    ( STANDING_LABEL=hp-tg01 jit_request_body ci-jobvm-t ci-0badf00d ) > "$tmp/jit.json"
+    python3 -c 'import json,sys; b = json.load(open(sys.argv[1])); assert b["labels"] == ["self-hosted", "Linux", "X64", "ci-jobvm", "ci-0badf00d", "hp-tg01"], b' "$tmp/jit.json" \
+        || die "self-test: the standing label is not carried when there are no extras"
+    ( STANDING_LABEL=HP-TG01 jit_request_body ci-jobvm-t ci-0badf00d ) >/dev/null 2>&1 && die "self-test: a malformed standing label set behind the parser's back reached a registration"
+    ( STANDING_LABEL=ci-0badf00d jit_request_body ci-jobvm-t ci-0badf00d ) >/dev/null 2>&1 && die "self-test: a standing label shaped like a session label reached a registration"
+    ( STANDING_LABEL='' jit_request_body ci-jobvm-t ci-0badf00d ) > "$tmp/jit.json"
+    python3 -c 'import json,sys; b = json.load(open(sys.argv[1])); assert b["labels"] == ["self-hosted", "Linux", "X64", "ci-jobvm", "ci-0badf00d"], b' "$tmp/jit.json" \
+        || die "self-test: without a standing label the body is not exactly the five labels"
+    : > "$tmp/gh.body"
+    ( STANDING_LABEL=hp-tg01; EXTRA_LABELS=(); PATH="$stub:$PATH" GH_TOKEN='' REG_TOKEN='' mint_jit Amperstrand/x ci-jobvm-t ci-0badf00d ) >/dev/null
+    python3 -c 'import json,sys; b = json.load(open(sys.argv[1])); assert b["labels"] == ["self-hosted", "Linux", "X64", "ci-jobvm", "ci-0badf00d", "hp-tg01"], b' "$tmp/gh.body" \
+        || die "self-test: the body mint_jit sends does not carry the standing label after the session label"
+    echo "ci-jobvm: self-test: a run with a standing label registers every VM as [self-hosted, Linux, X64, ci-jobvm, <session label>, <standing label>] — and nothing malformed or session-shaped reaches a registration"
     # ... and this shell's environment is left as it was: the credential is
     # given per call, never put into the environment of the shell itself.
     ( EXTRA_LABELS=(); before=${GH_TOKEN-<unset>}; REG_TOKEN=self-test-no-token
@@ -5341,6 +5420,13 @@ while [ $# -gt 0 ]; do
             JOBS=$(jobs_ok "$2") || { printf '%s\n\n' "$JOBS" >&2; usage; }
             shift 2 ;;
         --label) EXTRA_LABELS+=("${2:?}"); shift 2 ;;
+        --standing-label)
+            # The machine's own label. Refused here, whole, before the command
+            # does anything at all — a malformed name must never reach a log
+            # line or a registration.
+            [ $# -ge 2 ] || usage
+            STANDING_LABEL=$(standing_label_ok "$2") || { printf '%s\n\n' "$STANDING_LABEL" >&2; usage; }
+            shift 2 ;;
         --image) IMAGE=${2:?}; shift 2 ;;
         --smp) SMP=${2:?}; shift 2 ;;
         --mem) MEM=${2:?}; shift 2 ;;
@@ -5378,6 +5464,10 @@ done
 if [ -n "$SESSION_LABEL" ]; then
     [ "$cmd" = run ] || { printf 'ci-jobvm: --session-label is an option of run, not of %s\n\n' "$cmd" >&2; usage; }
     session_label_ok "$SESSION_LABEL" || { printf 'ci-jobvm: not a session label: %q — ci- plus 8 lower-case hex digits, e.g. ci-0badf00d\n\n' "$SESSION_LABEL" >&2; usage; }
+fi
+# A standing label names a machine, and only a run registers one.
+if [ -n "$STANDING_LABEL" ]; then
+    [ "$cmd" = run ] || { printf 'ci-jobvm: --standing-label is an option of run, not of %s\n\n' "$cmd" >&2; usage; }
 fi
 # Only a run whose layers are on a mount takes a limit: `shell` and `image
 # build` keep theirs on disk.
