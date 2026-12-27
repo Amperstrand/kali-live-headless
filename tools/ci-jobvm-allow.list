@@ -29,4 +29,21 @@ rustup.rs
 static.rust-lang.org
 crates.io
 
+# Go (2026-12-27, for OpenTollGate/tollgate-module-basic-go on the HP):
+# the module proxy and the checksum database. Every `go build` / `go test`
+# step downloads the module graph through them — test.yml go-test and
+# main-test, count-soak.yml, build-package.yml compile-binaries, repro-check
+# binaries — and Go's GOTOOLCHAIN=auto fetches a newer toolchain through the
+# proxy too. Measured in the image build and a local-mode `go test` on the HP:
+# every module fetch was to these two.
+proxy.golang.org
+sum.golang.org
+# The Go toolchain tarball. The repository's own manifest names
+# https://go.dev/dl/go<version>.linux-amd64.tar.gz (packaging/build-inputs.json),
+# which answers with a redirect to dl.google.com/go/…; downloaded by
+# repro-check.yml "Install pinned Go from manifest" and by the image build's
+# go feature. Ports 80 and 443 only, like every entry here.
+go.dev
+dl.google.com
+
 # JavaScript/Python/ESP hosts are NOT listed by default: add them per project.

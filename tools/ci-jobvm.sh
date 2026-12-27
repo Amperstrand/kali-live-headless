@@ -39,14 +39,17 @@
 #   tools/ci-jobvm.sh image verify [--image IMAGE] [--ram-limit-gb N]
 #   tools/ci-jobvm.sh image info [--image IMAGE]
 #   tools/ci-jobvm.sh dry-run [--image IMAGE] [--smp N] [--mem MB] [--ram-limit-gb N]
+#                      [--scratch-dir DIR --scratch-gb N]
 #   tools/ci-jobvm.sh run --repo OWNER/NAME [--session-label L] [--jobs N]
 #                      [--label L]... [--standing-label L] [--image IMAGE]
 #                      [--smp N] [--mem MB] [--disk-gb N] [--idle-timeout S]
 #                      [--job-timeout S] [--max-lifetime S] [--ram-limit-gb N]
+#                      [--scratch-dir DIR --scratch-gb N]
 #   tools/ci-jobvm.sh status --repo OWNER/NAME
 #   tools/ci-jobvm.sh clean [--repo OWNER/NAME]
 #   tools/ci-jobvm.sh shell --profile FILE [--dir CHECKOUT] [--smp N] [--mem MB]
-#                       [--max-lifetime S] [-- COMMAND…]
+#                       [--max-lifetime S] [--scratch-dir DIR --scratch-gb N]
+#                       [-- COMMAND…]
 #   tools/ci-jobvm.sh fuzz [SECONDS] [--seed N] [--min-cases N]
 #   tools/ci-jobvm.sh --self-test
 #
@@ -190,6 +193,22 @@
 #               Where the layers live and the limit are printed at start.
 #               `shell` and `image build` keep their layers on disk and take
 #               no limit.
+#   --scratch-dir DIR, --scratch-gb N   the job VMs' copy-on-write layers
+#               on a disk instead of the run's RAM mount: a sparse file of
+#               N GiB (a whole number, at least 1) under DIR, ext4 on a loop
+#               device, mounted for the run and deleted at its end. For jobs
+#               that build large things — Docker images, SDKs — that the RAM
+#               mount's cap cannot hold. The cap is the filesystem's size: a
+#               job that fills it gets an I/O error, never a full host disk;
+#               DIR must have the cap free and 2 GiB to spare, or the run
+#               refuses to start. ONLY the layers go there — what a job
+#               writes, which is data; the seed (the one-time configuration)
+#               and the logs stay on the RAM mount, noswap. The profile's
+#               measured need (ci-jobvm-need.tsv) is held against N, not
+#               against --ram-limit-gb. Raise --disk-gb with it: the VM's own
+#               disk stays 24 GB by default, whatever the cap allows. (run,
+#               dry-run, shell.) Without a scratch, local mode keeps its layer
+#               on disk, uncapped, as before.
 #   --max-lifetime S   how long the factory may run: a whole number of
 #               seconds, at least 60 (default 14400 = 4 hours). Once it has
 #               elapsed no new VM is started and no one-time configuration is
@@ -329,6 +348,12 @@ SHELL_CMD=()              # `shell`: the command after `--` — none: a shell on
 SHELL_LIFETIME=3600       # `shell`: how long the VM may live unless --max-lifetime says (seconds)
 LIFETIME_GIVEN=           # set when --max-lifetime was given (run and shell have different defaults)
 SHELL_RUNS=$STORE/run     # `shell`: where a local-mode VM's layer lives — on the disk, not in tmpfs
+SCRATCH_DIR=${CI_JOBVM_SCRATCH_DIR:-}   # --scratch-dir: where a run's job VMs keep their copy-on-write layers — on a disk, capped by --scratch-gb; empty: on the run's RAM mount, as ever
+SCRATCH_GB=               # --scratch-gb: the cap of layer space on the scratch, in whole GiB
+SCRATCH_MOUNT=            # this run's scratch mount (scratch_mount): empty until it is made, and again once it is gone
+SCRATCH_IMG=              # the sparse file the scratch mount is a loop of; deleted with the mount
+SCRATCH_PEAK_MB=0         # the most this run's scratch held while a VM ran, as the host saw it (MiB)
+SCRATCH_PEAK_SAID=        # set once the run's line about that most was printed
 SHELL_TARBALL=checkout.tar
 SHELL_TARBALL_MAX=2147483647     # bytes: a file over 2 GiB does not go onto the ISO 9660 seed disc whole (genisoimage's own account) # `shell`: the checkout, as one file on the seed disc
 BOOT_TIMEOUT=120          # `shell`: a VM that has not reached its start-up script by then is ended
@@ -483,12 +508,148 @@ mount_noswap() {
 ram_peak_line() {
     # The one line a run that had a factory ends with about its layer mount:
     # the most it held, as the host saw it. Printed once — at the end of the
-    # factory, or on its exit path (cleanup) when it did not get there.
-    [ -z "${RAM_PEAK_SAID:-}" ] || return 0
-    [ -n "${RAM_MOUNT:-}" ] || return 0
-    ram_peak_sample
-    RAM_PEAK_SAID=1
-    log "layer mount: at its most $RAM_PEAK_MB MiB of the $RAM_LIMIT_MB MiB limit ($RAM_LIMIT_WHY), as the host saw it"
+    # factory, or on its exit path (cleanup) when it did not get there. The
+    # scratch gets its own line, when the run has one (scratch_peak_line).
+    if [ -z "${RAM_PEAK_SAID:-}" ] && [ -n "${RAM_MOUNT:-}" ]; then
+        ram_peak_sample
+        RAM_PEAK_SAID=1
+        log "layer mount: at its most $RAM_PEAK_MB MiB of the $RAM_LIMIT_MB MiB limit ($RAM_LIMIT_WHY), as the host saw it"
+    fi
+    scratch_peak_line
+    return 0
+}
+
+# --- the scratch of a run: a disk-backed, capped place for the layers ---------
+
+layer_limit_mb() {
+    # The cap of the place a VM's layer of this run lives on: the scratch's,
+    # when the run has one; else the RAM mount's.
+    if [ -n "${SCRATCH_MOUNT:-}" ]; then printf '%s\n' "$((SCRATCH_GB * 1024))"; else printf '%s\n' "${RAM_LIMIT_MB:-0}"; fi
+}
+
+layer_disk_path() {
+    # $1 = a VM's job directory. The path of its copy-on-write layer as the
+    # host names it: in the directory (the RAM mount, or local mode's disk)
+    # — or, with a scratch, in a directory of the VM's own on the scratch.
+    if [ -n "${SCRATCH_MOUNT:-}" ]; then printf '%s/%s/disk.qcow2\n' "$SCRATCH_MOUNT" "$(basename "$1")"; else printf '%s/disk.qcow2\n' "$1"; fi
+}
+
+scratch_gb_ok() {
+    # $1 = the value of --scratch-gb. A whole number of GiB, at least 1, and
+    # nothing else — as --ram-limit-gb. Prints it in plain decimal, or with
+    # status 1 why the value is refused.
+    local why=
+    case "$1" in
+        '') why='it is empty' ;;
+        *[!0-9]*) why='it is not a whole number' ;;
+        ???????*) why='it has more than six digits' ;;
+    esac
+    [ -z "$why" ] || { printf 'ci-jobvm: --scratch-gb must be a whole number of GiB, at least 1 — %s: %q\n' "$why" "$1"; return 1; }
+    [ "$((10#$1))" -ge 1 ] || { printf 'ci-jobvm: --scratch-gb must be at least 1 — not %q\n' "$1"; return 1; }
+    printf '%s\n' "$((10#$1))"
+}
+
+scratch_mount() {
+    # $1 = this run's name (its RAM mount's, where it has one; it ends in the
+    # maker's pid, so `clean` can tell a live run from a dead one's leftover).
+    # With --scratch-dir and --scratch-gb: a sparse file of SCRATCH_GB GiB
+    # under the directory, ext4 on a loop device, mounted at <dir>/<name> —
+    # the VM user's, mode 700 — and SCRATCH_MOUNT set to it. Only the job
+    # VMs' copy-on-write layers go there: what a job writes, which is data
+    # and never a secret. The seed (the one-time configuration) and the
+    # logs stay on the RAM mount. The cap is a filesystem's size: a job that
+    # fills it gets an I/O error from its disk, as on the RAM mount — never
+    # a full host disk. Without --scratch-dir: nothing is made.
+    local name=$1 img mnt fs avail
+    [ -n "${SCRATCH_DIR:-}" ] || return 0
+    [ -n "${SCRATCH_GB:-}" ] || die "--scratch-dir needs --scratch-gb — the cap of layer space on it, in whole GiB"
+    [ -z "${SCRATCH_MOUNT:-}" ] || die "internal: this run's scratch mount is already made ($SCRATCH_MOUNT)"
+    case "$name" in ''|*[!A-Za-z0-9._-]*) die "internal: not a name for a scratch mount: $name" ;; esac
+    need_cmds truncate mkfs.ext4 losetup
+    [ -d "$SCRATCH_DIR" ] || die "--scratch-dir is not a directory: $SCRATCH_DIR"
+    [ -e /dev/loop-control ] || [ -e /dev/loop0 ] || die "no loop device on this host (/dev/loop-control): load the loop module on the host — the scratch is an ext4 on a loop device"
+    install -d -m 755 "$SCRATCH_DIR"
+    fs=$(findmnt -n -o FSTYPE -T "$SCRATCH_DIR" 2>/dev/null)
+    case "${fs:-}" in tmpfs|devtmpfs|proc|sysfs|overlay|ramfs) die "--scratch-dir is on a ${fs:-filesystem of no kind this tool knows} — the scratch must be on a disk: $SCRATCH_DIR" ;; esac
+    # The cap must fit the disk with room to spare: a sparse file only takes
+    # what is written, but a run whose cap is over the free space would fill
+    # the disk itself — everyone's — before its own cap says stop.
+    avail=$(df -BM --output=avail "$SCRATCH_DIR" | awk 'NR==2{gsub(/M/,""); print $1}')
+    [ "${avail:-0}" -ge "$((SCRATCH_GB * 1024 + 2048))" ] \
+        || die "only ${avail:-?} MiB free on $SCRATCH_DIR: a scratch of $SCRATCH_GB GiB wants that much and 2 GiB to spare — a run must hit its own cap, never a full disk"
+    img=$SCRATCH_DIR/$name.img
+    mnt=$SCRATCH_DIR/$name
+    [ ! -e "$img" ] && [ ! -e "$mnt" ] || die "$img or $mnt is already there — a run still going, or one that was killed (tools/ci-jobvm.sh status, then clean)"
+    truncate -s "${SCRATCH_GB}G" "$img" || die "could not make the scratch file $img"
+    chattr +C "$img" 2>/dev/null || true      # btrfs: no copy-on-write for an image file; elsewhere nothing, ignored
+    if ! mkfs.ext4 -q -F -O ^has_journal -m 0 "$img"; then
+        rm -f "$img"
+        die "could not make an ext4 filesystem on $img"
+    fi
+    mkdir "$mnt" || { rm -f "$img"; die "could not make the mount point $mnt"; }
+    if ! mount -o loop "$img" "$mnt"; then
+        rmdir "$mnt" 2>/dev/null || true
+        rm -f "$img"
+        die "could not mount $img at $mnt on a loop device — not starting without the scratch"
+    fi
+    chown "$VM_USER:$VM_USER" "$mnt" && chmod 700 "$mnt"
+    SCRATCH_MOUNT=$mnt SCRATCH_IMG=$img
+    log "scratch of this run: $SCRATCH_MOUNT — at most $SCRATCH_GB GiB on $SCRATCH_DIR ($fs), an ext4 on the sparse file $(basename "$img") over a loop device; only the job VMs' layers go there; unmounted and the file deleted when this run ends"
+}
+
+scratch_unmount() {
+    # Takes this run's scratch away — unmounted, its loop device freed with
+    # the unmount, the sparse file deleted (what a job wrote is gone with
+    # it) — and removes the mount point. On every way out (cleanup); never a
+    # failure here: a scratch that will not go is said, with what is left.
+    [ -n "${SCRATCH_MOUNT:-}" ] || return 0
+    local m=$SCRATCH_MOUNT img=${SCRATCH_IMG:-} loop
+    SCRATCH_MOUNT='' SCRATCH_IMG=''
+    [ -d "$m" ] || return 0
+    if [ "$(findmnt -n -o TARGET -T "$m" 2>/dev/null)" = "$(readlink -f "$m")" ]; then
+        loop=$(findmnt -n -o SOURCE -T "$m" 2>/dev/null)
+        umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null \
+            || { log "NOTE: the scratch $m did not unmount — tools/ci-jobvm.sh clean; $img stays on the disk until it does"; return 0; }
+        case "${loop:-}" in /dev/loop*) losetup -d "$loop" 2>/dev/null || true ;; esac
+    fi
+    rm -f "$img"
+    rmdir "$m" 2>/dev/null || log "NOTE: could not remove the scratch mount point $m"
+    return 0
+}
+
+scratch_mounts() {
+    # Every scratch mount that exists on this host: target and options, one
+    # per line — a loop device with ext4 on it, mounted at a path beside
+    # which this tool's sparse image (<path>.img) lies. Read from every
+    # process's mount table, as ram_mounts reads the tmpfs ones (a run's
+    # mounts live in its own namespace). CI_JOBVM_MOUNTS: a table written by
+    # hand, as /proc/<pid>/mounts has its lines (the self-test).
+    local line t o
+    if [ -n "${CI_JOBVM_MOUNTS:-}" ]; then line=$(cat "$CI_JOBVM_MOUNTS" 2>/dev/null); else line=$({ grep -sh '^/dev/loop[0-9]* ' /proc/[0-9]*/mounts 2>/dev/null || true; }); fi
+    printf '%s\n' "$line" | awk 'NF >= 4 && $1 ~ /^\/dev\/loop[0-9]+$/ && $3 == "ext4" { print $2, $4 }' | sort -u \
+        | while read -r t o; do [ -n "$t" ] && [ -e "$t.img" ] && printf '%s %s\n' "$t" "$o"; done
+    return 0
+}
+
+scratch_peak_sample() {
+    # Records the most this run's scratch holds (MiB) as the HOST sees it.
+    [ -n "${SCRATCH_MOUNT:-}" ] || return 0
+    local used
+    used=$(df -BM --output=used "$SCRATCH_MOUNT" 2>/dev/null | awk 'NR==2{gsub(/M/,""); print $1}')
+    case "${used:-}" in
+        ''|*[!0-9]*) ;;
+        *) [ "$used" -le "${SCRATCH_PEAK_MB:-0}" ] || SCRATCH_PEAK_MB=$used ;;
+    esac
+    return 0
+}
+
+scratch_peak_line() {
+    # The one line a run with a scratch ends with about it. Printed once.
+    [ -n "${SCRATCH_MOUNT:-}" ] || return 0
+    [ -z "${SCRATCH_PEAK_SAID:-}" ] || return 0
+    scratch_peak_sample
+    SCRATCH_PEAK_SAID=1
+    log "scratch: at its most $SCRATCH_PEAK_MB MiB of the $((SCRATCH_GB * 1024)) MiB cap (--scratch-gb $SCRATCH_GB, on $SCRATCH_DIR), as the host saw it"
     return 0
 }
 
@@ -499,15 +660,18 @@ layer_size_line() {
     # (disk.qcow2) and what lies beside it (the seed ISO, the serial log) —
     # and the job the VM ran, read from that serial log. Never a failure
     # here: a size or a name that cannot be read is said as "?".
-    local dir=$1 total disk job result
+    local dir=$1 total disk job result dpath
+    dpath=$(layer_disk_path "$dir")
     total=$(du -sm "$dir" 2>/dev/null | cut -f1) || true
-    disk=$(du -sm "$dir/disk.qcow2" 2>/dev/null | cut -f1) || true
+    disk=$(du -sm "$dpath" 2>/dev/null | cut -f1) || true
+    # on a scratch the layer is beside the directory, not in it: counted too
+    [ "$dpath" = "$dir/disk.qcow2" ] || total=$(( ${total:-0} + ${disk:-0} ))
     # (the serial log may not exist yet — a VM that ended before its first
     # line; its absence is not an error to print)
     job=$(tr -d '\r' 2>/dev/null < "$dir/serial.log" | grep -a -oE 'Running job: .*' | head -1 | sed 's/^Running job: //') || true
     result=$(tr -d '\r' 2>/dev/null < "$dir/serial.log" | grep -a -oE 'completed with result: [A-Za-z]+' | tail -1 | sed 's/^completed with result: //') || true
     [ -n "$job" ] || job='none (the VM ended without running a job)'
-    log "layer of $(basename "$dir") deleted: ${total:-?} MiB as the host saw it — du -sm of the VM's directory on the layer mount just before it was deleted (its copy-on-write layer disk.qcow2: ${disk:-?} MiB; the seed ISO and the serial log are the rest); job: $job${result:+, $result}"
+    log "layer of $(basename "$dir") deleted: ${total:-?} MiB as the host saw it — du -sm of the VM's directory on the layer mount just before it was deleted (its copy-on-write layer disk.qcow2${SCRATCH_MOUNT:+, on the scratch}: ${disk:-?} MiB; the seed ISO and the serial log are the rest); job: $job${result:+, $result}"
     return 0
 }
 
@@ -538,6 +702,8 @@ ram_peak_sample() {
         ''|*[!0-9]*) ;;
         *) [ "$used" -le "${RAM_PEAK_MB:-0}" ] || RAM_PEAK_MB=$used ;;
     esac
+    # ... and the scratch of the run, when it has one: the same reading there.
+    scratch_peak_sample
     return 0
 }
 
@@ -556,6 +722,19 @@ need_tmpfs_ram() {
     avail=$(df -BM --output=avail "$RAM_MOUNT" | awk 'NR==2{gsub(/M/,""); print $1}')
     [ "${avail:-0}" -ge "$VM_LAYER_MIN_MB" ] \
         || die "only ${avail:-?} MiB free on $RAM_MOUNT (its limit is $RAM_LIMIT_MB MiB): a VM wants at least $VM_LAYER_MIN_MB MiB to start"
+    # With a scratch, the layer's place is this run's scratch — an ext4
+    # mounted AT the mount point (not the directory it shadows) — with the
+    # room a VM needs.
+    if [ -n "${SCRATCH_MOUNT:-}" ]; then
+        local sfs sat savail
+        sfs=$(findmnt -n -o FSTYPE -T "$SCRATCH_MOUNT" 2>/dev/null)
+        sat=$(findmnt -n -o TARGET -T "$SCRATCH_MOUNT" 2>/dev/null)
+        { [ "$sfs" = ext4 ] && [ "$sat" = "$(readlink -f "$SCRATCH_MOUNT")" ]; } \
+            || die "$SCRATCH_MOUNT is not the scratch of this run's own (found: ${sfs:-nothing}, mounted at ${sat:-nothing}) — not starting"
+        savail=$(df -BM --output=avail "$SCRATCH_MOUNT" | awk 'NR==2{gsub(/M/,""); print $1}')
+        [ "${savail:-0}" -ge "$VM_LAYER_MIN_MB" ] \
+            || die "only ${savail:-?} MiB free on the scratch $SCRATCH_MOUNT (its cap is $((SCRATCH_GB * 1024)) MiB): a VM wants at least $VM_LAYER_MIN_MB MiB to start"
+    fi
 }
 
 ram_mounts() {
@@ -577,13 +756,14 @@ ram_mounts() {
 }
 
 ram_mount_holders() {
-    # $1 = a layer mount. The pids whose mount table has it: the processes
-    # still in the namespace it was made in — its run, and whatever the run
-    # started (the proxy, a VM).
-    local f p
+    # $1 = a layer mount, $2 = its filesystem type (tmpfs: a RAM mount; ext4:
+    # a scratch). The pids whose mount table has it: the processes still in
+    # the namespace it was made in — its run, and whatever the run started
+    # (the proxy, a VM).
+    local f p fs=${2:-tmpfs}
     for f in /proc/[0-9]*/mounts; do
         p=${f#/proc/}; p=${p%/mounts}
-        grep -qs -F " $1 tmpfs " "$f" && printf '%s\n' "$p"
+        grep -qs -F " $1 $fs " "$f" && printf '%s\n' "$p"
     done
     return 0
 }
@@ -676,16 +856,23 @@ need_verdict() {
     # refused when nobody chose it (die: status 1, and nothing else runs);
     # chosen with --ram-limit-gb, it is kept and said. A limit that holds
     # the need is said too.
-    local need=$(( 10#$1 )) gib=$(( (10#$1 + 1023) / 1024 )) known
+    local need=$(( 10#$1 )) gib=$(( (10#$1 + 1023) / 1024 )) known limit=$RAM_LIMIT_MB why=$RAM_LIMIT_WHY chosen=$RAM_LIMIT_GIVEN flag=--ram-limit-gb
     known="the heaviest job measured on profile $5 wrote $1 MiB into its layer ($2, run $3, $4; $(basename "$NEED_TSV"))"
-    if [ "$RAM_LIMIT_MB" -lt "$need" ]; then
-        if [ -n "$RAM_LIMIT_GIVEN" ]; then
-            log "note: --ram-limit-gb $RAM_LIMIT_GIVEN ($RAM_LIMIT_MB MiB) is below what the jobs of this run are known to need — about $need MiB ($known). Starting, as chosen: a job that writes past the limit dies of an I/O error"
+    # With a scratch the layers live there, so its cap — not the RAM mount's
+    # — is what holds the need; a cap chosen with --scratch-gb is the
+    # operator's, like one chosen with --ram-limit-gb.
+    if [ -n "${SCRATCH_GB:-}" ]; then
+        limit=$((SCRATCH_GB * 1024)) why="--scratch-gb $SCRATCH_GB (the layers on $SCRATCH_DIR; the seed and the logs on the RAM mount)"
+        chosen=$SCRATCH_GB flag=--scratch-gb
+    fi
+    if [ "$limit" -lt "$need" ]; then
+        if [ -n "$chosen" ]; then
+            log "note: $flag $chosen ($limit MiB) is below what the jobs of this run are known to need — about $need MiB ($known). Starting, as chosen: a job that writes past the limit dies of an I/O error"
             return 0
         fi
-        die "not starting: the layer limit of this run is $RAM_LIMIT_MB MiB ($RAM_LIMIT_WHY), below what its jobs are known to need — about $need MiB ($known; one job VM at a time, so the mount never holds more than this). Memory available: ${RAM_AVAIL_MB:-?} MiB. Start anyway with --ram-limit-gb $gib ($(( gib * 1024 )) MiB) — a job that writes past it dies of an I/O error. Nothing was mounted, minted or registered."
+        die "not starting: the layer limit of this run is $limit MiB ($why), below what its jobs are known to need — about $need MiB ($known; one job VM at a time, so the mount never holds more than this). Memory available: ${RAM_AVAIL_MB:-?} MiB. Start anyway with --ram-limit-gb $gib ($(( gib * 1024 )) MiB) — a job that writes past it dies of an I/O error. Nothing was mounted, minted or registered."
     fi
-    log "what the jobs of this run write: about $need MiB is known ($known) and the limit of $RAM_LIMIT_MB MiB holds it"
+    log "what the jobs of this run write: about $need MiB is known ($known) and the limit of $limit MiB ($why) holds it"
     return 0
 }
 
@@ -975,6 +1162,9 @@ RUN
     cat <<RUN
 CI_JOBVM_JIT
 chown runner:runner /run/ci-jobvm/jit && chmod 600 /run/ci-jobvm/jit
+RUN
+    image_has_docker && guest_docker_proxy "$1"
+    cat <<RUN
 echo "CI_JOBVM: runner starting ($2)"
 cd /opt/actions-runner
 # PATH: jobs call cargo/rustc/rustup unqualified (as on GitHub's runners), but
@@ -1074,6 +1264,7 @@ if [ "$checkout" != yes ]; then
 fi
 echo "CI_JOBVM: checkout: $(find "$work" -mindepth 1 ! -type d | wc -l) entries unpacked in $work, runner's"
 SHELL
+    image_has_docker && guest_docker_proxy "$1"
     if [ "$2" = command ]; then
         shift 2
         printf 'set --%s\n' "$(for arg; do sh_word "$arg"; done)"
@@ -1208,18 +1399,30 @@ start_vm() {
     # /dev/null or this terminal — said here, not left to the shell).
     if [ -n "$tty" ]; then exec 3<&0; else exec 3</dev/null; fi
     as_vm_user
-    # werr: a VM whose layer is on the bounded mount reports write errors to
-    # the guest. QEMU's default (werror=enospc) PAUSES a VM whose host disk
-    # is full: a job that hit the limit would hang until the watchdog, and
-    # the dry run's fill probe would never report. Reported, the guest's
-    # kernel fails the write and the job ends. Empty on a disk-backed layer
-    # (a build, local mode): unchanged there.
-    "${VM_LAUNCH[@]}" env -C "$1" IMAGE="$IMAGE" DISK_GB="$DISK_GB" SMP="$SMP" MEM="$MEM" nic="$nic" diag="$diag" \
-        diag_name="$DIAG_PORT" tail="$tail" "werr=${RAM_MOUNT:+,werror=report}" \
+    # Where the copy-on-write layer lives: in the VM's directory (the RAM
+    # mount — bounded, noswap; or local mode's disk) — or, with a scratch
+    # (--scratch-dir), in a directory of the VM's own on the run's scratch
+    # (disk-backed, capped by --scratch-gb): made here by root and left to
+    # the VM user. The seed and the logs stay in the VM's directory.
+    local disk=disk.qcow2
+    if [ -n "${SCRATCH_MOUNT:-}" ]; then
+        disk=$SCRATCH_MOUNT/$(basename "$1")/disk.qcow2
+        mkdir -p "${disk%/*}" && chown "$VM_USER:$VM_USER" "${disk%/*}" && chmod 700 "${disk%/*}" \
+            || die "could not make the layer's directory on the scratch: ${disk%/*}"
+    fi
+    # werr: a VM whose layer is on a bounded place — the RAM mount, or a
+    # scratch — reports write errors to the guest. QEMU's default
+    # (werror=enospc) PAUSES a VM whose host disk is full: a job that hit the
+    # limit would hang until the watchdog, and the dry run's fill probe would
+    # never report. Reported, the guest's kernel fails the write and the job
+    # ends. Empty on an uncapped disk-backed layer (a build, local mode
+    # without a scratch): unchanged there.
+    "${VM_LAUNCH[@]}" env -C "$1" IMAGE="$IMAGE" DISK_GB="$DISK_GB" SMP="$SMP" MEM="$MEM" nic="$nic" diag="$diag" disk="$disk" \
+        diag_name="$DIAG_PORT" tail="$tail" "werr=$([ -n "${RAM_MOUNT:-}${SCRATCH_MOUNT:-}" ] && printf ',werror=report')" \
         sh -c '
         set -e
         umask 022
-        qemu-img create -q -f qcow2 -b "$IMAGE" -F qcow2 disk.qcow2 "${DISK_GB}G"
+        qemu-img create -q -f qcow2 -b "$IMAGE" -F qcow2 "$disk" "${DISK_GB}G"
         : > serial.log
         # A job VM has a second serial port; what the guest writes to it
         # lands in the file on the host. Every other VM has no such device.
@@ -1238,7 +1441,7 @@ start_vm() {
         # tool'"'"'s own making, neither with a space in it (a serial spec,
         # and a monitor socket or nothing).
         exec qemu-system-x86_64 -machine q35,accel=kvm,mem-merge=off,dump-guest-core=off -cpu host -smp "$SMP" -m "$MEM" \
-            -drive "file=disk.qcow2,if=virtio,format=qcow2,discard=unmap$werr" \
+            -drive "file=$disk,if=virtio,format=qcow2,discard=unmap$werr" \
             -drive file=seed.iso,if=virtio,media=cdrom,format=raw,readonly=on \
             -nic "$nic" "$@" \
             -sandbox on \
@@ -1348,6 +1551,8 @@ teardown_vm() {
             [ -z "${RAM_MOUNT:-}" ] || layer_size_line "$dir"
         fi
         rm -rf "$dir"
+        # ... and the VM's directory on the scratch, when the run has one
+        [ -z "${SCRATCH_MOUNT:-}" ] || rm -rf "${SCRATCH_MOUNT:?}/$(basename "$dir")"
     fi
         QEMU_PID=
 }
@@ -1713,8 +1918,10 @@ cleanup() {
     [ -n "$PROXY_PID" ] && wait "$PROXY_PID" 2>/dev/null || true
     # a factory that did not reach its own last line: the mount's most is said here
     [ -z "${FACTORY_STARTED:-}" ] || ram_peak_line
-    # the layers of this run — the memory they held — last, once nothing has them open
+    # the layers of this run — the memory they held, and its scratch on the
+    # disk — last, once nothing has them open
     ram_unmount
+    scratch_unmount
     [ -n "${CI_JOBVM_ALLOWLIST:-}" ] && rm -f "$LIB/ci-jobvm-allow.list.run"
     [ -n "$REPO_SLUG" ] && [ -n "$CUR_ID" ] && deregister "$REPO_SLUG" "$CUR_ID"
     log "exit $rc"
@@ -1739,6 +1946,7 @@ cmd_dry_run() {
     ram_limit_resolve
     trap cleanup EXIT INT TERM
     ram_mount "dry-$(date +%s)-$$"
+    scratch_mount "${RAM_MOUNT##*/}"
     need_tmpfs_ram
     VM_WATCHDOG=180
     port=$(free_port)
@@ -1752,10 +1960,11 @@ cmd_dry_run() {
     CUR_ID=$name
     install -d -m 700 -o "$VM_USER" -g "$VM_USER" "$dir"
     # the probe fills the disk up to the limit, and no further than its cap: the dry run stays short
-    PROBE_TARGET_MB=$(( RAM_LIMIT_MB < PROBE_CAP_MB ? RAM_LIMIT_MB : PROBE_CAP_MB ))
-    guest_script_dry "$port" "$host_ip" "$lan_ip" "$PROBE_TARGET_MB" "$RAM_LIMIT_MB" > "$dir/user-data"
+    layer_limit=$(layer_limit_mb)              # the scratch's cap, when the run has one; else the RAM mount's
+    PROBE_TARGET_MB=$(( layer_limit < PROBE_CAP_MB ? layer_limit : PROBE_CAP_MB ))
+    guest_script_dry "$port" "$host_ip" "$lan_ip" "$PROBE_TARGET_MB" "$layer_limit" > "$dir/user-data"
     make_seed "$dir"
-    log "dry run: booting $name from $(basename "$IMAGE") — ${SMP} vCPU, ${MEM} MB, layer in $RAM_MOUNT; the guest will fill its disk up to $PROBE_TARGET_MB MiB"
+    log "dry run: booting $name from $(basename "$IMAGE") — ${SMP} vCPU, ${MEM} MB, layer in ${SCRATCH_MOUNT:-$RAM_MOUNT}; the guest will fill its disk up to $PROBE_TARGET_MB MiB"
     start_vm "$dir" "$port"
     wait_vm "$dir"
     teardown_vm "$dir"
@@ -1770,7 +1979,8 @@ cmd_dry_run() {
         || pk_note="the package list did not survive the serial console (${pk_text#ci-jobvm: })"
     [ -n "$pk_note" ] || log "package list: $(printf '%s\n' "$pk_text" | wc -l) packages read back whole from the serial console (the image builds' export, rehearsed here)"
     log "layer mount: at its most $RAM_PEAK_MB MiB of the $RAM_LIMIT_MB MiB limit, as the host saw it"
-    dry_verdict "$STORE/logs/$name-serial.log" "$pk_note" "$RAM_LIMIT_MB" "$PROBE_TARGET_MB" "$RAM_PEAK_MB"
+    scratch_peak_line
+    dry_verdict "$STORE/logs/$name-serial.log" "$pk_note" "$layer_limit" "$PROBE_TARGET_MB" "$(layer_peak_mb)"
 }
 
 dry_verdict() {
@@ -1886,6 +2096,7 @@ cmd_run() {
     # mount away.
     trap cleanup EXIT INT TERM
     ram_mount "run-$$"
+    scratch_mount "run-$$"
     need_tmpfs_ram
     local port done=0 id dir jit labels started pick
     port=$(free_port)
@@ -2098,6 +2309,7 @@ cmd_shell() {
     id="shell-$(date -u +%Y%m%dT%H%M%SZ)-$$"
     dir=$SHELL_RUNS/$id
     CUR_ID=$id CUR_DIR=$dir
+    scratch_mount "$id"
     trap cleanup EXIT INT TERM
     install -d -m 700 -o "$VM_USER" -g "$VM_USER" "$dir"
     n=$(checkout_tar "$dir_abs" "$dir/$SHELL_TARBALL" "$dir/list")
@@ -2135,7 +2347,12 @@ cmd_shell() {
         fi
     fi
     [ -z "$SHELL_ENDED" ] || note "the VM was ended: $SHELL_ENDED"
+    # With a scratch, what the VM's layer held is said before it goes — the
+    # factory's own line — and the scratch's most after.
+    [ -z "${SCRATCH_MOUNT:-}" ] || layer_size_line "$dir"
     teardown_vm "$dir" no-log
+    scratch_peak_line
+    scratch_unmount
     kill "$PROXY_PID" 2>/dev/null || true
     PROXY_PID=
     CUR_ID='' CUR_DIR=''
@@ -2164,12 +2381,25 @@ cmd_status() {
         fi
     done < <(ram_mounts)
     [ "$n" -gt 0 ] || log "  none"
+    log "scratch mounts — a run's loop-mounted ext4 under its --scratch-dir, holding only the job VMs' layers:"
+    n=0
+    while read -r t o; do
+        [ -n "$t" ] || continue
+        n=$((n + 1))
+        owner=$(ram_mount_owner "$t")
+        if [ -n "$owner" ]; then
+            log "  $t: cap $(( $(stat -c %s "$t.img" 2>/dev/null || echo 0) / 1073741824 )) GiB, made by pid $owner (still running; nsenter -m -t $owner -- df -h $t shows its use)"
+        else
+            log "  $t: made by a run that is gone; held by pid(s) $(ram_mount_holders "$t" ext4 | tr '\n' ' ')— tools/ci-jobvm.sh clean"
+        fi
+    done < <(scratch_mounts)
+    [ "$n" -gt 0 ] || log "  none"
     log "the old layer place $RAM: $(find "$RAM" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l) leftover layer directories; job VMs running: $(vm_count)"
     diag_status
 }
 
 cmd_clean() {
-    local d t o owner holders killed p i
+    local d t o owner holders killed p i loop
     if [ "$(vm_count)" != 0 ]; then
         die "a job VM is still running — stop the factory first (layers are in use)"
     fi
@@ -2216,6 +2446,36 @@ cmd_clean() {
             fi
         fi
     done < <(ram_mounts)
+    # the scratch mounts of runs that are gone, the same way: what held them
+    # under the VM user killed, the mount and its loop device taken, the
+    # sparse image deleted — what a job wrote is gone with it
+    while read -r t o; do
+        [ -n "$t" ] || continue
+        owner=$(ram_mount_owner "$t")
+        if [ -n "$owner" ]; then
+            log "left alone: the scratch $t belongs to pid $owner, which is still running"
+            continue
+        fi
+        holders=$(ram_mount_holders "$t" ext4 | tr '\n' ' ')
+        killed=
+        if [ -n "$holders" ]; then
+            for p in $holders; do
+                [ "$(ps -o user= -p "$p" 2>/dev/null)" = "$VM_USER" ] || continue
+                kill "$p" 2>/dev/null && killed="$killed $p"
+            done
+            i=0
+            while [ "$i" -lt 20 ] && [ -n "$(ram_mount_holders "$t" ext4)" ]; do sleep 0.5; i=$((i + 1)); done
+            if [ -n "$(ram_mount_holders "$t" ext4)" ]; then
+                log "the scratch $t is still held by pid(s) $(ram_mount_holders "$t" ext4 | tr '\n' ' ')— not the VM user's, so not killed; its image stays on the disk until they are: $t.img"
+                continue
+            fi
+            [ -z "$killed" ] || log "the scratch $t was held by the run's own processes (pid$killed), killed"
+        fi
+        [ "$(findmnt -n -o TARGET -T "$t" 2>/dev/null)" = "$(readlink -f "$t")" ] && umount "$t" 2>/dev/null
+        for loop in $(losetup -j "$t.img" 2>/dev/null | cut -d: -f1); do losetup -d "$loop" 2>/dev/null || true; done
+        rmdir "$t" 2>/dev/null || true
+        rm -f "$t.img" && log "removed leftover scratch $t (its image $t.img deleted)"
+    done < <(scratch_mounts)
     # ... and what a run before 2026-12-06 left in the old place
     for d in "$RAM"/*/; do
         [ -d "$d" ] || continue
@@ -2712,6 +2972,69 @@ V
         printf '%s\n' 'PROFILE_NAME=t' 'PROFILE_LAYER=project' 'PROFILE_FEATURES="rust"' 'PROFILE_RUST_TOOLCHAIN="latest"' > "$tmp/t.sh"
         ( load_profile "$tmp/t.sh" ) >/dev/null 2>&1 && die "self-test: a moving toolchain was accepted"
         echo "ci-jobvm: self-test: an unknown feature and a moving toolchain are refused"
+        # go and docker (2026-12-27): the pinned Go — exact, with the digest the
+        # repository's manifest names, never a moving name, never without a
+        # digest, never on a profile that lacks the feature; the build script
+        # fetches exactly that tarball and checks exactly that digest; the
+        # docker feature installs docker.io and buildx, puts the runner user in
+        # the docker group and enables the daemon — and grants no sudo.
+        gosha=ccfe7ae822d2c2f41f4fe7c956199967a4dac22d0ee0d2b2bfdb440aab3b20c5
+        go_prof() { printf '%s\n' 'PROFILE_NAME=t' 'PROFILE_LAYER=project' 'PROFILE_FEATURES="go"' "PROFILE_GO_VERSION=${1:-}" "PROFILE_GO_SHA256=${2:-}" > "$tmp/t.sh"; }
+        go_prof; ( load_profile "$tmp/t.sh" ) >/dev/null 2>&1 && die "self-test: the go feature was accepted without a version and a digest"
+        go_prof latest "$gosha"; ( load_profile "$tmp/t.sh" ) >/dev/null 2>&1 && die "self-test: a moving Go version was accepted"
+        go_prof 1.26 "$gosha"; ( load_profile "$tmp/t.sh" ) >/dev/null 2>&1 && die "self-test: a Go version that is not MAJOR.MINOR.PATCH was accepted"
+        go_prof 1.26.10 abc; ( load_profile "$tmp/t.sh" ) >/dev/null 2>&1 && die "self-test: a Go digest that is not 64 hex digits was accepted"
+        go_prof 1.26.10 "$(printf '%063dg' 0)"; ( load_profile "$tmp/t.sh" ) >/dev/null 2>&1 && die "self-test: a Go digest with a letter beyond f was accepted"
+        printf '%s\n' 'PROFILE_NAME=t' 'PROFILE_LAYER=project' 'PROFILE_FEATURES="docker"' 'PROFILE_GO_VERSION=1.26.10' "PROFILE_GO_SHA256=$gosha" > "$tmp/t.sh"
+        ( load_profile "$tmp/t.sh" ) >/dev/null 2>&1 && die "self-test: PROFILE_GO_* was accepted on a profile without the go feature"
+        core_fake "$tmp"
+        printf '%s\n' 'PROFILE_NAME=t' 'PROFILE_LAYER=project' 'PROFILE_FEATURES="go docker"' 'PROFILE_GO_VERSION=1.26.10' "PROFILE_GO_SHA256=$gosha" > "$tmp/t.sh"
+        ( load_profile "$tmp/t.sh"; load_core; EFF_RUST_TOOLCHAIN='' EFF_RUST_COMPONENTS='' EFF_RUST_TARGETS=''; guest_project_script 3128 ) > "$tmp/p" 2>/dev/null
+        grep -q 'curl -fsSL --retry 3 -o /tmp/go.tgz https://go.dev/dl/go1.26.10.linux-amd64.tar.gz' "$tmp/p" && grep -q "^ *echo '$gosha  /tmp/go.tgz' | sha256sum -c" "$tmp/p" \
+            || die "self-test: the go feature does not fetch the pinned tarball and check the pinned digest"
+        grep -q '^apt_install docker.io docker-buildx$' "$tmp/p" || die "self-test: the docker feature does not install docker.io and buildx"
+        grep -q "usermod -aG docker runner" "$tmp/p" && grep -q "systemctl enable docker" "$tmp/p" \
+            || die "self-test: the docker feature does not put the runner in the docker group and enable the daemon"
+        grep -qE 'usermod [^|]*sudo|adduser [^|]*sudo|chmod [^|]*docker[.]sock|sudoers|NOPASSWD' "$tmp/p" && die "self-test: the docker feature grants sudo or loosens the socket"
+        grep -q 'rustup' "$tmp/p" && die "self-test: a go+docker layer touches rustup — it holds only its difference from the core"
+        echo "ci-jobvm: self-test: go is the repository's pinned toolchain — exact, digest-checked from go.dev/dl; docker is docker.io + buildx, the runner in the docker group and the daemon at boot, no sudo"
+        # image verify by feature: with docker, the docker group is allowed and the daemon must answer; without it, a runner in the docker group fails; sudo, never.
+        printf 'profile=t\nlayer=project\nfeatures=go docker\ngo_version=1.26.10\n' > "$tmp/m.gd"
+        cat > "$tmp/v.gd" <<'V'
+CI_JOBVM_CHECK: listener 2.338.2 (rc=0)
+CI_JOBVM_CHECK: runner groups runner docker
+CI_JOBVM_CHECK: sudo group 0
+CI_JOBVM_CHECK: go go version go1.26.10 linux/amd64
+CI_JOBVM_CHECK: go-file 1.26.10
+CI_JOBVM_CHECK: go-env GOPATH=/home/runner/go GOCACHE=/home/runner/.cache/go-build CGO_ENABLED=1 GOTOOLCHAIN=auto
+CI_JOBVM_CHECK: go-build rc=0
+CI_JOBVM_CHECK: docker 26.1.5
+CI_JOBVM_CHECK: DONE
+V
+        verify_verdict "$tmp/m.gd" "$tmp/v.gd" >/dev/null || die "self-test: image verify refuses a go+docker image whose every check passes"
+        gd_fail() {
+            # $1 = a sed expression applied to the log, $2 = what the verdict must say
+            local rc=0
+            sed "$1" "$tmp/v.gd" > "$tmp/v.bad"
+            out=$(verify_verdict "$tmp/m.gd" "$tmp/v.bad" 2>&1) || rc=$?
+            { [ "$rc" = 1 ] && case "$out" in *"VERDICT: FAIL"*"$2"*) true;; *) false;; esac; } \
+                || die "self-test: image verify did not refuse ($1), saying '$2' (rc=$rc: $(printf '%s' "$out" | tail -1 | cut -c1-200))"
+        }
+        gd_fail 's/^CI_JOBVM_CHECK: go .*/CI_JOBVM_CHECK: go go version go1.26.9 linux\/amd64/' "want 'go version go1.26.10'"
+        gd_fail 's/^CI_JOBVM_CHECK: go-file .*/CI_JOBVM_CHECK: go-file 1.26.9/' "/etc/ci-jobvm/go is '1.26.9'"
+        gd_fail 's/^CI_JOBVM_CHECK: go-env .*/CI_JOBVM_CHECK: go-env GOPATH=\/home\/runner\/go GOCACHE=x CGO_ENABLED=0 GOTOOLCHAIN=auto/' "CGO_ENABLED is '0'"
+        gd_fail 's/^CI_JOBVM_CHECK: go-build .*/CI_JOBVM_CHECK: go-build rc=1 permission denied/' 'did not succeed'
+        gd_fail 's/^CI_JOBVM_CHECK: docker .*/CI_JOBVM_CHECK: docker Cannot connect to the Docker daemon/' 'does not answer the runner user'
+        gd_fail 's/^CI_JOBVM_CHECK: sudo group .*/CI_JOBVM_CHECK: sudo group 1/' 'can sudo'
+        gd_fail 's/^CI_JOBVM_CHECK: runner groups .*/CI_JOBVM_CHECK: runner groups runner docker sudo/' 'in the sudo group'
+        gd_fail 's/^CI_JOBVM_CHECK: runner groups .*/CI_JOBVM_CHECK: runner groups runner docker lpd/' "in group(s) ['lpd']"
+        printf 'profile=t\nlayer=project\nfeatures=go\ngo_version=1.26.10\n' > "$tmp/m.g"
+        rc=0; out=$(verify_verdict "$tmp/m.g" "$tmp/v.gd" 2>&1) || rc=$?
+        { [ "$rc" = 1 ] && case "$out" in *"VERDICT: FAIL"*"in group(s) ['docker'], beyond ['runner']"*) true;; *) false;; esac; } \
+            || die "self-test: image verify accepted a runner in the docker group on an image without the docker feature (rc=$rc: $(printf '%s' "$out" | tail -1 | cut -c1-200))"
+        sed '/^CI_JOBVM_CHECK: docker /d' "$tmp/v.gd" | sed 's/^CI_JOBVM_CHECK: runner groups .*/CI_JOBVM_CHECK: runner groups runner/' > "$tmp/v.g"
+        verify_verdict "$tmp/m.g" "$tmp/v.g" >/dev/null || die "self-test: image verify refuses a go-only image whose every check passes"
+        echo "ci-jobvm: self-test: image verify holds the runner user to its groups by feature — the docker group only with docker, no other, sudo never — and holds Go to the manifest's version, file, cgo and a hello-world build"
         core_fake "$tmp"
         qemu-img create -q -f qcow2 -b "$STORE/golden-core.qcow2" -F qcow2 "$STORE/golden-t.qcow2" 1M
         printf 'profile=t\nlayer=project\ncore_sha256=%s\n' "$(sha256sum "$STORE/golden-core.qcow2" | cut -d' ' -f1)" > "$STORE/golden-t.manifest"
@@ -3234,12 +3557,13 @@ EOS
     case " $(names "$tmp/chain/python3.env") " in *" PATH "*) true;; *) die "self-test: the proxy is started without a PATH";; esac
     extra=$(names "$tmp/chain/python3.env" | tr ' ' '\n' | awk '$0 != "" && $0 != "PATH" && $0 != "PWD"' | tr '\n' ' ')
     [ -z "$extra" ] || die "self-test: the proxy inherits more than a PATH: $extra"
-    for v in IMAGE DISK_GB SMP MEM nic diag diag_name tail werr PATH; do
+    for v in IMAGE DISK_GB SMP MEM nic diag diag_name tail werr disk PATH; do
         grep -q "^$v=" "$tmp/chain/qemu.env" || die "self-test: QEMU is not handed $v explicitly"
     done
+    grep -qx "disk=disk.qcow2" "$tmp/chain/qemu.env" || die "self-test: a VM without a scratch is not told its layer is disk.qcow2 in its directory"
     grep -qx "diag=$tmp/chain/job-diag.tgz" "$tmp/chain/qemu.env" || die "self-test: a job VM's QEMU is not told which file on disk its runner logs go to"
     grep -qx "diag_name=$DIAG_PORT" "$tmp/chain/qemu.env" || die "self-test: a job VM's QEMU is not told the name of its runner-log port"
-    extra=$(names "$tmp/chain/qemu.env" | tr ' ' '\n' | awk '$0 != "" && $0 !~ /^(PATH|PWD|IMAGE|DISK_GB|SMP|MEM|nic|diag|diag_name|tail|werr)$/' | tr '\n' ' ')
+    extra=$(names "$tmp/chain/qemu.env" | tr ' ' '\n' | awk '$0 != "" && $0 !~ /^(PATH|PWD|IMAGE|DISK_GB|SMP|MEM|nic|diag|diag_name|tail|werr|disk)$/' | tr '\n' ' ')
     [ -z "$extra" ] || die "self-test: QEMU inherits more than what is passed to it: $extra"
     # A job VM's QEMU: a second serial port, whose chardev is the file on disk,
     # by the name the guest addresses it by. A VM that is not a job VM: none.
@@ -3269,6 +3593,24 @@ EOS
     q2=$(cat "$tmp/chain/job/qemu.pid" 2>/dev/null)
     [ -n "$q2" ] && kill "$q2" 2>/dev/null
     [ -n "$q2" ] && wait "$q2" 2>/dev/null || true
+    # A VM whose layer is on the run's scratch (--scratch-dir): the drive is
+    # the layer in a directory of the VM's own on the scratch — seed and logs
+    # stay in the job directory — and write errors are reported as on a RAM
+    # mount (the scratch is capped).
+    rm -f "$tmp/chain/qemu.args" "$tmp/chain/qemu.env"
+    ( PATH="$stub:$PATH" LIB=$HERE VM_PATH="$stub:$VM_PATH" SCRATCH_MOUNT=$tmp/chain/scratch SCRATCH_GB=1 start_vm "$tmp/chain/job" 3128 )
+    sleep 0.3
+    grep -qx "file=$tmp/chain/scratch/job/disk.qcow2,if=virtio,format=qcow2,discard=unmap,werror=report" "$tmp/chain/qemu.args" \
+        || die "self-test: a VM on the scratch does not take its layer from its own directory there (got: $(grep '^file=' "$tmp/chain/qemu.args"))"
+    grep -qx "disk=$tmp/chain/scratch/job/disk.qcow2" "$tmp/chain/qemu.env" || die "self-test: the layer's path on the scratch is not handed to the launch chain explicitly"
+    [ "$(SCRATCH_MOUNT=$tmp/chain/scratch layer_disk_path "$tmp/chain/job")" = "$tmp/chain/scratch/job/disk.qcow2" ] || die "self-test: layer_disk_path does not name the layer on the scratch"
+    [ "$(layer_disk_path "$tmp/chain/job")" = "$tmp/chain/job/disk.qcow2" ] || die "self-test: layer_disk_path names a path on a scratch the run has not"
+    grep -qx 'file:serial.log' "$tmp/chain/qemu.args" && grep -qx 'file=seed.iso,if=virtio,media=cdrom,format=raw,readonly=on' "$tmp/chain/qemu.args" \
+        || die "self-test: with a scratch the seed or the console left the job directory"
+    q3=$(cat "$tmp/chain/job/qemu.pid" 2>/dev/null)
+    [ -n "$q3" ] && kill "$q3" 2>/dev/null
+    [ -n "$q3" ] && wait "$q3" 2>/dev/null || true
+    echo "ci-jobvm: self-test: a VM on the scratch takes its layer from its own directory there, write errors reported; seed and console stay in the job directory"
     echo "ci-jobvm: self-test: a shell's VM has its console on the terminal (-serial mon:stdio) and a second serial line for its shell's end, nothing else; every other VM keeps serial.log and a monitor socket"
     echo "ci-jobvm: self-test: a job VM's QEMU has a second serial port writing to the file on disk, by name ($DIAG_PORT); a VM that is not a job VM has none"
     echo "ci-jobvm: self-test: the launch chains pass an explicit environment and no credential — the proxy [$(names "$tmp/chain/python3.env")], QEMU [$(names "$tmp/chain/qemu.env")]"
@@ -3355,6 +3697,36 @@ LIMITS
         { [ "$rc" = 2 ] && case "$out" in *'--ram-limit-gb is an option of run, dry-run and image verify'*) true;; *) false;; esac; } \
             || die "self-test: '$args' did not refuse --ram-limit-gb, an option it has not (rc=$rc)"
     done
+    # --scratch-dir / --scratch-gb: refused whole, before anything else happens
+    rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" dry-run --scratch-dir /scratch/ci-jobvm 2>&1 >/dev/null) || rc=$?
+    { [ "$rc" = 2 ] && case "$out" in *'--scratch-dir needs --scratch-gb'*) true;; *) false;; esac; } \
+        || die "self-test: dry-run did not refuse --scratch-dir without --scratch-gb before anything else (rc=$rc)"
+    for v in abc '' 1.5 0; do
+        rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" dry-run --scratch-dir /scratch/ci-jobvm --scratch-gb "$v" 2>&1 >/dev/null) || rc=$?
+        { [ "$rc" = 2 ] && case "$out" in *'--scratch-gb must be a whole number of GiB'*|*'--scratch-gb must be at least 1'*) true;; *) false;; esac; } \
+            || die "self-test: dry-run did not refuse --scratch-gb '$v' before anything else (rc=$rc)"
+    done
+    rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" dry-run --scratch-gb 2 2>&1 >/dev/null) || rc=$?
+    { [ "$rc" = 2 ] && case "$out" in *'--scratch-gb needs --scratch-dir'*) true;; *) false;; esac; } \
+        || die "self-test: dry-run did not refuse --scratch-gb without --scratch-dir before anything else (rc=$rc)"
+    rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" run --repo Amperstrand/x --scratch-dir /scratch/ci-jobvm --scratch-gb 2 2>&1 >/dev/null) || rc=$?
+    { [ "$rc" != 2 ] && case "$out" in *'no CI network'*) true;; *) false;; esac; } \
+        || die "self-test: --scratch-dir with --scratch-gb did not pass validation — the refusal is about something else (rc=$rc: $(printf '%s' "$out" | tail -1 | cut -c1-160))"
+    for args in "image build --profile p --scratch-dir /x --scratch-gb 2" "status --repo o/r --scratch-dir /x --scratch-gb 2" "image info --scratch-gb 2"; do
+        # shellcheck disable=SC2086
+        rc=0; out=$("$0" $args 2>&1 >/dev/null) || rc=$?
+        { [ "$rc" = 2 ] && case "$out" in *'--scratch-dir and --scratch-gb are options of run, dry-run and shell'*|*'--scratch-gb needs --scratch-dir'*) true;; *) false;; esac; } \
+            || die "self-test: '$args' did not refuse the scratch options, which it has not (rc=$rc)"
+    done
+    [ "$(scratch_gb_ok 120)" = 120 ] && [ "$(scratch_gb_ok 1)" = 1 ] || die "self-test: scratch_gb_ok refuses a whole number of GiB"
+    # the scratch mounts a host has: a loop device with ext4, mounted beside this tool's sparse image — nothing else
+    printf '%s\n' "ci-jobvm /run/ci-jobvm/x tmpfs rw,size=1024k 0 0" "/dev/loop0 $tmp/sm/ext4 ext4 rw 0 0" "/dev/loop1 $tmp/sm/noimg ext4 rw 0 0" "/dev/loop2 $tmp/sm/ext3 ext3 rw 0 0" "/dev/sda1 / x ext4 rw 0 0" > "$tmp/mounts.scratch"
+    mkdir -p "$tmp/sm/ext4" "$tmp/sm/noimg" "$tmp/sm/ext3"; : > "$tmp/sm/ext4.img"
+    out=$(CI_JOBVM_MOUNTS="$tmp/mounts.scratch" scratch_mounts)
+    [ "$out" = "$tmp/sm/ext4 rw" ] || die "self-test: scratch_mounts did not list exactly the loop-mounted ext4 with this tool's image beside it (got: $(printf '%s' "$out" | tr '\n' '|'))"
+    out=$(CI_JOBVM_MOUNTS="$tmp/mounts.scratch" ram_mounts)
+    [ "$out" = "/run/ci-jobvm/x rw,size=1024k" ] || die "self-test: a scratch mount is listed as a RAM layer mount (got: $(printf '%s' "$out" | tr '\n' '|'))"
+    echo "ci-jobvm: self-test: --scratch-dir and --scratch-gb are refused whole before anything else — one without the other, a cap that is not a whole GiB, on a command that has them not — and only a loop-mounted ext4 beside this tool's image counts as a scratch"
     rc=0; out=$("$0" --help 2>&1) || rc=$?
     { [ "$rc" = 2 ] && case "$out" in *'[--ram-limit-gb N]'*'a third of the memory available when the run'*'starts, never below 2.'*) true;; *) false;; esac; } \
         || die "self-test: the usage does not say what --ram-limit-gb bounds and what its default is (rc=$rc)"
@@ -3684,7 +4056,7 @@ RUNS
     }
     nknown='the heaviest job measured on profile cdk-walletd wrote 1750 MiB into its layer (build (mipsel), run 47834310873, 2026-12-07; ci-jobvm-need.tsv)'
     nwhy='the default: the smaller of 12 and a third of the 13112 MiB available'
-    nholds="ci-jobvm: what the jobs of this run write: about 1750 MiB is known ($nknown) and the limit of 2048 MiB holds it"
+    nholds="ci-jobvm: what the jobs of this run write: about 1750 MiB is known ($nknown) and the limit of 2048 MiB ($nwhy) holds it"
     rc=0; out=$(nv 5 1024 '' "$nwhy" 13112 1750 'build (mipsel)' cdk-walletd) || rc=$?
     { [ "$rc" = 1 ] && [ "$(printf '%s\n' "$out" | wc -l)" = 1 ] \
         && [ "$out" = "ci-jobvm: not starting: the layer limit of this run is 1024 MiB ($nwhy), below what its jobs are known to need — about 1750 MiB ($nknown; one job VM at a time, so the mount never holds more than this). Memory available: 13112 MiB. Start anyway with --ram-limit-gb 2 (2048 MiB) — a job that writes past it dies of an I/O error. Nothing was mounted, minted or registered." ]; } \
@@ -3696,6 +4068,14 @@ RUNS
     rc=0; out=$(nv 1 2048 '' "$nwhy" 13112 1750 'build (mipsel)' cdk-walletd) || rc=$?
     { [ "$rc" = 0 ] && [ "$out" = "$nholds" ]; } \
         || die "self-test: a limit that holds the need is not said to (rc=$rc: $out)"
+    # with a scratch, its cap is the limit the need is held against — not the RAM mount's
+    rc=0; out=$(SCRATCH_GB=2 SCRATCH_DIR=/scratch/ci-jobvm nv 1 512 '' "$nwhy" 13112 1750 'build (mipsel)' cdk-walletd) || rc=$?
+    { [ "$rc" = 0 ] && case "$out" in *"the limit of 2048 MiB (--scratch-gb 2 (the layers on /scratch/ci-jobvm; the seed and the logs on the RAM mount)) holds it"*) true;; *) false;; esac; } \
+        || die "self-test: with a scratch the need is not held against the scratch's cap (rc=$rc: $out)"
+    rc=0; out=$(SCRATCH_GB=1 SCRATCH_DIR=/scratch/ci-jobvm nv 1 4096 '' "$nwhy" 13112 1750 'build (mipsel)' cdk-walletd) || rc=$?
+    { [ "$rc" = 0 ] && case "$out" in *'note: --scratch-gb 1 (1024 MiB) is below what the jobs of this run are known to need'*'Starting, as chosen'*) true;; *) false;; esac; } \
+        || die "self-test: a scratch cap below the need, chosen, is not said to be below it (rc=$rc: $out)"
+    echo "ci-jobvm: self-test: with a scratch the measured need is held against the scratch's cap, and a chosen cap below it is said"
     # the need is the row ALONE, whatever --jobs says: one job VM at a time,
     # each layer deleted before the next VM boots (2026-12-07: a five-job
     # run held one job's 1846 MiB at the most, where the row × --jobs said
@@ -3742,7 +4122,7 @@ RUNS
     { [ "$rc" = 0 ] && [ "$out" = "ci-jobvm: note: what the jobs of this run write is not measured — there is no table at $tmp/absent.tsv" ]; } \
         || die "self-test: a missing table is not said to be missing (rc=$rc: $out)"
     rc=0; out=$(nrc "$tmp/img/golden-cdk.qcow2" 5 2048 '') || rc=$?
-    { [ "$rc" = 0 ] && case "$out" in 'ci-jobvm: what the jobs of this run write: about 1750 MiB is known'*'run 47834310873, 2026-12-07; need.tsv)) and the limit of 2048 MiB holds it') true;; *) false;; esac; } \
+    { [ "$rc" = 0 ] && case "$out" in 'ci-jobvm: what the jobs of this run write: about 1750 MiB is known'*'run 47834310873, 2026-12-07; need.tsv)) and the limit of 2048 MiB ('*') holds it') true;; *) false;; esac; } \
         || die "self-test: the factory does not start five jobs on a default limit that holds the heaviest job's layer (rc=$rc: $out)"
     rc=0; out=$(nrc "$tmp/img/golden-cdk.qcow2" 5 1024 '') || rc=$?
     { [ "$rc" = 1 ] && case "$out" in 'ci-jobvm: not starting: the layer limit of this run is 1024 MiB (t), below what its jobs are known to need'*) true;; *) false;; esac; } \
@@ -4414,14 +4794,18 @@ EOS
 # /usr/local/bin/ci-jobvm-check-toolchain: what a job runs after checkout to
 # see that the toolchain rustup picks for its repository is that one.
 
-feature_list() { echo "rust cargo-tools pcsclite crates-cache"; }
+feature_list() { echo "rust cargo-tools pcsclite crates-cache go docker"; }
 
 feature_apt() {
     # The apt packages a feature needs. Dies on an unknown feature, so a typo
     # in a profile cannot become an image that silently lacks something.
+    # go installs nothing from apt: Debian's golang-go is 1.24, and the pinned
+    # toolchain comes from go.dev/dl (guest_go_install) — a distro's Go would
+    # not be the one the repository's manifest names.
     case "$1" in
-        rust|cargo-tools|crates-cache) ;;
+        rust|cargo-tools|crates-cache|go) ;;
         pcsclite) echo libpcsclite-dev ;;
+        docker) echo docker.io docker-buildx ;;
         *) die "unknown feature '$1' (known: $(feature_list))" ;;
     esac
 }
@@ -4429,6 +4813,13 @@ feature_apt() {
 token_ok() { case "$1" in ''|*[!A-Za-z0-9._+-]*) return 1 ;; esac; }
 list_ok() { local t; for t in $1; do token_ok "$t" || return 1; done; }
 version_ok() { case "$1" in ''|[!0-9]*|*[!0-9.]*|*..*|*.) return 1 ;; esac; }
+sha256_ok() { case "$1" in ''|*[!0-9a-f]*) return 1 ;; esac; [ ${#1} -eq 64 ]; }
+go_version_ok() {
+    # $1 = PROFILE_GO_VERSION. MAJOR.MINOR.PATCH, nothing else: the form of
+    # the official tarball's name (go1.26.10.linux-amd64.tar.gz) — a version
+    # without its patch could name no file to verify.
+    version_ok "$1" && [ "${1//[^.]}" = ".." ]
+}
 has_word() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
 union_words() { local w; printf '%s' "$1"; for w in $2; do has_word "$1" "$w" || printf ' %s' "$w"; done; }
 missing_words() { local w; for w in $2; do has_word "$1" "$w" || printf '%s ' "$w"; done; }
@@ -4453,6 +4844,7 @@ load_profile() {
     unset PROFILE_NAME PROFILE_LAYER PROFILE_FEATURES PROFILE_PACKAGES PROFILE_RUST_TOOLCHAIN \
         PROFILE_RUST_COMPONENTS PROFILE_RUST_TARGETS PROFILE_RUST_EXTRA_TOOLCHAINS PROFILE_CARGO_INSTALL \
         PROFILE_PROJECT_URL PROFILE_PROJECT_REF PROFILE_RUNNER_VERSION PROFILE_RUNNER_SHA256 \
+        PROFILE_GO_VERSION PROFILE_GO_SHA256 \
         RUST_TOOLCHAIN_SOURCE RUST_TOOLCHAIN_BLOB RUST_TOOLCHAIN_VERSION
     # shellcheck source=/dev/null
     . "$p"
@@ -4482,6 +4874,22 @@ load_profile() {
     PROFILE_CARGO_INSTALL=${PROFILE_CARGO_INSTALL:-}
     PROFILE_PROJECT_URL=${PROFILE_PROJECT_URL:-}
     PROFILE_PROJECT_REF=${PROFILE_PROJECT_REF:-}
+    # go: the pinned toolchain, exact, with the digest its manifest names.
+    PROFILE_GO_VERSION=${PROFILE_GO_VERSION:-}
+    PROFILE_GO_SHA256=${PROFILE_GO_SHA256:-}
+    if [ -n "$PROFILE_GO_VERSION" ]; then
+        go_version_ok "$PROFILE_GO_VERSION" || die "$p: PROFILE_GO_VERSION must be MAJOR.MINOR.PATCH (e.g. 1.26.10) — the form of the official tarball's name"
+    fi
+    if [ -n "$PROFILE_GO_SHA256" ]; then
+        sha256_ok "$PROFILE_GO_SHA256" || die "$p: PROFILE_GO_SHA256 must be a lowercase hex sha256 of 64 digits"
+    fi
+    if has_word "$PROFILE_FEATURES" go; then
+        if ! go_version_ok "$PROFILE_GO_VERSION" || ! sha256_ok "$PROFILE_GO_SHA256"; then
+            die "$p: the go feature needs PROFILE_GO_VERSION and PROFILE_GO_SHA256 — the repository's pinned toolchain, exact, with the digest its manifest names (never a distro's)"
+        fi
+    elif [ -n "$PROFILE_GO_VERSION" ] || [ -n "$PROFILE_GO_SHA256" ]; then
+        die "$p: PROFILE_GO_* is set, but the go feature is not"
+    fi
     list_ok "$PROFILE_RUST_COMPONENTS" || die "$p: PROFILE_RUST_COMPONENTS is malformed"
     list_ok "$PROFILE_RUST_TARGETS" || die "$p: PROFILE_RUST_TARGETS is malformed"
     for f in $PROFILE_RUST_EXTRA_TOOLCHAINS; do version_ok "$f" || die "$p: PROFILE_RUST_EXTRA_TOOLCHAINS must list exact versions"; done
@@ -4678,6 +5086,7 @@ image_manifest() {
         printf 'layer=%s\n' "$PROFILE_LAYER"
         printf 'built=%s\n' "$(date -u +%FT%TZ)"
         printf 'features=%s\n' "$PROFILE_FEATURES"
+        has_word "$PROFILE_FEATURES" go && printf 'go_version=%s\ngo_sha256=%s\n' "$PROFILE_GO_VERSION" "$PROFILE_GO_SHA256"
         if [ "$PROFILE_LAYER" = core ]; then
             printf 'base=%s\n' "$BASE_NAME"
             printf 'base_sha512=%s\n' "$BASE_SHA512"
@@ -4933,6 +5342,69 @@ fi
 CACHE
 }
 
+guest_go_install() {
+    # $1 = exact Go version, $2 = its sha256. The official tarball from
+    # go.dev/dl — the one the repository's own manifest names (for
+    # OpenTollGate/tollgate-module-basic-go, packaging/build-inputs.json) —
+    # verified against the digest, unpacked to /usr/local/go and on every
+    # user's PATH: the way the repository's workflows install it themselves
+    # (repro-check.yml, "Install pinned Go from manifest"). Through the proxy
+    # like everything in a build VM, so go.dev and dl.google.com are on the
+    # allowlist.
+    guest_echo "go $1 (go.dev/dl, digest-pinned)"
+    printf '%s\n' "run_step 'go download' curl -fsSL --retry 3 -o /tmp/go.tgz https://go.dev/dl/go$1.linux-amd64.tar.gz" \
+        "echo '$2  /tmp/go.tgz' | sha256sum -c - >/dev/null || { echo 'CI_JOBVM_IMAGE: FAIL go digest'; systemctl poweroff; exit 1; }" \
+        "run_step 'go unpack' sh -c 'rm -rf /usr/local/go && tar -C /usr/local -xzf /tmp/go.tgz && rm -f /tmp/go.tgz'" \
+        "ln -sfn /usr/local/go/bin/go /usr/local/bin/go && ln -sfn /usr/local/go/bin/gofmt /usr/local/bin/gofmt" \
+        "mkdir -p /etc/ci-jobvm && printf '%s\\n' '$1' > /etc/ci-jobvm/go" \
+        "echo \"CI_JOBVM_IMAGE: go \$(as_runner go version); env \$(as_runner go env GOPATH CGO_ENABLED GOTOOLCHAIN | tr '\\n' ' ')\""
+}
+
+guest_docker_setup() {
+    # Docker in the image: the daemon (Debian's docker.io) and buildx (for
+    # `docker build -o`), enabled at boot so a job VM has the daemon from its
+    # first second, and the runner user in the docker group — the ONE
+    # relaxation of "the runner user is in no privileged group" (owner
+    # decision 2026-12-27: the isolation is the VM, and the HP is for testing
+    # and CI). No sudo: the runner still cannot become root in the VM. The
+    # daemon's proxy is written by the job VM's start-up script, which knows
+    # this run's proxy port (guest_docker_proxy). Nothing is pulled here: what
+    # a job pulls goes through the proxy, allowlisted, and every decision is
+    # logged. The daemon's data root is /var/lib/docker — on the VM's disk,
+    # so on the run's layer (and, with --scratch-dir, on its scratch).
+    guest_echo "docker: docker.io + buildx, the daemon enabled at boot, the runner user in the docker group (no sudo)"
+    cat <<'DOCKER'
+run_step 'docker: the runner user in the docker group' usermod -aG docker runner
+run_step 'docker: the daemon enabled at boot' systemctl enable docker
+systemctl is-active docker >/dev/null 2>&1 || systemctl start docker >/dev/null 2>&1 || true
+echo "CI_JOBVM_IMAGE: docker $(docker --version 2>&1 | head -1); buildx $(docker buildx version 2>&1 | head -1 | cut -c1-60)"
+DOCKER
+}
+
+image_has_docker() {
+    # Does the image about to boot carry the docker feature? Read from its
+    # manifest — what the build recorded, not what a profile says now.
+    local m
+    [ -n "${IMAGE:-}" ] || return 1
+    m=${IMAGE%.qcow2}.manifest
+    [ -r "$m" ] && has_word "$(man_get "$m" features)" docker
+}
+
+guest_docker_proxy() {
+    # $1 = proxy port. Into the start-up script of a VM whose image has the
+    # docker feature: the daemon does the pulls, so IT needs the proxy — a
+    # systemd drop-in with this run's port, then a restart. The runner's own
+    # docker CLI talks to the daemon over its socket and needs nothing. On the
+    # VM's disk: a port and the VM's own gateway address, nothing secret.
+    cat <<DOCKER
+mkdir -p /etc/systemd/system/docker.service.d
+printf '[Service]\nEnvironment="HTTP_PROXY=http://$PROXY_IN_VM:$1"\nEnvironment="HTTPS_PROXY=http://$PROXY_IN_VM:$1"\nEnvironment="NO_PROXY=localhost,127.0.0.1,::1"\n' > /etc/systemd/system/docker.service.d/ci-jobvm-proxy.conf
+systemctl daemon-reload
+systemctl restart docker || echo "CI_JOBVM: note: the docker daemon did not restart with the proxy — a pull will fail"
+echo "CI_JOBVM: docker daemon proxied through $PROXY_IN_VM:$1"
+DOCKER
+}
+
 guest_package_export() {
     # What the image contains, as dpkg knows it when the build is done and
     # before the cleanup: every installed package, `name=version`, sorted.
@@ -5028,6 +5500,8 @@ DEPENDENCIES
             cargo-tools) guest_cargo_tools "$PROFILE_CARGO_INSTALL" ;;
             crates-cache) guest_crates_cache ;;
             pcsclite) ;;
+            go) guest_go_install "$PROFILE_GO_VERSION" "$PROFILE_GO_SHA256" ;;
+            docker) guest_docker_setup ;;
         esac
     done
     has_word "$PROFILE_FEATURES" rust && guest_toolchain_record "$PROFILE_RUST_TOOLCHAIN"
@@ -5069,6 +5543,8 @@ guest_feature_project() {
         cargo-tools) guest_cargo_tools "$PROFILE_CARGO_INSTALL" ;;
         crates-cache) guest_crates_cache ;;
         pcsclite) has_word "$CORE_FEATURES" pcsclite || echo "apt_install $(feature_apt pcsclite)" ;;
+        go) guest_go_install "$PROFILE_GO_VERSION" "$PROFILE_GO_SHA256" ;;
+        docker) has_word "$CORE_FEATURES" docker || { echo "apt_install $(feature_apt docker)"; guest_docker_setup; } ;;
     esac
 }
 
@@ -5234,6 +5710,27 @@ echo "CI_JOBVM_CHECK: tools $(cd /home/runner/.cargo/bin 2>/dev/null && for t in
 echo "CI_JOBVM_CHECK: runner groups $(id -nG runner 2>&1)"
 echo "CI_JOBVM_CHECK: sudo group $(id -nG runner 2>/dev/null | grep -cw sudo)"
 echo "CI_JOBVM_CHECK: toolchain-file $(cat /etc/ci-jobvm/toolchain 2>&1)"
+# Go, when the image has it: the version the runner sees, and the image's own
+# record of it (/etc/ci-jobvm/go). `go env` as the runner: cgo enabled (the
+# -race builds of the tollgate tests need it), and a writable cache.
+echo "CI_JOBVM_CHECK: go $(p go version 2>&1)"
+echo "CI_JOBVM_CHECK: go-file $(cat /etc/ci-jobvm/go 2>&1)"
+ge=''
+for k in GOPATH GOCACHE CGO_ENABLED GOTOOLCHAIN; do ge="$ge$k=$(runuser -u runner -- env PATH="/home/runner/.cargo/bin:$PATH" go env "$k" 2>&1 | tr '\n' ' ' | sed 's/ *$//') "; done
+echo "CI_JOBVM_CHECK: go-env $ge"
+d=$(mktemp -d) && chmod 755 "$d" && printf 'package main\\nfunc main() {}\\n' > "$d/main.go"
+gob=$(cd "$d" && runuser -u runner -- env PATH="/home/runner/.cargo/bin:$PATH" go build -o /dev/null . 2>&1); grc=$?
+echo "CI_JOBVM_CHECK: go-build rc=$grc $gob"
+rm -rf "$d"
+# Docker, when the image has it: the daemon answers the runner user. No
+# network is needed for that, so the verification boot (which has none) can
+# prove it: the daemon starts at boot; waited for here, with a bound.
+if command -v docker >/dev/null 2>&1; then
+    systemctl is-active docker >/dev/null 2>&1 || systemctl start docker >/dev/null 2>&1
+    i=0; while [ "$i" -lt 60 ] && ! docker info >/dev/null 2>&1; do sleep 1; i=$((i + 1)); done
+    echo "CI_JOBVM_CHECK: docker $(timeout 60 runuser -u runner -- docker version --format '{{.Server.Version}}' 2>&1 | tr '\n' ' ')"
+    echo "CI_JOBVM_CHECK: docker-info $(docker info --format '{{.ServerVersion}} {{.Driver}}' 2>&1 | tr '\n' ' ')"
+fi
 # The check script, both outcomes, in a VM that has no network at all: in /
 # the image's own toolchain is the active one; under a pin no image can have
 # (1.23.45 was never released) it refuses — and installs nothing to help itself.
@@ -5349,10 +5846,34 @@ for spec in man.get("cargo_tools", "").split():
         bad.append(f"cargo tool {name}: no such binary in ~/.cargo/bin reported a version")
     elif not re.search(r"(?<![\w.])" + re.escape(ver) + r"(?![\w.])", got):
         bad.append(f"cargo tool {name}: it reports '{got}', want exactly {ver}")
-if "sudo" in get("runner groups").split():
+groups = get("runner groups").split()
+if "sudo" in groups:
     bad.append("the runner user is in the sudo group (jobs must not have root)")
 if get("sudo group") != "0":
     bad.append("the runner user can sudo")
+# Which groups the runner user may be in: with the docker feature, the
+# docker group is the one relaxation the owner allowed (2026-12-27) — the
+# isolation is the VM; without it, the runner user is in no group but its
+# own. Either way no sudo.
+allowed = {"runner"} | ({"docker"} if "docker" in man.get("features", "").split() else set())
+extra = [g for g in groups if g not in allowed]
+if extra:
+    bad.append(f"the runner user is in group(s) {extra}, beyond {sorted(allowed)}")
+if "docker" in man.get("features", "").split():
+    dv = get("docker")
+    if not re.search(r"^\d+\.\d+", dv):
+        bad.append(f"docker: the daemon does not answer the runner user: {dv[:160]!r}, want a server version")
+if man.get("go_version", ""):
+    gv = get("go")
+    if not re.search(r"go version go" + re.escape(man["go_version"]) + r" ", gv):
+        bad.append(f"go: {gv[:120]!r}, want 'go version go{man['go_version']}'")
+    if get("go-file") != man["go_version"]:
+        bad.append(f"/etc/ci-jobvm/go is {get('go-file')[:80]!r}, want {man['go_version']}")
+    env = dict(x.split("=", 1) for x in get("go-env").split() if "=" in x)
+    if env.get("CGO_ENABLED") != "1":
+        bad.append(f"go env CGO_ENABLED is {env.get('CGO_ENABLED')!r}, want 1 (cgo: the -race builds need it)")
+    if not get("go-build").startswith("rc=0"):
+        bad.append(f"a hello-world go build as the runner user did not succeed: {get('go-build')[:160]!r}")
 if "CI_JOBVM_CHECK: DONE" not in text:
     bad.append("the verification VM did not finish")
 for l in text.splitlines():
@@ -5444,6 +5965,12 @@ while [ $# -gt 0 ]; do
             [ $# -ge 2 ] || usage
             RAM_LIMIT_GIVEN=$(ram_limit_ok "$2") || { printf '%s\n\n' "$RAM_LIMIT_GIVEN" >&2; usage; }
             shift 2 ;;
+        --scratch-dir) SCRATCH_DIR=${2:?}; shift 2 ;;
+        --scratch-gb)
+            # likewise: a bad cap is refused before anything is made
+            [ $# -ge 2 ] || usage
+            SCRATCH_GB=$(scratch_gb_ok "$2") || { printf '%s\n\n' "$SCRATCH_GB" >&2; usage; }
+            shift 2 ;;
         --profile) PROFILE_FILE=${2:?}; shift 2 ;;
         --dir) SHELL_DIR=${2:?}; shift 2 ;;
         --) [ "$cmd" = shell ] || { printf 'ci-jobvm: unknown option for %s: --\n\n' "$cmd" >&2; usage; }
@@ -5473,6 +6000,12 @@ fi
 # build` keep theirs on disk.
 if [ -n "$RAM_LIMIT_GIVEN" ] && [ "$cmd" != run ] && [ "$cmd" != dry-run ] && [ "$cmd" != image-verify ]; then
     printf 'ci-jobvm: --ram-limit-gb is an option of run, dry-run and image verify, not of %s\n\n' "$cmd" >&2; usage
+fi
+# --scratch-dir and --scratch-gb go together, and are for the commands that
+# boot a VM on a layer of the run's: run, dry-run, shell.
+if [ -n "$SCRATCH_DIR$SCRATCH_GB" ]; then
+    case "$cmd" in run|dry-run|shell) ;; *) printf 'ci-jobvm: --scratch-dir and --scratch-gb are options of run, dry-run and shell, not of %s\n\n' "$cmd" >&2; usage ;; esac
+    { [ -n "$SCRATCH_DIR" ] && [ -n "$SCRATCH_GB" ]; } || { printf 'ci-jobvm: --scratch-dir needs --scratch-gb, and --scratch-gb needs --scratch-dir\n\n' >&2; usage; }
 fi
 # `shell`: the profile names the image, a command (if any) follows `--`, and
 # --dir is nobody else's — all refused here, whole, before anything is made.
