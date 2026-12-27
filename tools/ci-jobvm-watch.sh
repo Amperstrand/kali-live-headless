@@ -108,6 +108,10 @@
 # for the tunnel; CI_JOBVM_STORE for the store. The watcher runs as root, in
 # the same place the factory does (the chroot, on the HP), and passes its
 # environment on to it.
+#   CI_JOBVM_WATCH_GUARD_LANE  ci-jobvm-watch   the lane this watcher's own gh
+#                   calls carry for a host's gh budget guard (GH_GUARD_LANE) —
+#                   its own, not the factory's (CI_JOBVM_GUARD_LANE names that
+#                   one, and is passed on untouched): each must keep its budget
 #   CI_JOBVM_WATCH_STATE  /run/ci-jobvm-watch   the watcher's pid file, one lock per repository
 #   CI_JOBVM_WATCH_LOGS   $CI_JOBVM_STORE/logs/watch   the factory log per repository
 #
@@ -315,7 +319,7 @@ credential() {
     [ -n "$TOK" ] || { printf 'ci-jobvm-watch: no registration credential — CI_JOBVM_GH_TOKEN_FILE (a file with a token for the repositories, Administration write) or CI_JOBVM_GH_TOKEN; not watching, starting nothing\n' >&2; exit 3; }
     mkdir -p "$STATE_DIR"
     local who
-    if ! who=$(GH_TOKEN="$TOK" gh api user --jq .login 2>"$API_ERR"); then
+    if ! who=$(GH_TOKEN="$TOK" GH_GUARD_LANE="${CI_JOBVM_WATCH_GUARD_LANE:-ci-jobvm-watch}" gh api user --jq .login 2>"$API_ERR"); then
         printf 'ci-jobvm-watch: GitHub does not accept the registration credential: %s — not watching\n' "$(head -n 1 "$API_ERR" | tr -d '\r')" >&2
         exit 3
     fi
@@ -325,10 +329,14 @@ credential() {
 gh_api() {
     # $1 = the path, $2 = a jq expression (optional). gh with the credential
     # in its environment for this one call. A refused call's words go to the
-    # caller through $API_ERR and the status is the call's.
+    # caller through $API_ERR and the status is the call's. The call carries
+    # a lane of its own for a host's gh budget guard (AGENTS.md #46): two
+    # REST calls a tick are 480 an hour for one repository — in no lane, they
+    # would be charged to the default one, shared with every agent's; in
+    # the factory's lane (ci-jobvm-factory) they would empty it.
     local -a a=(gh api "$1")
     [ $# -ge 2 ] && a+=(--jq "$2")
-    GH_TOKEN="$TOK" "${a[@]}"
+    GH_TOKEN="$TOK" GH_GUARD_LANE="${CI_JOBVM_WATCH_GUARD_LANE:-ci-jobvm-watch}" "${a[@]}"
 }
 
 api_error() {
@@ -784,6 +792,9 @@ cmd_self_test() {
     mkdir -p "$tmp/stub"
     cat > "$tmp/stub/gh" <<'G'
 #!/usr/bin/env bash
+# A stand-in: answers with an error; when GH_STUB_LANE names a file it records
+# the lane it was called in and THAT a credential was handed — never which.
+[ -z "${GH_STUB_LANE:-}" ] || printf '%s %s\n' "${GH_GUARD_LANE-<unset>}" "${GH_TOKEN+set}" >> "$GH_STUB_LANE"
 printf '%s\n' "${GH_STUB_SAYS:-HTTP 500: Internal Server Error}" >&2
 exit 1
 G
@@ -811,6 +822,21 @@ G
     out=$(PATH="$tmp/stub:$PATH" TOK=stand-in-not-a-token API_ERR=$tmp/api.err rate_test 2>&1) || die "self-test: the rate-limit pause — $(printf '%s\n' "$out" | tail -1 | cut -c1-200)"
     printf '%s\n' "$out" | grep -q "GitHub's rate limit: pausing for $RATE_PAUSE s" || die "self-test: the log does not say the watcher pauses on GitHub's rate limit"
     echo "ci-jobvm-watch: self-test: a look that fails on GitHub's rate limit (primary or secondary) hands the pause to the loop as its status; any other failure leaves the loop awake"
+    # Every gh call carries a lane of its own for a host's gh budget guard
+    # (AGENTS.md #46): the watcher's — never none (the default lane is every
+    # agent's), never the factory's.
+    lane_of() { # $1 = a file; what the stand-in recorded of one call
+        : > "$1"
+        PATH="$tmp/stub:$PATH" TOK=stand-in-not-a-token API_ERR=$tmp/api.err GH_STUB_LANE="$1" gh_api user --jq .login >/dev/null 2>&1 || true
+        cat "$1"
+    }
+    [ "$(lane_of "$tmp/lane")" = 'ci-jobvm-watch set' ] || die "self-test: a gh call of the watcher does not carry its own lane with the credential in its environment ($(cat "$tmp/lane"))"
+    [ "$(CI_JOBVM_WATCH_GUARD_LANE=another-lane lane_of "$tmp/lane")" = 'another-lane set' ] || die "self-test: CI_JOBVM_WATCH_GUARD_LANE does not name the lane ($(cat "$tmp/lane"))"
+    # the credential check at start: a credential GitHub refuses is exit 3 — said, not watched against for hours — and its call carries the lane too
+    : > "$tmp/lane"; rc=0; out=$(PATH="$tmp/stub:$PATH" CI_JOBVM_GH_TOKEN=stand-in-not-a-token STATE_DIR=$tmp/state API_ERR=$tmp/api.err GH_STUB_LANE=$tmp/lane credential 2>&1) || rc=$?
+    { [ "$rc" = 3 ] && [ "$(cat "$tmp/lane")" = 'ci-jobvm-watch set' ] && printf '%s\n' "$out" | grep -q 'GitHub does not accept the registration credential'; } \
+        || die "self-test: the credential check at start — rc=$rc, lane '$(cat "$tmp/lane")'"
+    echo "ci-jobvm-watch: self-test: every gh call of the watcher carries the lane ci-jobvm-watch (CI_JOBVM_WATCH_GUARD_LANE names another) with the credential in its environment alone"
     rm -rf "$tmp"
     echo "ci-jobvm-watch: self-test: the kinds read from the table; a lock and a log per (repository, kind); a job is ours with ci-jobvm and exactly one kind — counted by kind; no kind, or two, is odd and said; a hosted job is nothing"
     echo "ci-jobvm-watch: self-test finished"
