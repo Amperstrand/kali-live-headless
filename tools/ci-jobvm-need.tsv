@@ -22,4 +22,3 @@ cdk-walletd	1750	build (mipsel-unknown-linux-musl, mipsel_24kc, mipsel-linux-mus
 tollgate-s3-rs	1409	test (VM)	47831509057	2026-12-07
 micronuts	1568	firmware build (ephemeral VM)	48076820637	2026-12-08
 ops	28	smoke (hp-tg01, HP TG01 build root)	52078894636	2026-12-27
-tollgate-module-basic-go	1596	docker pull + the Dockerfile.tollgate builder stage (local mode, HP scratch)	-	2026-12-27

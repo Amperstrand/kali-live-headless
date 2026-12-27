@@ -534,6 +534,11 @@ layer_limit_mb() {
     if [ -n "${SCRATCH_MOUNT:-}" ]; then printf '%s\n' "$((SCRATCH_GB * 1024))"; else printf '%s\n' "${RAM_LIMIT_MB:-0}"; fi
 }
 
+layer_peak_mb() {
+    # The most that place held, as the host saw it (ram_peak_sample).
+    if [ -n "${SCRATCH_MOUNT:-}" ]; then printf '%s\n' "${SCRATCH_PEAK_MB:-0}"; else printf '%s\n' "${RAM_PEAK_MB:-0}"; fi
+}
+
 layer_disk_path() {
     # $1 = a VM's job directory. The path of its copy-on-write layer as the
     # host names it: in the directory (the RAM mount, or local mode's disk)
@@ -3620,6 +3625,9 @@ EOS
     grep -qx "disk=$tmp/chain/scratch/job/disk.qcow2" "$tmp/chain/qemu.env" || die "self-test: the layer's path on the scratch is not handed to the launch chain explicitly"
     [ "$(SCRATCH_MOUNT=$tmp/chain/scratch layer_disk_path "$tmp/chain/job")" = "$tmp/chain/scratch/job/disk.qcow2" ] || die "self-test: layer_disk_path does not name the layer on the scratch"
     [ "$(layer_disk_path "$tmp/chain/job")" = "$tmp/chain/job/disk.qcow2" ] || die "self-test: layer_disk_path names a path on a scratch the run has not"
+    [ "$(SCRATCH_MOUNT='' RAM_PEAK_MB=11 SCRATCH_PEAK_MB=99 layer_peak_mb)" = 11 ] && [ "$(SCRATCH_MOUNT=x SCRATCH_GB=1 RAM_PEAK_MB=11 SCRATCH_PEAK_MB=99 layer_peak_mb)" = 99 ] \
+        || die "self-test: layer_peak_mb does not read the place the layer is on"
+    [ "$(SCRATCH_MOUNT='' RAM_LIMIT_MB=4096 layer_limit_mb)" = 4096 ] && [ "$(SCRATCH_MOUNT=x SCRATCH_GB=3 layer_limit_mb)" = 3072 ] || die "self-test: layer_limit_mb does not name the cap of the place the layer is on"
     grep -qx 'file:serial.log' "$tmp/chain/qemu.args" && grep -qx 'file=seed.iso,if=virtio,media=cdrom,format=raw,readonly=on' "$tmp/chain/qemu.args" \
         || die "self-test: with a scratch the seed or the console left the job directory"
     q3=$(cat "$tmp/chain/job/qemu.pid" 2>/dev/null)
