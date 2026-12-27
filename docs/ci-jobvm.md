@@ -977,7 +977,8 @@ runner user. Sudo never.
 |---|---|
 | `proxy.golang.org`, `sum.golang.org` | every `go build` / `go test` step: test.yml `go-test`, `main-test`, `build-purity`, `deps-and-imports`; count-soak.yml; build-package.yml `compile-binaries`; repro-check.yml `binaries`, `path-parity`. `GOTOOLCHAIN=auto` fetches a toolchain through the proxy as well |
 | `go.dev`, `dl.google.com` | the toolchain tarball the repository's manifest names (`packaging/build-inputs.json`; go.dev redirects to dl.google.com): repro-check.yml "Install pinned Go from manifest", selfhosted-probe.yml "Manifest toolchain fetch", and the image build's `go` feature |
-| Docker Hub | the registry hosts the pulls actually touch — **measured from the proxy log, below** |
+| `storage.googleapis.com` | where a module download is served from: `proxy.golang.org` answers the `.zip` request with a redirect there (`/proxy-golang-org-prod/…`), which the go command follows. Measured: the repository's first `go build ./...` in a job VM was denied 20-odd such fetches and failed on them |
+| `registry-1.docker.io`, `auth.docker.io`, `production.cloudfront.docker.com` | Docker Hub: the registry, its token service, and the host the blobs were served from — each the next refusal in the proxy's log during a real `docker pull alpine:3.20` in a job VM, added one at a time. Needed by build-package.yml (`docker pull alpine:3.20`, `docker run … alpine:edge`), happy-path.yml (`docker pull alpine:3.20`), and repro-check.yml path-parity's `docker build` (its FROM lines: golang:1.26.10-bookworm, debian:bookworm-slim). The exact CDN host, no wildcard: if Docker moves, the proxy log names the new one |
 
 Not added, because the jobs that need them stay on GitHub's hosted runners:
 `nodejs.org` and the npm registry (build-portal, contract-lint, repro-check
@@ -985,6 +986,21 @@ Not added, because the jobs that need them stay on GitHub's hosted runners:
 spec-quote), the OpenWrt feeds and download hosts (repro-check `binaries`' feed
 audit, package-ipk, package-apk), and the release channel's blossom mirrors
 (publish-metadata, verify-publication).
+
+**Not added, and the owner's call — the live Cashu mints.** The `tollwallet` and
+`merchant` module tests (test.yml `go-test`) talk to third-party mints over
+HTTPS: in a job VM the proxy refused `mint.minibits.cash` (46), `kashu.me`
+(36), `mint.westernbtc.com`, `mint.macadamia.cash`, `mint.lnserver.com`,
+`mint.cubabitcoin.org` (36 each) and the fixture names (`mint.example`,
+`mint1.test`, `mint2.test`, `mint.test`, `testmint.example.com`,
+`unreachable.test` — the last meant to fail). Every failing test says the same
+thing — "error adding new mint: network connection issue during fetching active
+keyset from mint" — and one says it in its own skip message: "This test requires
+network access to real mints". So in the VM those two modules fail at the
+egress boundary and for no other reason seen; whether six third-party live
+services belong on a CI allowlist is a decision, not a measurement. Until it
+is made, `go-test` on the HP fails those two lanes (seven of nine pass), or
+the matrix is split.
 
 **The budget question, answered without a push (2026-12-27 08:43Z).** The
 repository's Actions have been stalled since 2026-08-27: 29 runs queued, none
@@ -1001,16 +1017,21 @@ the org looks like. A self-hosted runner does not get past it: the dispatch is
 refused before any job exists. That is the owner's billing decision to make;
 the factory tore down cleanly (runner deregistered, 0 VMs).
 
-**Measured on the HP (2026-12-27):** the `tollgate-module-basic-go` layer on
-the core — `features=go docker`, `go_version=1.26.10` — 194 MB, about 2 min
-40 s; its build VM's egress decisions: `deb.debian.org` ×3 (apt: docker.io,
-docker-cli, buildx), `go.dev` ×1 and `dl.google.com` ×1 (the tarball and its
-redirect) — nothing else asked, nothing refused. In the verification boot:
-`go go version go1.26.10 linux/amd64`, `CGO_ENABLED=1`, `docker
-26.1.5+dfsg1`, `docker-info 26.1.5 overlay2`, `runner groups runner docker`,
-`sudo group 0`. The local-mode proofs (the repository's own build and tests;
-a real pull and build) are recorded below, with their scratch use and the
-proxy's decisions.
+**Measured on the HP (2026-12-27), local mode ("no GitHub"), the layer on a
+120 GiB scratch and a 100 GB VM disk:**
+
+| | |
+|---|---|
+| the image | `tollgate-module-basic-go` layer on the core — `features=go docker`, `go_version=1.26.10` — 194 MB, about 2 min 40 s; the build VM's egress: `deb.debian.org` ×3, `go.dev` ×1, `dl.google.com` ×1, nothing refused. Verification boot: `go go version go1.26.10 linux/amd64`, `CGO_ENABLED=1`, `docker 26.1.5+dfsg1`, `overlay2`, `runner groups runner docker`, `sudo group 0` |
+| the repository's own build and tests (`go build ./...` in `src`, then `go test ./... -count=1 -race` per module of test.yml's matrix, then the main package with `-tags testenv`) | build 33 s; 7 of 9 modules `ok` (config_manager 17 s, utils 1 s, tollgate-cli 11 s, lightning 1 s, tollgate_protocol 2 s, valve 11 s, wireless_gateway_manager 9 s), `tollwallet` 60 s and `merchant` 343 s FAIL on the mints (above); the main package `ok` 21 s; VM wall 547 s; layer 1016 MiB on the scratch, its most 1005 of 122880 MiB; 353 egress decisions, every refusal a mint |
+| Docker | `docker pull alpine:3.20` 14 s, `docker run --rm alpine:3.20` ok, and the repository's own `tests/cloud-lab/Dockerfile.tollgate --target builder` built in 59 s (its `-o /tmp/out` client export then failed on a read-only module-cache path — a BuildKit local-export quirk of Debian's 0.13.1, the path-parity job's own; the image built); VM wall 87 s; layer 1596 MiB, the scratch's most 1585 of 122880 MiB; 20 decisions — `registry-1.docker.io` ×9, `production.cloudfront.docker.com` ×5, `auth.docker.io` ×2, `proxy.golang.org` ×3, `storage.googleapis.com` ×1 — none refused. The daemon was proxied through the run's own port and restarted by the VM's start-up script (`docker daemon proxied through 10.0.2.100:<port>`) |
+| the cap bites on disk | `dry-run --scratch-gb 1`: the fill probe wrote 768 MiB and got `Input/output error` under the cap (the host saw 990 of 1024 MiB), `VERDICT: PASS`; `--scratch-gb 120`: 2048 MiB without failure (2073 of 122880), `VERDICT: PASS`; both unmounted, image file and loop device gone |
+| the budget question | answered without a push, above |
+
+Local mode now keeps the proxy's decisions (`$CI_JOBVM_STORE/logs/<vm>-egress.log`)
+and names every refused host in a note: the measurement an allowlist entry must
+come from. The profile has no row in `tools/ci-jobvm-need.tsv` yet — a row
+names a GitHub run; the local measurements are here.
 
 ## 8. The stick
 
