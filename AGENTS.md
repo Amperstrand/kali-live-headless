@@ -14,6 +14,27 @@ green. `tools/github-runner-install.sh`, rule 40 below and the runner chapters o
 hand. Any CI that ever runs on our hardware again must be **manually approved AND
 manually triggered**.
 
+**Amended 2026-12-27 (owner decision, recorded in Amperstrand/ops
+`state/decisions.tsv`; the scope is docs/ci-jobvm.md section 7, "JIT on the
+HP").** On an always-on CI machine of ours the factory is no longer started
+only by hand: `tools/ci-jobvm-watch.sh` polls GitHub for queued jobs and
+starts one factory per repository per kind — for **private** repositories of
+Amperstrand only, and `tools/ci-jobvm-orgs.txt` names the organisations any
+of this tooling accepts at all (an organisation is added to it only on the
+owner's word). Everything else above stands: one VM per job, the one-time
+registration, the tunnel as the only way out, the allowlist; no standing
+runner, and the `legion-vm` fleet is not restored by this. A test that is not
+on the watcher's list is still run by hand — do not "restore" a runner, and
+do not stop the watcher as a violation of the 2026-12-04 rule either.
+
+**And nothing automatic says FAIL in public (owner ruling, 2026-12-27).**
+Where our tooling posts a verdict — only on a repository of OpenTollGate or
+Amperstrand — it posts a PASS, on positive evidence; anything else is held for
+review and leaves the machine by hand only (`tools/ci-manual.sh`: `HELD.md`,
+`HELD.tsv`, `post-held`, the kill switch `~/.config/ci-jobvm/POSTING_ENABLED`).
+The rule and the incident behind it: docs/ci-jobvm.md, "Posting to public
+repositories".
+
 ## Architecture rule (the one that matters)
 
 This repo is a **thin overlay on the official upstream**
