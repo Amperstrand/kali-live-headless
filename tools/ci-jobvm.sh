@@ -2999,7 +2999,7 @@ V
         ( load_profile "$tmp/t.sh"; load_core; EFF_RUST_TOOLCHAIN='' EFF_RUST_COMPONENTS='' EFF_RUST_TARGETS=''; guest_project_script 3128 ) > "$tmp/p" 2>/dev/null
         grep -q 'curl -fsSL --retry 3 -o /tmp/go.tgz https://go.dev/dl/go1.26.10.linux-amd64.tar.gz' "$tmp/p" && grep -q "^ *echo '$gosha  /tmp/go.tgz' | sha256sum -c" "$tmp/p" \
             || die "self-test: the go feature does not fetch the pinned tarball and check the pinned digest"
-        grep -q '^apt_install docker.io docker-buildx$' "$tmp/p" || die "self-test: the docker feature does not install docker.io and buildx"
+        grep -q '^apt_install docker.io docker-cli docker-buildx$' "$tmp/p" || die "self-test: the docker feature does not install the daemon (docker.io), the CLI (docker-cli) and buildx"
         grep -q "usermod -aG docker runner" "$tmp/p" && grep -q "systemctl enable docker" "$tmp/p" \
             || die "self-test: the docker feature does not put the runner in the docker group and enable the daemon"
         grep -qE 'usermod [^|]*sudo|adduser [^|]*sudo|chmod [^|]*docker[.]sock|sudoers|NOPASSWD' "$tmp/p" && die "self-test: the docker feature grants sudo or loosens the socket"
@@ -4812,7 +4812,9 @@ feature_apt() {
     case "$1" in
         rust|cargo-tools|crates-cache|go) ;;
         pcsclite) echo libpcsclite-dev ;;
-        docker) echo docker.io docker-buildx ;;
+        # docker.io is the daemon alone on Debian 13: the CLI is docker-cli,
+        # a Recommends of it — and nothing here installs recommends.
+        docker) echo docker.io docker-cli docker-buildx ;;
         *) die "unknown feature '$1' (known: $(feature_list))" ;;
     esac
 }
@@ -5725,7 +5727,7 @@ echo "CI_JOBVM_CHECK: go-file $(cat /etc/ci-jobvm/go 2>&1)"
 ge=''
 for k in GOPATH GOCACHE CGO_ENABLED GOTOOLCHAIN; do ge="$ge$k=$(runuser -u runner -- env PATH="/home/runner/.cargo/bin:$PATH" go env "$k" 2>&1 | tr '\n' ' ' | sed 's/ *$//') "; done
 echo "CI_JOBVM_CHECK: go-env $ge"
-d=$(mktemp -d) && chmod 755 "$d" && printf 'package main\\nfunc main() {}\\n' > "$d/main.go"
+d=$(mktemp -d) && chmod 755 "$d" && printf 'package main\nfunc main() {}\n' > "$d/main.go" && printf 'module probe\n' > "$d/go.mod"
 gob=$(cd "$d" && runuser -u runner -- env PATH="/home/runner/.cargo/bin:$PATH" go build -o /dev/null . 2>&1); grc=$?
 echo "CI_JOBVM_CHECK: go-build rc=$grc $gob"
 rm -rf "$d"
