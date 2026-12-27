@@ -2,7 +2,13 @@
 # the dependencies it adds. Versions it does not name come from the core.
 PROFILE_NAME=cdk-walletd
 PROFILE_LAYER=project
-PROFILE_FEATURES="rust cargo-tools"
+# docker: build-packages.yml's build job packages with it (scripts/make-apk.sh:
+# `docker run … alpine:edge apk mkpkg`) and its x86_64 leg smoke-tests the
+# package in `openwrt/rootfs:x86-64-openwrt-25.12` (owner, 2026-12-27: the
+# image is supposed to carry the toolchain, not each job installing it).
+# Docker Hub's hosts are on the allowlist; the job VM's start-up script gives
+# the daemon the run's proxy.
+PROFILE_FEATURES="rust cargo-tools docker"
 # build-packages: the C cross toolchains its build scripts and strip steps
 # name, and gh — the mipsel leg fetches its musl.cc toolchain from a release
 # asset of this (private) repository. The mipsel target itself is not an
