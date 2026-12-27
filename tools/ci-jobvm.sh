@@ -5887,7 +5887,10 @@ echo "CI_JOBVM_CHECK: sudo group $(id -nG runner 2>/dev/null | grep -cw sudo)"
 echo "CI_JOBVM_CHECK: toolchain-file $(cat /etc/ci-jobvm/toolchain 2>&1)"
 # Go, when the image has it: the version the runner sees, and the image's own
 # record of it (/etc/ci-jobvm/go). `go env` as the runner: cgo enabled (the
-# -race builds of the tollgate tests need it), and a writable cache.
+# -race builds of the tollgate tests need it), and a writable cache. An image
+# without Go says so once and probes nothing (the judge asks only a manifest
+# with go_version).
+if command -v go >/dev/null 2>&1; then
 echo "CI_JOBVM_CHECK: go $(p go version 2>&1)"
 echo "CI_JOBVM_CHECK: go-file $(cat /etc/ci-jobvm/go 2>&1)"
 ge=''
@@ -5897,6 +5900,9 @@ d=$(mktemp -d) && chmod 755 "$d" && printf 'package main\nfunc main() {}\n' > "$
 gob=$(cd "$d" && runuser -u runner -- env PATH="/home/runner/.cargo/bin:$PATH" go build -o /dev/null . 2>&1); grc=$?
 echo "CI_JOBVM_CHECK: go-build rc=$grc $gob"
 rm -rf "$d"
+else
+echo "CI_JOBVM_CHECK: go none (the image has no Go)"
+fi
 # Docker, when the image has it: the daemon answers the runner user. No
 # network is needed for that, so the verification boot (which has none) can
 # prove it: the daemon starts at boot; waited for here, with a bound.
