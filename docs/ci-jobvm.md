@@ -873,6 +873,8 @@ directory (owner's call; it is the base image's line of trust).
 | the real job: `Amperstrand/ops` run 52078894636, job `smoke` (push to the scratch branch `hp-tg01-smoke`) | queued 08:04:37Z; the watcher's next tick, 08:04:45Z, started one factory (session `ci-a5fca1a7`, `[self-hosted, Linux, X64, ci-jobvm, ci-a5fca1a7, hp-tg01]`, `--jobs 1`); 08:05:03Z it saw the job still queued and **refused a second factory** (`a factory holds the lock`); GitHub assigned the job to `ci-jobvm-20261227T080450Z-41364`; **success** at 08:05:27Z — 13 s of job, 42 s of VM, 28 MiB of layer (the `ops` profile's first row in `tools/ci-jobvm-need.tsv`); the factory exited 0 (`1 job(s). Egress decisions: 20`) |
 | what the job VM talked to | its proxy log: 20 decisions, every one `ALLOW` to GitHub's own hosts (`*.actions.githubusercontent.com`, `codeload.github.com`, `github.com`, `productionresultssa12.blob.core.windows.net`) — nothing refused because nothing else was asked |
 | after | `status --repo`: no layer mount, 0 leftover layers, 0 job VMs, 1 checked runner log; on the host: 0 QEMU, 0 processes of the VM user, `/run/ci-jobvm` empty, the lock released; the watcher back to idle ticks |
+| `stop` against a live factory (run 52080067453, a 150 s step, since reverted) | with the job `in_progress` in its VM, `ci-jobvm-watch.sh stop` → the watcher TERMed the factory's own pid → the factory's own teardown (layer 20 MiB deleted, VM gone, `exit 0`), the watcher waited for the lock holder, the tunnel down; on the host 0 QEMU, 0 mounts, lock free. GitHub answered the deregistration `422 — currently running a job` (the job was still in flight to it) and kept the job `in_progress` and the runner `offline busy=true` until its own lost-runner timeout — GitHub's clock, not ours |
+| the clean smoke again, after the stop test (run 52080799993, 08:22Z) | the restarted watcher took it on its first tick: `success`, job 08:22:45Z → 08:23:00Z on `ci-jobvm-20261227T082216Z-45707`, 28 MiB layer, 20 egress decisions, `exit 0`; afterwards everything gone again |
 
 **The isolation, from inside a job VM (`dry-run`, the commands the guest
 runs — `curl -s -o /dev/null -m 15 -w '%{http_code}' …`; the host address
@@ -1004,7 +1006,11 @@ registration, deny-by-default egress with a log.
   locks); a job that never gets a runner (`--jobs` counts it, and the factory
   keeps a VM for it until the idle timeout replaces it and the max lifetime
   ends the run); a run that is `in_progress` with a later job queued (looked
-  into, never observed); the hub peer is live only (inr2's disk was full).
+  into, never observed); the hub peer is live only (inr2's disk was full). And a job the
+  watcher's `stop` interrupts stays `in_progress` on GitHub, its runner
+  `offline busy=true`, until GitHub's own lost-runner timeout concludes it —
+  the VM and the layer are gone at once on our side (measured 2026-12-27:
+  still `in_progress` seven minutes after the stop).
 - No hardware passthrough (`hostusb`/`vfio`): a job cannot touch a board.
 - The prototype host's own networking is untouched, which also means its
   egress is the site uplink — not a tunnel.
