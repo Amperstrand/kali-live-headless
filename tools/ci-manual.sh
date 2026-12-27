@@ -610,6 +610,15 @@ publish_file() {
     done < "$SERVERS_FILE"
     [ "$n" -ge 1 ]
 }
+published_jobs_script() {
+    # $1 = a run directory. The job script as it ran, with the two addresses
+    # the isolation probe needs in the VM withheld — the host's own LAN
+    # address and its default gateway (guest_script writes them first). They
+    # are the machine's, not the public's: the logs archive goes to Blossom
+    # and its URL to a pull request. The run directory keeps the script as
+    # it ran; only the archive carries this copy.
+    sed -E 's/^(CI_MANUAL_HOST_IP|CI_MANUAL_LAN_IP)=.*/\1=<withheld: the host'"'"'s own address>/' "$1/vm-jobs.sh" 2>/dev/null
+}
 first_upload() {
     # $1 = a file. The first "url<TAB>sha256" publish_file prints, or
     # nothing (status 1). The WHOLE output is read first: piped to
@@ -694,9 +703,13 @@ publish_run() {
         fi
     # relative to out/: an absolute pattern would match the root (/scratch/ci-manual) itself
     done < <(cd "$RUN_DIR/out" 2>/dev/null && find .ci-out -type f ! -path '.ci-out/ci-manual/*' | sort)
-    # the logs: one archive — the job logs, the results, the console
+    # the logs: one archive — the job logs, the results, the console, and
+    # the job script with its two probe addresses withheld
+    # (published_jobs_script): the host's own LAN address and its gateway
+    # go into the VM for the isolation probe, and are not the public's
+    published_jobs_script "$RUN_DIR" > "$RUN_DIR/vm-jobs.published.sh" 2>/dev/null || true
     # shellcheck disable=SC2046
-    tar -czf "$RUN_DIR/logs.tgz" -C "$RUN_DIR" results.tsv vm-jobs.sh console.log $(cd "$RUN_DIR" 2>/dev/null && ls -d out/.ci-out/ci-manual/logs 2>/dev/null) 2>/dev/null || true
+    tar -czf "$RUN_DIR/logs.tgz" -C "$RUN_DIR" results.tsv vm-jobs.published.sh console.log $(cd "$RUN_DIR" 2>/dev/null && ls -d out/.ci-out/ci-manual/logs 2>/dev/null) 2>/dev/null || true
     total=$((total + 1))
     if line=$(first_upload "$RUN_DIR/logs.tgz") && [ -n "$line" ]; then
         printf 'ci-manual/logs.tgz\t%s\t%s\t%s\t%s\n' "$(basename "$RUN_DIR/logs.tgz")" "$(stat -c %s "$RUN_DIR/logs.tgz")" "${line#*$'\t'}" "${line%%$'\t'*}" >> "$RUN_DIR/published.tsv"; ok=$((ok + 1))
@@ -934,6 +947,16 @@ N
     [ -z "$out" ] || die "self-test: a refusal came back as data ($out)"
     RUN_DIR=$save_run KEY_FILE=$save_key NAK=$save_nak SERVERS_FILE=$save_servers
     echo "ci-manual: self-test: publish_file prints data only — a refusal or a wrong sha256 is said on stderr, never read as a URL; the sha256 is the file's own; a file two servers took is published"
+    # the logs archive: the job script with the host's own two probe addresses withheld, nothing else changed
+    mkdir -p "$tmp/redact"
+    printf '%s\n' 'CI_MANUAL_HOST_IP=192.0.2.10' 'CI_MANUAL_LAN_IP=192.0.2.1' 'export CI_MANUAL_SHA SOURCE_DATE_EPOCH' 'run_job a b' > "$tmp/redact/vm-jobs.sh"
+    out=$(published_jobs_script "$tmp/redact")
+    withheld='<withheld: the host'"'"'s own address>'
+    [ "$(printf '%s\n' "$out" | sed -n '1,2p')" = "CI_MANUAL_HOST_IP=$withheld"$'\n'"CI_MANUAL_LAN_IP=$withheld" ] || die "self-test: the probe addresses are not withheld from the published script ($out)"
+    printf '%s' "$out" | grep -q '192[.]0[.]2[.]' && die "self-test: a probe address survived in the published script"
+    [ "$(printf '%s\n' "$out" | sed -n '3,4p')" = "$(printf '%s\n' 'export CI_MANUAL_SHA SOURCE_DATE_EPOCH' 'run_job a b')" ] || die "self-test: the published script differs beyond the two addresses"
+    [ "$(sed -n '1p' "$tmp/redact/vm-jobs.sh")" = 'CI_MANUAL_HOST_IP=192.0.2.10' ] || die "self-test: the run directory's script was changed"
+    echo "ci-manual: self-test: the logs archive carries the job script with the host's own two probe addresses withheld, and nothing else changed"
     # The verdict is asymmetric, and the poster has a kill switch: a pass
     # only on positive evidence — one missing piece holds the run — and
     # nothing is posted without the switch, whatever the verdict. A stand-in
