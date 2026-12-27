@@ -1,0 +1,15 @@
+# What a job asks a ci-jobvm VM for: a KIND of VM, never a machine (owner
+# decision 2026-12-27). A workflow writes
+#     runs-on: [self-hosted, ci-jobvm, rust]
+# and the watcher starts a factory whose VMs carry that kind's label;
+# `ci-jobvm.sh run --kind rust` does the same by hand. The kind names the
+# image every repository gets for it (tools/ci-jobvm-profiles/<profile>.sh,
+# built as golden-<profile>.qcow2) — unless the repository has a project
+# layer of its own that serves the kind (exact cargo tools, a crates cache):
+# then that layer is used for the kind in that repository, and said so.
+# One row per kind; a kind is a runner label: [a-z][a-z0-9-]*, at most 40.
+#
+# kind	profile	what the image carries
+rust	core	the Rust toolchain the core carries — rustc, cargo, clippy, rustfmt at the fleet's pinned version
+python	ops	python3 — the core's (the ops layer adds nothing to it)
+go	tollgate-module-basic-go	Go at the pinned version (go.dev/dl, digest-checked) and Docker

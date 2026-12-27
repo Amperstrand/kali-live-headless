@@ -41,7 +41,7 @@
 #   tools/ci-jobvm.sh dry-run [--image IMAGE] [--smp N] [--mem MB] [--ram-limit-gb N]
 #                      [--scratch-dir DIR --scratch-gb N]
 #   tools/ci-jobvm.sh run --repo OWNER/NAME [--session-label L] [--jobs N]
-#                      [--label L]... [--standing-label L] [--image IMAGE]
+#                      [--kind K] [--label L]... [--standing-label L] [--image IMAGE]
 #                      [--smp N] [--mem MB] [--disk-gb N] [--idle-timeout S]
 #                      [--job-timeout S] [--max-lifetime S] [--ram-limit-gb N]
 #                      [--scratch-dir DIR --scratch-gb N]
@@ -163,6 +163,13 @@
 #   --label   extra runner label (repeatable). Jobs target ONE run: its
 #               session label is part of the address:
 #               runs-on: [self-hosted, Linux, X64, ci-jobvm, <session label>]
+#   --kind K   the kind of VM this run's jobs ask for — a runner label, one
+#               of tools/ci-jobvm-kinds.tsv (rust, python, go) — registered
+#               right after the session label, and what picks the image: the
+#               repository's own layer when it serves the kind (its exact
+#               cargo tools, its crates cache), else the kind's own image.
+#               A job asks with runs-on: [self-hosted, ci-jobvm, K] — a KIND
+#               of VM, never a machine (owner decision 2026-12-27). (run only.)
 #   --standing-label L   the machine's own runner label, so a job can ask for
 #               the machine by name — runs-on: [self-hosted, Linux, X64,
 #               ci-jobvm, hp-tg01] — while the session label still names one
@@ -361,6 +368,8 @@ SCRATCH_MOUNT=            # this run's scratch mount (scratch_mount): empty unti
 SCRATCH_IMG=              # the sparse file the scratch mount is a loop of; deleted with the mount
 SCRATCH_PEAK_MB=0         # the most this run's scratch held while a VM ran, as the host saw it (MiB)
 SCRATCH_PEAK_SAID=        # set once the run's line about that most was printed
+KIND=                     # --kind: the kind of VM a run's jobs ask for (tools/ci-jobvm-kinds.tsv); a label beside the session label, and what picks the image
+KINDS_TSV=$HERE/ci-jobvm-kinds.tsv
 SHELL_TARBALL=checkout.tar
 SHELL_TARBALL_MAX=2147483647     # bytes: a file over 2 GiB does not go onto the ISO 9660 seed disc whole (genisoimage's own account) # `shell`: the checkout, as one file on the seed disc
 BOOT_TIMEOUT=120          # `shell`: a VM that has not reached its start-up script by then is ended
@@ -1826,6 +1835,13 @@ jit_request_body() {
         standing_label_ok "$STANDING_LABEL" >/dev/null || die "not a standing label: $(printf '%q' "$STANDING_LABEL") — lower-case letters, digits and \"-\", a letter or digit first, 2–40 characters, never a session label's shape"
         set -- "$1" "$2" "$STANDING_LABEL" "${@:3}"
     fi
+    # The kind (what a job asks for: runs-on [self-hosted, ci-jobvm, rust])
+    # right after the session label — validated again, as the standing label
+    # is, so no run registers a kind this host does not know.
+    if [ -n "${KIND:-}" ]; then
+        kind_ok "$KIND" >/dev/null || die "not a kind: $(printf '%q' "$KIND") — a runner label this host knows ($(kind_list | tr '\n' ' '))"
+        set -- "$1" "$2" "$KIND" "${@:3}"
+    fi
     python3 - "$LABEL" "$@" <<'PY'
 import json, sys
 lane, name, session, *extra = sys.argv[1:]
@@ -2065,7 +2081,17 @@ cmd_run() {
     [ -n "$REPO_SLUG" ] || usage
     # The image built for this repository, if there is exactly one. With
     # several projects on a host, "the newest image" is the wrong default.
-    if [ -z "${IMAGE:-}" ]; then
+    if [ -z "${IMAGE:-}" ] && [ -n "$KIND" ]; then
+        # The kind picks the image: the repository's own layer when it serves
+        # the kind, else the kind's own. (No fallback to "the newest image".)
+        pick=$(image_for_kind "$REPO_SLUG" "$KIND") || exit 3
+        IMAGE=$pick
+        if [ "$(man_get "${IMAGE%.qcow2}.manifest" project_repo)" = "$REPO_SLUG" ]; then
+            log "image for the kind $KIND in $REPO_SLUG: $(basename "$IMAGE") — the repository's own layer, built $(man_get "${IMAGE%.qcow2}.manifest" built)"
+        else
+            log "image for the kind $KIND: $(basename "$IMAGE") — the kind's own image (profile $(man_get "${IMAGE%.qcow2}.manifest" profile)), built $(man_get "${IMAGE%.qcow2}.manifest" built)"
+        fi
+    elif [ -z "${IMAGE:-}" ]; then
         pick=$(image_for_repo "$REPO_SLUG") || exit 3
         if [ -n "$pick" ]; then
             IMAGE=$pick
@@ -2120,6 +2146,7 @@ cmd_run() {
     sleep 0.5
     kill -0 "$PROXY_PID" 2>/dev/null || die "the egress proxy did not start"
     local labels="$LABEL, $SESSION_LABEL"
+    [ -n "$KIND" ] && labels="$labels, $KIND"
     [ -n "$STANDING_LABEL" ] && labels="$labels, $STANDING_LABEL"
     [ ${#EXTRA_LABELS[@]} -gt 0 ] && labels="$labels, ${EXTRA_LABELS[*]}"
     FACTORY_STARTED=$(date +%s)
@@ -3359,6 +3386,50 @@ VLOG
     python3 -c 'import json,sys; b = json.load(open(sys.argv[1])); assert b["labels"] == ["self-hosted", "Linux", "X64", "ci-jobvm", "ci-0badf00d", "hp-tg01"], b' "$tmp/gh.body" \
         || die "self-test: the body mint_jit sends does not carry the standing label after the session label"
     echo "ci-jobvm: self-test: a run with a standing label registers every VM as [self-hosted, Linux, X64, ci-jobvm, <session label>, <standing label>] — and nothing malformed or session-shaped reaches a registration"
+    # A kind (2026-12-27): what a job asks for — a runner label this host
+    # knows (tools/ci-jobvm-kinds.tsv), right after the session label; what
+    # picks the image — the repository's own layer when it serves the kind,
+    # else the kind's own image; never a machine.
+    for bad in '' HP h-p 'rust_' ci-0badf00d "$(printf 'a%.0s' $(seq 41))" no-such-kind; do
+        ( kind_ok "$bad" ) >/dev/null 2>&1 && die "self-test: accepted as a kind: $(printf '%q' "$bad")"
+    done
+    [ "$(kind_ok rust)" = rust ] && [ "$(kind_ok python)" = python ] && [ "$(kind_ok go)" = go ] || die "self-test: a known kind is refused"
+    [ "$(kind_list | sort | tr '\n' ' ')" = "go python rust " ] || die "self-test: the kinds table does not read as go python rust (got: $(kind_list | tr '\n' ' '))"
+    [ "$(kind_profile rust)" = core ] && [ "$(kind_profile python)" = ops ] && [ "$(kind_profile go)" = tollgate-module-basic-go ] || die "self-test: a kind does not name the profile whose image serves it"
+    [ -z "$(kind_profile no-such-kind)" ] || die "self-test: an unknown kind names a profile"
+    # the kinds an image serves: written by the build, else derived from what it carries
+    printf 'profile=t\nlayer=project\nfeatures=rust cargo-tools\n' > "$tmp/m.kinds"
+    [ "$(manifest_kinds "$tmp/m.kinds" | tr '\n' ' ')" = "rust python " ] || die "self-test: a rust image's kinds are not derived as rust python (got: $(manifest_kinds "$tmp/m.kinds"))"
+    printf 'profile=t\nlayer=project\nfeatures=go docker\n' > "$tmp/m.kinds"
+    [ "$(manifest_kinds "$tmp/m.kinds" | tr '\n' ' ')" = "go python " ] || die "self-test: a go image's kinds are not derived as go python (got: $(manifest_kinds "$tmp/m.kinds"))"
+    printf 'profile=t\nlayer=project\nfeatures=go\nkinds=go special\n' > "$tmp/m.kinds"
+    [ "$(manifest_kinds "$tmp/m.kinds")" = "go special" ] || die "self-test: the kinds a build wrote are not read as written"
+    store_kinds=$STORE
+    core_fake "$tmp"
+    printf 'profile=x\nlayer=project\nfeatures=rust\nproject_repo=Amperstrand/x\n' > "$STORE/golden-x.manifest"
+    qemu-img create -q -f qcow2 -b "$STORE/golden-core.qcow2" -F qcow2 "$STORE/golden-x.qcow2" 1M
+    qemu-img create -q -f qcow2 "$STORE/golden-ops.qcow2" 1M; printf 'profile=ops\nlayer=project\nfeatures=rust\n' > "$STORE/golden-ops.manifest"
+    [ "$(image_for_kind Amperstrand/x rust)" = "$STORE/golden-x.qcow2" ] || die "self-test: a repository's own layer that serves the kind is not the kind's image in that repository"
+    [ "$(image_for_kind Amperstrand/y rust)" = "$STORE/golden-core.qcow2" ] || die "self-test: a repository without a layer does not get the kind's own image"
+    [ "$(image_for_kind Amperstrand/x python)" = "$STORE/golden-ops.qcow2" ] || die "self-test: a kind the repository's layer does not serve falls back to the kind's own image (got: $(image_for_kind Amperstrand/x python))"
+    ( image_for_kind Amperstrand/x go ) >/dev/null 2>&1 && die "self-test: a kind with no image to boot was accepted"
+    err=$(image_for_kind Amperstrand/x go 2>&1) || true
+    case "$err" in *'no image serves the kind go'*'image build --profile tools/ci-jobvm-profiles/tollgate-module-basic-go.sh'*) ;; *) die "self-test: a missing kind image is not said with what to build (got: $err)" ;; esac
+    printf 'profile=z\nlayer=project\nfeatures=rust\nproject_repo=Amperstrand/x\n' > "$STORE/golden-z.manifest"
+    qemu-img create -q -f qcow2 -b "$STORE/golden-core.qcow2" -F qcow2 "$STORE/golden-z.qcow2" 1M
+    ( image_for_kind Amperstrand/x rust ) >/dev/null 2>&1 && die "self-test: two layers serving the kind were accepted without --image"
+    STORE=$store_kinds
+    echo "ci-jobvm: self-test: a kind is a known runner label; an image's kinds are read or derived; a repository's layer that serves the kind is its image there, else the kind's own; none to boot, or two, is refused"
+    # the label set: [self-hosted, Linux, X64, ci-jobvm, <session>, <kind>, <standing>, extras]
+    ( KIND=rust STANDING_LABEL=hp-tg01 jit_request_body ci-jobvm-t ci-0badf00d hw-x ) > "$tmp/jit.json"
+    python3 -c 'import json,sys; b = json.load(open(sys.argv[1])); assert b["labels"] == ["self-hosted", "Linux", "X64", "ci-jobvm", "ci-0badf00d", "rust", "hp-tg01", "hw-x"], b' "$tmp/jit.json" \
+        || die "self-test: the kind does not sit right after the session label, before the standing label and the extras"
+    ( KIND=python jit_request_body ci-jobvm-t ci-0badf00d ) > "$tmp/jit.json"
+    python3 -c 'import json,sys; b = json.load(open(sys.argv[1])); assert b["labels"] == ["self-hosted", "Linux", "X64", "ci-jobvm", "ci-0badf00d", "python"], b' "$tmp/jit.json" \
+        || die "self-test: a kind alone is not carried after the session label"
+    ( KIND=HP-TG01 jit_request_body ci-jobvm-t ci-0badf00d ) >/dev/null 2>&1 && die "self-test: a malformed kind set behind the parser's back reached a registration"
+    ( KIND=no-such-kind jit_request_body ci-jobvm-t ci-0badf00d ) >/dev/null 2>&1 && die "self-test: an unknown kind set behind the parser's back reached a registration"
+    echo "ci-jobvm: self-test: a run with a kind registers every VM as [self-hosted, Linux, X64, ci-jobvm, <session label>, <kind>] — before the standing label and the extras; nothing malformed or unknown reaches a registration"
     # ... and this shell's environment is left as it was: the credential is
     # given per call, never put into the environment of the shell itself.
     ( EXTRA_LABELS=(); before=${GH_TOKEN-<unset>}; REG_TOKEN=self-test-no-token
@@ -3750,6 +3821,17 @@ LIMITS
     out=$(CI_JOBVM_MOUNTS="$tmp/mounts.scratch" ram_mounts)
     [ "$out" = "/run/ci-jobvm/x rw,size=1024k" ] || die "self-test: a scratch mount is listed as a RAM layer mount (got: $(printf '%s' "$out" | tr '\n' '|'))"
     echo "ci-jobvm: self-test: --scratch-dir and --scratch-gb are refused whole before anything else — one without the other, a cap that is not a whole GiB, on a command that has them not — and only a loop-mounted ext4 beside this tool's image counts as a scratch"
+    for k in '' HP no-such-kind; do
+        rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" run --repo Amperstrand/x --kind "$k" 2>&1 >/dev/null) || rc=$?
+        { [ "$rc" = 2 ] && case "$out" in *'--kind must be a runner label'*|*'unknown kind'*) true;; *) false;; esac; } \
+            || die "self-test: run did not refuse --kind '$k' before anything else (rc=$rc)"
+    done
+    rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" run --repo Amperstrand/x --kind rust 2>&1 >/dev/null) || rc=$?
+    { [ "$rc" != 2 ] && case "$out" in *'no CI network'*) true;; *) false;; esac; } \
+        || die "self-test: --kind rust did not pass validation — the refusal is about something else (rc=$rc: $(printf '%s' "$out" | tail -1 | cut -c1-160))"
+    rc=0; out=$("$0" status --repo o/r --kind rust 2>&1 >/dev/null) || rc=$?
+    { [ "$rc" = 2 ] && case "$out" in *'--kind is an option of run'*) true;; *) false;; esac; } || die "self-test: status did not refuse --kind, an option it has not (rc=$rc)"
+    echo "ci-jobvm: self-test: --kind is refused whole before anything else — malformed, unknown, on a command that has it not — and a known one passes"
     rc=0; out=$("$0" --help 2>&1) || rc=$?
     { [ "$rc" = 2 ] && case "$out" in *'[--ram-limit-gb N]'*'a third of the memory available when the run'*'starts, never below 2.'*) true;; *) false;; esac; } \
         || die "self-test: the usage does not say what --ram-limit-gb bounds and what its default is (rc=$rc)"
@@ -5247,6 +5329,74 @@ runner_eol_check() {
     log "note: runner $v is retired on $at ($left days left) — plan to rebuild the images"
 }
 
+# --- kinds: what a job asks for — a kind of VM, never a machine ----------------
+
+kind_list() { awk -F'\t' '!/^[[:space:]]*#/ && NF >= 2 { print $1 }' "$KINDS_TSV" 2>/dev/null; }
+
+kind_ok() {
+    # $1 = the value of --kind. A runner label — a lower-case letter or a
+    # digit first, then lower-case letters, digits and "-", at most 40 — and
+    # one this host knows (tools/ci-jobvm-kinds.tsv): an unknown kind would be
+    # a label no watcher ever starts a factory for, and a job waiting forever.
+    # Prints the kind, or with status 1 why the value is refused.
+    local why=
+    case "$1" in
+        '') why='it is empty' ;;
+        *[!abcdefghijklmnopqrstuvwxyz0123456789-]*) why='it has a character other than a lower-case letter, a digit or "-"' ;;
+        [!abcdefghijklmnopqrstuvwxyz0123456789]*) why='it does not start with a letter or a digit' ;;
+        ????????????????????????????????????????*) why='it has more than 40 characters' ;;
+    esac
+    [ -z "$why" ] || { printf 'ci-jobvm: --kind must be a runner label — [a-z0-9][a-z0-9-]{0,39} — %s: %q\n' "$why" "$1"; return 1; }
+    has_word "$(kind_list | tr '\n' ' ')" "$1" || { printf 'ci-jobvm: unknown kind %q — this host knows: %s (tools/ci-jobvm-kinds.tsv)\n' "$1" "$(kind_list | tr '\n' ' ')"; return 1; }
+    printf '%s\n' "$1"
+}
+
+kind_profile() {
+    # $1 = a kind. The profile whose image serves it for every repository.
+    awk -F'\t' -v k="$1" '!/^[[:space:]]*#/ && $1 == k { print $2; exit }' "$KINDS_TSV" 2>/dev/null
+}
+
+manifest_kinds() {
+    # $1 = a manifest. The kinds its image serves: `kinds=` when the build
+    # wrote it; else derived from what the image says it carries — the rust
+    # feature serves rust, the go feature serves go, and python3 (the core's
+    # package list says so) serves python — so an image built before kinds
+    # existed is still placed right.
+    local k
+    k=$(man_get "$1" kinds)
+    if [ -n "$k" ]; then printf '%s\n' "$k"; return 0; fi
+    has_word "$(man_get "$1" features)" rust && printf 'rust '
+    has_word "$(man_get "$1" features)" go && printf 'go '
+    grep -qs '^python3=' "${1%.manifest}.packages" 2>/dev/null || grep -qs '^python3=' "$STORE/golden-core.packages" 2>/dev/null
+    [ $? -eq 0 ] && printf 'python'
+    printf '\n'
+}
+
+image_for_kind() {
+    # $1 = OWNER/NAME, $2 = a kind. Prints the image a run of that kind boots
+    # for that repository: the repository's own project layer, when exactly
+    # one serves the kind (its exact cargo tools, its crates cache); else the
+    # kind's own image — the profile the kinds table names, golden-<it>.qcow2.
+    # Dies when there is none to boot, saying what to build; with two layers
+    # serving the kind, dies and asks for --image.
+    local r=$1 k=$2 m n=0 found=''
+    for m in "$STORE"/golden-*.manifest; do
+        [ -r "$m" ] || continue
+        [ "$(man_get "$m" layer)" = project ] && [ "$(man_get "$m" project_repo)" = "$r" ] || continue
+        has_word "$(manifest_kinds "$m")" "$k" || continue
+        found=${m%.manifest}.qcow2
+        n=$((n + 1))
+    done
+    if [ "$n" -gt 1 ]; then
+        printf 'ci-jobvm: %s images are built for %s and serve the kind %s — give --image\n' "$n" "$r" "$k" >&2
+        return 1
+    fi
+    [ -n "$found" ] && { printf '%s\n' "$found"; return 0; }
+    found=$STORE/golden-$(kind_profile "$k").qcow2
+    [ -r "$found" ] || { printf 'ci-jobvm: no image serves the kind %s — none is built for %s, and the kind\x27s own image is missing: %s (tools/ci-jobvm.sh image build --profile tools/ci-jobvm-profiles/%s.sh)\n' "$k" "$r" "$found" "$(kind_profile "$k")" >&2; return 1; }
+    printf '%s\n' "$found"
+}
+
 image_for_repo() {
     # $1 = OWNER/NAME. Prints the one project image built for that repository,
     # by its manifest — or nothing. With several projects on a host, "the
@@ -5973,6 +6123,11 @@ while [ $# -gt 0 ]; do
             [ $# -ge 2 ] || usage
             STANDING_LABEL=$(standing_label_ok "$2") || { printf '%s\n\n' "$STANDING_LABEL" >&2; usage; }
             shift 2 ;;
+        --kind)
+            # The kind of VM the run's jobs ask for — likewise, whole, first.
+            [ $# -ge 2 ] || usage
+            KIND=$(kind_ok "$2") || { printf '%s\n\n' "$KIND" >&2; usage; }
+            shift 2 ;;
         --image) IMAGE=${2:?}; shift 2 ;;
         --smp) SMP=${2:?}; shift 2 ;;
         --mem) MEM=${2:?}; shift 2 ;;
@@ -6017,9 +6172,13 @@ if [ -n "$SESSION_LABEL" ]; then
     [ "$cmd" = run ] || { printf 'ci-jobvm: --session-label is an option of run, not of %s\n\n' "$cmd" >&2; usage; }
     session_label_ok "$SESSION_LABEL" || { printf 'ci-jobvm: not a session label: %q — ci- plus 8 lower-case hex digits, e.g. ci-0badf00d\n\n' "$SESSION_LABEL" >&2; usage; }
 fi
-# A standing label names a machine, and only a run registers one.
+# A standing label names a machine, and only a run registers one; a kind
+# names the VM a job asks for, and only a run boots one.
 if [ -n "$STANDING_LABEL" ]; then
     [ "$cmd" = run ] || { printf 'ci-jobvm: --standing-label is an option of run, not of %s\n\n' "$cmd" >&2; usage; }
+fi
+if [ -n "$KIND" ]; then
+    [ "$cmd" = run ] || { printf 'ci-jobvm: --kind is an option of run, not of %s\n\n' "$cmd" >&2; usage; }
 fi
 # Only a run whose layers are on a mount takes a limit: `shell` and `image
 # build` keep theirs on disk.
