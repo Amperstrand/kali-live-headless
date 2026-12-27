@@ -804,17 +804,27 @@ post_report() {
     # The commit status on the head sha, then ONE comment on the pull request.
     # The ONE place anything is posted, and it refuses outright without the
     # kill switch — whatever called it, with whatever verdict (status 2).
-    local state desc
+    # Its status says what went out: 0 both, 1 one or neither, 2 nothing —
+    # refused. It returned 0 with the comment not sent (the `|| log` took
+    # the failure), so post-held marked a run posted in HELD.tsv that was
+    # not (2026-12-27).
+    local state desc rc=0 url
     posting_enabled || { log "REFUSED: posting is disabled — $POSTING_SWITCH does not exist; nothing was posted"; return 2; }
     state=success; { [ "$FAIL_N" = 0 ] && [ "$VM_RC" = 0 ]; } || state=failure
     desc="$(wc -l < "$RESULTS") jobs: $PASS_N pass, $FAIL_N fail — ci-manual on the HP (${KIND})"
-    gh_ api -X POST "repos/$REPO/statuses/$PR_SHA" -f state="$state" -f context="$CONTEXT_PREFIX/$REPO" -f description="$desc" -f target_url="${LOG_URL:-file://$RUN_DIR}" >/dev/null && log "commit status on ${PR_SHA:0:12}: $state ($CONTEXT_PREFIX/$REPO)"
-    if [ -n "$PR" ]; then
-        local url
-        url=$(gh_ api -X POST "repos/$REPO/issues/$PR/comments" -F body=@"$RUN_DIR/comment.md" --jq .html_url) \
-            && { printf '%s\n' "$url" > "$RUN_DIR/comment.posted"; log "comment on #$PR: $url"; } \
-            || log "note: the comment on #$PR did not go out"
+    if gh_ api -X POST "repos/$REPO/statuses/$PR_SHA" -f state="$state" -f context="$CONTEXT_PREFIX/$REPO" -f description="$desc" -f target_url="${LOG_URL:-file://$RUN_DIR}" >/dev/null; then
+        log "commit status on ${PR_SHA:0:12}: $state ($CONTEXT_PREFIX/$REPO)"
+    else
+        log "note: the commit status on ${PR_SHA:0:12} did not go out"; rc=1
     fi
+    if [ -n "$PR" ]; then
+        if url=$(gh_ api -X POST "repos/$REPO/issues/$PR/comments" -F body=@"$RUN_DIR/comment.md" --jq .html_url); then
+            printf '%s\n' "$url" > "$RUN_DIR/comment.posted"; log "comment on #$PR: $url"
+        else
+            log "note: the comment on #$PR did not go out"; rc=1
+        fi
+    fi
+    return "$rc"
 }
 
 # --- the queue -----------------------------------------------------------------------
@@ -1046,6 +1056,16 @@ G
     rm -f "$tmp/calls"
     rc=0; out=$( PATH="$tmp:$PATH" GH_STUB_CALLS=$tmp/calls POSTING_SWITCH=$tmp/on post_report ) || rc=$?
     { [ "$rc" = 0 ] && [ "$(wc -l < "$tmp/calls")" = 2 ] && grep -q '^api -X' "$tmp/calls"; } || die "self-test: with the kill switch the status and the comment are not both posted (rc=$rc: $out)"
+    # ... and its status says what went out: a comment, or a status, GitHub did not take is not a success (post-held marks a run posted on it)
+    mkdir -p "$tmp/failbin"
+    printf '%s\n' '#!/bin/sh' 'case "$*" in *comments*) exit 1 ;; esac' 'echo "$1 $2" >> "$GH_STUB_CALLS"' 'exit 0' > "$tmp/failbin/gh"; chmod +x "$tmp/failbin/gh"
+    rm -f "$hd/comment.posted"
+    rc=0; out=$( PATH="$tmp/failbin:$PATH" GH_STUB_CALLS=$tmp/calls3 POSTING_SWITCH=$tmp/on post_report ) || rc=$?
+    { [ "$rc" = 1 ] && [ ! -e "$hd/comment.posted" ] && [ "$(wc -l < "$tmp/calls3" 2>/dev/null || echo 9)" = 1 ]; } || die "self-test: a comment that did not go out is reported as posted (rc=$rc)"
+    printf '%s\n' '#!/bin/sh' 'case "$*" in *statuses*) exit 1 ;; esac' 'echo "$1 $2" >> "$GH_STUB_CALLS"' 'exit 0' > "$tmp/failbin/gh"
+    rc=0; out=$( PATH="$tmp/failbin:$PATH" GH_STUB_CALLS=$tmp/calls4 POSTING_SWITCH=$tmp/on post_report ) || rc=$?
+    { [ "$rc" = 1 ] && [ -e "$hd/comment.posted" ] && [ "$(wc -l < "$tmp/calls4" 2>/dev/null || echo 9)" = 1 ]; } || die "self-test: a status that did not go out is reported as posted (rc=$rc)"
+    rm -f "$hd/comment.posted"
     ( PATH="$tmp:$PATH" GH_STUB_CALLS=$tmp/calls2 POSTING_SWITCH=$tmp/no-such-switch REPO=owner/name RUN_DIR=$hd RESULTS=$hd/results.tsv post_run_dir ) >/dev/null 2>&1 && die "self-test: post posted a run without the kill switch"
     printf 'job\t1\t3\tlog\n' > "$RESULTS"
     ( POSTING_SWITCH=$tmp/on post_run_dir ) >/dev/null 2>&1 && die "self-test: post posted a run that did not pass"
