@@ -969,9 +969,32 @@ queue_status() {
     fi
 }
 
+oldest_run_dir() {
+    # The oldest run directory under $ROOT — a run directory is
+    # <owner>-<name>/<sha>/<timestamp>/ under a repository's directory, and
+    # never anything under a mirror (<owner>-<name>.git/). The glob this
+    # replaces, $ROOT/*/*/*/, reached into the mirrors: with a mirror older
+    # than every run, prune's scratch-full loop took `rm -rf` to its
+    # objects/pack (verified on a fixture) — the mirror's packs, gone.
+    local repo_dir d best='' bt=0 t
+    for repo_dir in "$ROOT"/*/; do
+        [ -d "$repo_dir" ] || continue
+        case "$(basename "$repo_dir")" in *.git) continue ;; esac
+        repo_dir=${repo_dir%/}
+        for d in "$repo_dir"/*/*/; do
+            [ -d "$d" ] || continue
+            t=$(stat -c %Y "$d" 2>/dev/null) || continue
+            if [ -z "$best" ] || [ "$t" -lt "$bt" ]; then best=$d bt=$t; fi
+        done
+    done
+    [ -n "$best" ] && printf '%s\n' "$best"
+    return 0
+}
+
 prune_runs() {
     # Older than KEEP_DAYS, or beyond the newest KEEP_RUNS per repository; and
-    # the oldest first, always, while the scratch is SCRATCH_HIGH_PCT full.
+    # the oldest first, always, while the scratch is SCRATCH_HIGH_PCT full
+    # (oldest_run_dir: run directories only, never a mirror's).
     local repo_dir d now used_pct
     for repo_dir in "$ROOT"/*/; do
         [ -d "$repo_dir" ] || continue
@@ -986,7 +1009,7 @@ prune_runs() {
     done
     used_pct=$(df -P /scratch | awk 'NR==2{gsub(/%/,""); print $5}')
     while [ "${used_pct:-0}" -gt "$SCRATCH_HIGH_PCT" ]; do
-        d=$(ls -1dt "$ROOT"/*/*/*/ 2>/dev/null | tail -n 1); [ -n "$d" ] || break
+        d=$(oldest_run_dir); [ -n "$d" ] || break
         log "prune: $d (the scratch is ${used_pct}% full, over $SCRATCH_HIGH_PCT%)"; rm -rf "$d"
         used_pct=$(df -P /scratch | awk 'NR==2{gsub(/%/,""); print $5}')
     done
@@ -1127,6 +1150,16 @@ PY
     printf 'job\t0\t3\tlog\n' > "$tmp/ld/results.tsv"; printf 'CI_JOBVM_SHELL: exit 0\n' > "$tmp/ld/console.log"
     ( RUN_DIR=$tmp/ld load_run_dir; [ "$REPO" = owner/name ] && [ "$PR_SHA" = abc123 ] && [ "$KIND" = go ] ) || die "self-test: a run record without a final newline lost its last line"
     echo "ci-manual: self-test: a list whose last line has no newline keeps that line — a run record, a server list"
+    # prune's scratch-full loop takes the oldest RUN directory, never a mirror's own — a mirror older than every run is left alone
+    local save_root2=$ROOT; ROOT=$tmp/proot
+    rm -rf "$ROOT"; mkdir -p "$ROOT/owner-name.git/objects/pack" "$ROOT/owner-name/abc123/20261227T010203Z" "$ROOT/other-name/def456/20261220T000000Z"
+    touch -d '2026-11-01 00:00' "$ROOT/owner-name.git/objects/pack"; touch -d '2026-12-20 00:00' "$ROOT/other-name/def456/20261220T000000Z"; touch -d '2026-12-27 00:00' "$ROOT/owner-name/abc123/20261227T010203Z"
+    out=$(oldest_run_dir)
+    [ "$out" = "$ROOT/other-name/def456/20261220T000000Z/" ] || die "self-test: the oldest run directory is not the older of the two runs ($out)"
+    case "$out" in *.git/*) die "self-test: prune would remove a mirror's directory ($out)" ;; esac
+    [ -z "$(ROOT=$tmp/no-such-root oldest_run_dir)" ] || die "self-test: an empty root names a run directory"
+    ROOT=$save_root2
+    echo "ci-manual: self-test: prune's scratch-full loop names the oldest run directory and never a mirror's own, however old the mirror"
     # The verdict is asymmetric, and the poster has a kill switch: a pass
     # only on positive evidence — one missing piece holds the run — and
     # nothing is posted without the switch, whatever the verdict. A stand-in
