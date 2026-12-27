@@ -12,9 +12,26 @@
 #   tools/ci-manual.sh run --repo OWNER/NAME --all-prs       # the queue
 #   tools/ci-manual.sh republish --run DIR    # publish (again) what a run kept
 #   tools/ci-manual.sh render --run DIR       # the comment as it would be posted
+#   tools/ci-manual.sh post --repo OWNER/NAME --run DIR       # re-post a PASS
+#   tools/ci-manual.sh post-held --repo OWNER/NAME --run DIR  # post a reviewed held run
 #   tools/ci-manual.sh status --repo OWNER/NAME
 #   tools/ci-manual.sh prune [--repo OWNER/NAME]
 #   tools/ci-manual.sh --self-test
+#
+# Posting is ASYMMETRIC (owner ruling 2026-12-27, Amperstrand/ops
+# state/decisions.tsv: an automated harness posts only a positive result with
+# positive evidence; a FAIL is never posted automatically). A run PASSES only
+# when every job exited 0, the VM exited 0, the results list is not empty,
+# and every artifact and the logs were published with their sha256 recorded
+# (step 5, a pass only). Anything else — a failing job, a non-zero VM exit,
+# no results, a publish that did not complete, a timeout, a transport
+# failure — is HELD: nothing is posted and nothing is published; the comment
+# text is kept as HELD.md in the run directory, a queue row says `held`, and
+# $ROOT/HELD.tsv has one line per held run for review; `post-held --run DIR`
+# posts one by hand. And the poster refuses outright unless the kill switch
+# exists: ~/.config/ci-jobvm/POSTING_ENABLED (inside the build root:
+# /root/.config/ci-jobvm/POSTING_ENABLED; CI_MANUAL_POSTING_ENABLED names
+# another path). Without it a passing run is held too, unpublished.
 #
 # What one run does, in order:
 #   1. resolves the pull request's head (or the ref): sha, title, draft;
@@ -27,21 +44,23 @@
 #   4. reads the results back from the VM's console (CI_MANUAL: job … lines)
 #      and the artifacts back over the second serial port — bytes, checked as
 #      a tar before anything is extracted;
-#   5. publishes: every artifact (parts of at most 90 MiB) and one archive of
-#      the logs to Blossom with OUR key (nak, from the build root; the key
-#      read from a file, passed in the environment, never printed), at least
-#      one server per file, every part's sha256 and URL recorded;
+#   5. publishes — a pass only: every artifact (parts of at most 90 MiB) and
+#      one archive of the logs to Blossom with OUR key (nak, from the build
+#      root; the key read from a file, passed in the environment, never
+#      printed), at least one server per file, every part's sha256 and URL
+#      recorded;
 #   6. reports on the pull request — a commit status on the head sha
-#      (context ci-hp/<repo>) and ONE comment from a fixed template — unless
-#      --dry-run, which prints the comment instead;
+#      (context ci-hp/<repo>) and ONE comment from a fixed template — a PASS
+#      only, and only with posting armed (see "Posting is ASYMMETRIC" above);
+#      --dry-run prints it instead;
 #   7. keeps everything under $ROOT/<owner>-<name>/<sha>/<timestamp>/ until
 #      prune.
 #
 # The queue (--all-prs): every open pull request, newest first, one after
 # the other, one VM at a time; the state is checkpointed after each
 # (queue.tsv), so a stop loses nothing and the next call resumes at the next.
-# A pull request whose checkout or build fails is recorded as failed — not
-# retried.
+# A pull request whose run was held is recorded as held — not retried, and
+# never posted; it waits in $ROOT/HELD.tsv for review.
 #
 # Jobs: --jobs 'name=command' (repeatable) or a file of `name<TAB>command`
 # lines; without either, the repository's own (jobs_builtin): for
@@ -60,8 +79,10 @@
 #   the rest as ci-jobvm.sh (CI_JOBVM_STORE, CI_JOBVM_WG_*, …): this runs
 #   inside the build root, through /toolchain/ops-ci/enter.sh.
 #
-# Exit codes: 0 every job passed (and, unless --dry-run, the report went
-# out); 1 a job failed or a step failed; 2 usage; 3 prerequisite missing.
+# Exit codes: 0 a run PASSED and (unless --dry-run or the kill switch is
+# off) its report went out; 1 a run was held — a failing job, a non-zero VM
+# exit, no results, an incomplete publish — with nothing posted; 2 usage;
+# 3 prerequisite missing.
 
 set -euo pipefail
 
@@ -86,8 +107,13 @@ KEEP_DAYS=14
 KEEP_RUNS=10
 SCRATCH_HIGH_PCT=60
 CONTEXT_PREFIX=ci-hp
+# The kill switch: unless this file exists, nothing is posted — ever — and a
+# passing run is held for it (owner ruling 2026-12-27).
+POSTING_SWITCH=${CI_MANUAL_POSTING_ENABLED:-${HOME:-/root}/.config/ci-jobvm/POSTING_ENABLED}
+HELD_TSV=$ROOT/HELD.tsv             # one line per held run: when, what, why, where — for review
 
 REPO='' PR='' REF='' ALL_PRS='' KIND='' KIND_QUEUE='' DRY_RUN='' NO_PUBLISH='' TIME_LIMIT=2700 RUN_DIR_OPT='' REPO_SET=''
+VERDICT=held HELD_WHY=''            # of the run at hand: pass only on positive evidence (run_verdict); else why it is held
 JOBS=() JOBS_FILE=''
 declare -a JOB_NAME=() JOB_CMD=()
 
@@ -350,8 +376,82 @@ load_run_dir() {
     LOG_URL=$(awk -F'\t' '$1 == "ci-manual/logs.tgz" {print $5}' "$RUN_DIR/published.tsv")
 }
 
+# --- the verdict and the posting (asymmetric) --------------------------------------
+#
+# Owner ruling 2026-12-27 (Amperstrand/ops state/decisions.tsv): an automated
+# harness may post ONLY a positive result with positive evidence; a FAIL is
+# never posted automatically. Before it, this tool computed a FAIL from the
+# results and posted the comment and a `failure` commit status like a PASS —
+# good luck, not a safeguard, kept five harness FAILs off this repository.
+
+posting_enabled() {
+    # The kill switch. Its path is said wherever it refuses.
+    [ -e "$POSTING_SWITCH" ]
+}
+
+publish_complete() {
+    # Status 0 when everything the run tried to publish was published with
+    # its sha256 and URL recorded: publish_run's own count, and no row
+    # marked `-` (a file no server took).
+    local ok total
+    [ -s "$RUN_DIR/published.tsv" ] || return 1
+    # a row whose sha256 or URL is "-": a file no server took (the old test
+    # for it, grep -E $'\t-$\t', never matched: a "$" mid-pattern is an anchor)
+    awk -F'\t' '$4 == "-" || $5 == "-"' "$RUN_DIR/published.tsv" | grep -q . && return 1
+    [ -r "$RUN_DIR/publish.state" ] || return 1
+    read -r _ ok _ total < "$RUN_DIR/publish.state" || return 1
+    [ "${ok:-}" = "${total:-}" ] && [ -n "$ok" ] && [ "$ok" != 0 ]
+}
+
+run_verdict() {
+    # $1 = the run's own exit, if it had one (run_one's; empty for a run read
+    # back from its directory). Sets VERDICT and HELD_WHY. `pass` only on
+    # positive evidence — every job exited 0, the VM exited 0, the results
+    # list is not empty, and everything was published with its sha256
+    # recorded; anything else is held, and HELD_WHY says everything that was
+    # missing, joined by "; ".
+    VERDICT=held HELD_WHY=
+    _held_why() { HELD_WHY=${HELD_WHY:+$HELD_WHY; }$1; }
+    [ -z "${1:-}" ] || [ "$1" = 0 ] || _held_why "the run did not finish (exit $1)"
+    [ -s "$RESULTS" ] || _held_why "no job result"
+    [ "$FAIL_N" = 0 ] || _held_why "$FAIL_N of $(wc -l < "$RESULTS" 2>/dev/null || echo '?') job(s) failed"
+    [ "$VM_RC" = 0 ] || _held_why "the job VM exited $VM_RC"
+    publish_complete || _held_why "not everything was published with its sha256 recorded"
+    [ -n "$HELD_WHY" ] || VERDICT=pass
+}
+
+hold_run() {
+    # $1 = the pull request for HELD.tsv when the run's record has none.
+    # Records a held run and posts NOTHING: the comment as it would have been
+    # is kept as HELD.md beside the run (for review; where there is nothing
+    # to render, the reason), and $HELD_TSV gets one line. The last column,
+    # `posted`, stays `-` until post-held puts a timestamp there.
+    local why=$HELD_WHY
+    if [ -s "$RESULTS" ] && [ -r "$RUN_DIR/out/.ci-out/ci-manual/results.tsv" ] && comment_text >/dev/null 2>&1 && [ -s "$RUN_DIR/comment.md" ]; then
+        mv -f "$RUN_DIR/comment.md" "$RUN_DIR/HELD.md"
+    else
+        rm -f "$RUN_DIR/comment.md"
+        printf '## ci-manual on the HP: HELD\n\n- repository: %s\n- commit: %s\n- pull request: %s\n- why held: %s\n- run kept on the HP: `%s`\n' \
+            "${REPO:-?}" "${PR_SHA:-?}" "${1:-${PR:-—}}" "$why" "$RUN_DIR" > "$RUN_DIR/HELD.md"
+    fi
+    printf 'HELD\t%s\n' "$why" > "$RUN_DIR/held.state"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t-\n' "$(date -u +%FT%TZ)" "${REPO:-?}" "${1:-${PR:--}}" "${PR_SHA:-?}" "$why" "$RUN_DIR" >> "$HELD_TSV"
+    log "HELD — nothing posted, nothing published for pull request ${1:-${PR:-—}}: $why; $RUN_DIR/HELD.md; the line is in $HELD_TSV"
+}
+
+held_mark_posted() {
+    # $1 = a run directory: its HELD.tsv line says when it was posted by hand.
+    local f=$HELD_TSV.tmp.$$
+    awk -F'\t' -v d="$1" -v at="$(date -u +%FT%TZ)" 'BEGIN{OFS="\t"} $6 == d { $7 = at } { print }' "$HELD_TSV" > "$f" && mv -f "$f" "$HELD_TSV"
+}
+
 post_run_dir() {
+    # `post`: the report of a finished run that PASSED, from what it keeps —
+    # for a pass whose report did not go out. A run that did not pass is not
+    # posted by this (post-held is the by-hand way, after review).
     load_run_dir
+    run_verdict
+    [ "$VERDICT" = pass ] || die "that run did not pass ($HELD_WHY) — nothing is posted automatically; review $RUN_DIR/HELD.md and use post-held"
     comment_text >/dev/null
     post_report
 }
@@ -611,7 +711,7 @@ comment_text() {
                 case "$c_path" in ci-manual/*) continue ;; esac
                 printf '```sh\ncurl -fsSL -o %s %s && echo "%s  %s" | sha256sum -c -\n```\n' "$c_name" "${c_url:-<not published>}" "$c_sha" "$c_name"
             done < "$RUN_DIR/published.tsv"
-            grep -qE $'\t-$\t' "$RUN_DIR/published.tsv" && printf '\nNot published (kept on the HP scratch): %s\n' "$(awk -F'\t' '$4 == "-"{print $2}' "$RUN_DIR/published.tsv" | tr '\n' ' ')"
+            awk -F'\t' '$4 == "-" || $5 == "-"' "$RUN_DIR/published.tsv" | grep -q . && printf '\nNot published (kept on the HP scratch): %s\n' "$(awk -F'\t' '$4 == "-"{print $2}' "$RUN_DIR/published.tsv" | tr '\n' ' ')"
         fi
         [ -n "${LOG_URL:-}" ] && printf -- '- logs: %s\n' "$LOG_URL"
         not_run_note | sed 's/^/- /'
@@ -622,7 +722,10 @@ comment_text() {
 
 post_report() {
     # The commit status on the head sha, then ONE comment on the pull request.
+    # The ONE place anything is posted, and it refuses outright without the
+    # kill switch — whatever called it, with whatever verdict (status 2).
     local state desc
+    posting_enabled || { log "REFUSED: posting is disabled — $POSTING_SWITCH does not exist; nothing was posted"; return 2; }
     state=success; { [ "$FAIL_N" = 0 ] && [ "$VM_RC" = 0 ]; } || state=failure
     desc="$(wc -l < "$RESULTS") jobs: $PASS_N pass, $FAIL_N fail — ci-manual on the HP (${KIND})"
     gh_ api -X POST "repos/$REPO/statuses/$PR_SHA" -f state="$state" -f context="$CONTEXT_PREFIX/$REPO" -f description="$desc" -f target_url="${LOG_URL:-file://$RUN_DIR}" >/dev/null && log "commit status on ${PR_SHA:0:12}: $state ($CONTEXT_PREFIX/$REPO)"
@@ -650,25 +753,42 @@ queue_run() {
         --jq 'sort_by(.updatedAt) | reverse | .[] | [.number, .headRefOid, (.isDraft|tostring), .updatedAt, .title] | @tsv' > "$ROOT/${REPO//\//-}/prs.tsv"
     [ -s "$ROOT/${REPO//\//-}/prs.tsv" ] || { log "no open pull request in $REPO"; return 0; }
     [ -e "$q" ] || printf 'number\tsha\tdraft\tstate\tresult\trun\n' > "$q"
-    local qn qsha qdraft qtitle state rcode res
+    local qn qsha qdraft qtitle state rcode
     while IFS=$'\036' read -r qn qsha qdraft _updated qtitle; do
         # a done row of that pull request decides, whatever running rows came
         # after it (a running row with no live queue is a stale one: a queue
         # that was stopped); a row the first version wrote with an empty sha
-        # counts too
-        state=$(awk -F'\t' -v n="$qn" -v s="$qsha" '$1 == n && ($2 == s || $2 == "") && $4 == "done" { d = 1 } END { print d ? "done" : "" }' "$q")
+        # counts too. A held row counts the same: it waits in HELD.tsv for
+        # review and is never run again by the queue, nor posted.
+        state=$(awk -F'\t' -v n="$qn" -v s="$qsha" '$1 == n && ($2 == s || $2 == "") && ($4 == "done" || $4 == "held") { d = 1 } END { print d ? "done" : "" }' "$q")
         case "$state" in done) continue ;; esac
         log "queue: PR #$qn ${qsha:0:7} — $qtitle"
         printf '%s\t%s\t%s\trunning\t-\t-\n' "$qn" "$qsha" "$qdraft" >> "$q"
         rcode=0
         PR=$qn; REF=''; KIND=${KIND_QUEUE:-}
         run_one || rcode=$?
-        res=fail; [ "$rcode" = 0 ] && res=pass
-        publish_run || true
-        if [ -n "$DRY_RUN" ]; then log "dry run: the comment as it would be posted:"; comment_text >/dev/null; cat "$RUN_DIR/comment.md"
-        else comment_text >/dev/null; post_report || log "note: the report did not go out for #$qn"; fi
-        printf '%s\t%s\t%s\tdone\t%s\t%s\n' "$qn" "$qsha" "$qdraft" "$res" "$RUN_DIR" >> "$q"
-        log "queue: PR #$qn $res — $RUN_DIR"
+        # Asymmetric (owner ruling 2026-12-27): the verdict comes before
+        # anything leaves the machine. A run that did not pass is held here —
+        # not published, not posted. A pass is published, and the publish
+        # decides the rest of the verdict (every sha256 recorded).
+        run_verdict "$rcode"
+        if ! posting_enabled; then
+            VERDICT=held; HELD_WHY="posting is disabled ($POSTING_SWITCH does not exist); the run was neither published nor posted"
+        fi
+        if [ "$VERDICT" = pass ]; then
+            publish_run || true
+            run_verdict "$rcode"
+        fi
+        if [ "$VERDICT" = pass ]; then
+            if [ -n "$DRY_RUN" ]; then log "dry run: the comment as it would be posted:"; comment_text >/dev/null; cat "$RUN_DIR/comment.md"
+            else comment_text >/dev/null; post_report || log "note: the report did not go out for #$qn (post or post-missing, by hand)"; fi
+            printf '%s\t%s\t%s\tdone\tpass\t%s\n' "$qn" "$qsha" "$qdraft" "$RUN_DIR" >> "$q"
+            log "queue: PR #$qn pass — $RUN_DIR"
+        else
+            hold_run "$qn"
+            printf '%s\t%s\t%s\theld\theld\t%s\n' "$qn" "$qsha" "$qdraft" "$RUN_DIR" >> "$q"
+            log "queue: PR #$qn held — $RUN_DIR"
+        fi
     done < <(tsv_lines "$ROOT/${REPO//\//-}/prs.tsv")
     flock -u 9
     queue_status
@@ -677,8 +797,13 @@ queue_run() {
 queue_status() {
     local q; q=$(queue_file)
     [ -e "$q" ] || { log "no queue for $REPO"; return 0; }
-    awk -F'\t' 'NR == 1 || $4 != "done" || NR <= 12 {print}' "$q" | column -t -s$'\t' 2>/dev/null || cat "$q"
-    log "$(awk -F'\t' '$4 == "done"' "$q" | wc -l) done, $(awk -F'\t' '$4 == "running"' "$q" | wc -l) running, $(awk -F'\t' '$4 == "pending"' "$q" | wc -l) pending — $q"
+    awk -F'\t' 'NR == 1 || ($4 != "done" && $4 != "held") || NR <= 12 {print}' "$q" | column -t -s$'\t' 2>/dev/null || cat "$q"
+    log "$(awk -F'\t' '$4 == "done"' "$q" | wc -l) done, $(awk -F'\t' '$4 == "running"' "$q" | wc -l) running, $(awk -F'\t' '$4 == "pending"' "$q" | wc -l) pending, $(awk -F'\t' '$4 == "held"' "$q" | wc -l) held — $q"
+    # held runs of this repository, by HELD.tsv: every one not yet posted by hand
+    if [ -r "$HELD_TSV" ] && awk -F'\t' '$2 == r && $7 == "-"' r="$REPO" "$HELD_TSV" | grep -q .; then
+        log "held, not yet posted (review HELD.md in the run directory; post-held --run DIR):"
+        awk -F'\t' '$2 == r && $7 == "-" { print "  " $1 "  #" $3 " " substr($4, 1, 7) "  " $5 "  " $6 }' r="$REPO" "$HELD_TSV"
+    fi
 }
 
 prune_runs() {
@@ -724,6 +849,51 @@ print(len(seen), seen.get("b")[0])')
     [ "$(device_of arm64)" != "" ] || die "self-test: device_of"
     REPO=OpenTollGate/tollgate-module-basic-go; JOB_NAME=(); JOB_CMD=(); jobs_builtin
     [ "${#JOB_NAME[@]}" = 9 ] || die "self-test: the tollgate builtin jobs (${#JOB_NAME[@]}, want 9)"
+    # The verdict is asymmetric, and the poster has a kill switch: a pass
+    # only on positive evidence — one missing piece holds the run — and
+    # nothing is posted without the switch, whatever the verdict. A stand-in
+    # for gh counts the calls (no network here).
+    local hd; hd=$tmp/held; mkdir -p "$hd/out/.ci-out/ci-manual"
+    REPO=owner/name; PR=7; PR_SHA=abc; KIND=go; RUN_DIR=$hd; RESULTS=$hd/results.tsv; VM_RC=0; PASS_N=1; FAIL_N=0
+    PR_TITLE='a pull request'; PR_HEAD=def; PROFILE=/x/y.sh
+    passed_run() {   # a run that passed: one job rc 0, the VM exit 0, everything published
+        VM_RC=0; PASS_N=1; FAIL_N=0
+        printf 'job\t0\t3\tlog\n' > "$RESULTS"; printf 'job\t0\t3\tlog\n' > "$hd/out/.ci-out/ci-manual/results.tsv"
+        printf 'CI_JOBVM_SHELL: exit 0\n' > "$hd/console.log"
+        printf 'x\tf\t10\t%s\t%s\n' "$1" url > "$hd/published.tsv"; printf 'published %s of %s\n' "$2" "$2" > "$hd/publish.state"
+    }
+    v() { run_verdict "$@"; printf '%s:%s' "$VERDICT" "$HELD_WHY"; }
+    held() { # $1 = what the reason must say, then the run's own exit if any
+        local want=$1 out; shift; out=$(v "$@")
+        case "$out" in held:*"$want"*) ;; *) die "self-test: the run was not held saying '$want' ($out)" ;; esac
+    }
+    passed_run sha 1; [ "$(v)" = pass: ] || die "self-test: a run with every piece of evidence did not pass ($(v))"
+    printf 'job\t1\t3\tlog\n' > "$RESULTS"; FAIL_N=1; PASS_N=0; held '1 of 1 job(s) failed'
+    passed_run sha 1; VM_RC=125; held 'the job VM exited 125'
+    passed_run sha 1; : > "$RESULTS"; FAIL_N=0; held 'no job result'
+    passed_run sha 1; printf 'published 0 of 1\n' > "$hd/publish.state"; held 'not everything was published'
+    passed_run sha 1; printf 'x\tf\t10\t-\t-\n' > "$hd/published.tsv"; held 'not everything was published'
+    passed_run sha 1; [ -r "$hd/publish.state" ] && rm -f "$hd/publish.state"; held 'not everything was published'
+    passed_run sha 1; held 'the run did not finish (exit 3)' 3
+    passed_run sha 1
+    cat > "$tmp/gh" <<'G'
+#!/bin/sh
+echo "$1 $2" >> "$GH_STUB_CALLS"
+exit 0
+G
+    chmod +x "$tmp/gh"
+    printf 'a comment\n' > "$hd/comment.md"
+    rm -f "$tmp/calls"
+    ( PATH="$tmp:$PATH" GH_STUB_CALLS=$tmp/calls POSTING_SWITCH=$tmp/no-such-switch post_report ) >/dev/null 2>&1 && die "self-test: the poster posted without the kill switch"
+    [ ! -e "$tmp/calls" ] || die "self-test: the poster called gh without the kill switch: $(cat "$tmp/calls" | tr '\n' ';')"
+    : > "$tmp/on"
+    rm -f "$tmp/calls"
+    rc=0; out=$( PATH="$tmp:$PATH" GH_STUB_CALLS=$tmp/calls POSTING_SWITCH=$tmp/on post_report ) || rc=$?
+    { [ "$rc" = 0 ] && [ "$(wc -l < "$tmp/calls")" = 2 ] && grep -q '^api -X' "$tmp/calls"; } || die "self-test: with the kill switch the status and the comment are not both posted (rc=$rc: $out)"
+    ( PATH="$tmp:$PATH" GH_STUB_CALLS=$tmp/calls2 POSTING_SWITCH=$tmp/no-such-switch REPO=owner/name RUN_DIR=$hd RESULTS=$hd/results.tsv post_run_dir ) >/dev/null 2>&1 && die "self-test: post posted a run without the kill switch"
+    printf 'job\t1\t3\tlog\n' > "$RESULTS"
+    ( POSTING_SWITCH=$tmp/on post_run_dir ) >/dev/null 2>&1 && die "self-test: post posted a run that did not pass"
+    echo "ci-manual: self-test: a run passes only on positive evidence — a failing job, a VM that did not exit 0, no results, an incomplete publish, a run that did not finish are each held saying why; nothing is posted without the kill switch; post refuses a run that did not pass"
     rm -rf "$tmp"
     echo "ci-manual: self-test: the results parser, the device table, the built-in jobs; finished"
 }
@@ -736,7 +906,7 @@ shift
 case "$CMD" in
     -h|--help) usage ;;
     --self-test) cmd_self_test; exit $? ;;
-    run|status|prune|republish|render|post|post-missing) ;;
+    run|status|prune|republish|render|post|post-held|post-missing) ;;
     *) usage_die "unknown command: $CMD" ;;
 esac
 while [ $# -gt 0 ]; do
@@ -775,16 +945,32 @@ case "$CMD" in
         need_cmds python3 tar split sha256sum "$NAK"
         publish_run || true
         ;;
-    post|post-missing)
-        # post --repo R --run DIR: the report of a finished run (its status
-        # and its one comment), from what it keeps — for a run made before the
-        # comment worked, or whose report did not go out. post-missing --repo
-        # R: the same for every finished run of the queue without a comment.
+    post|post-held|post-missing)
+        # post --repo R --run DIR: the report of a finished run that PASSED
+        # (its status and its one comment), from what it keeps — for a pass
+        # made before the comment worked, or whose report did not go out. A
+        # run that did not pass is refused: nothing is posted automatically.
+        # post-held --repo R --run DIR: a HELD run, by hand, after review of
+        # its HELD.md — the one way a failure ever reaches GitHub from here;
+        # it publishes what the run kept first when nothing was.
+        # post-missing --repo R: the same as post for every passed run of the
+        # queue without a comment. All three refuse without the kill switch.
         credential
+        posting_enabled || die "posting is disabled — $POSTING_SWITCH does not exist; nothing was posted (create the file to arm posting)"
         if [ "$CMD" = post ]; then
             RUN_DIR=${RUN_DIR_OPT:-}
             [ -n "$RUN_DIR" ] && [ -r "$RUN_DIR/results.tsv" ] && [ -n "$REPO_SET" ] || usage_die "post needs --repo R --run DIR"
             post_run_dir
+        elif [ "$CMD" = post-held ]; then
+            RUN_DIR=${RUN_DIR_OPT:-}
+            [ -n "$RUN_DIR" ] && [ -r "$RUN_DIR/results.tsv" ] && [ -n "$REPO_SET" ] || usage_die "post-held needs --repo R --run DIR"
+            load_run_dir
+            run_verdict
+            [ "$VERDICT" = pass ] || log "posting a run that did NOT pass, by hand: $HELD_WHY"
+            publish_complete || { [ -n "$NO_PUBLISH" ] || publish_run || true; }
+            comment_text >/dev/null
+            post_report || die "the report did not go out"
+            held_mark_posted "$RUN_DIR"
         else
             q=$(queue_file); [ -e "$q" ] || die "no queue for $REPO"
             while IFS=$'\036' read -r qn qsha _qd qstate _qres qdir; do
@@ -793,6 +979,8 @@ case "$CMD" in
                 RUN_DIR=$qdir
                 load_run_dir
                 PR=$qn
+                run_verdict
+                [ "$VERDICT" = pass ] || { log "note: the run of #$qn did not pass ($HELD_WHY) — not posted; post-held by hand after review"; continue; }
                 comment_text >/dev/null
                 post_report || true
             done < <(tsv_lines "$q")
@@ -810,10 +998,16 @@ case "$CMD" in
     run)
         if [ -n "$ALL_PRS" ]; then queue_run; exit $?; fi
         run_one
-        if [ -z "$NO_PUBLISH" ]; then publish_run || true; fi
+        # Asymmetric: a pass is published and posted (and only with the kill
+        # switch); anything else is held and nothing leaves the machine. The
+        # exit status says which: 0 a pass that was posted, 1 held.
+        run_verdict
+        if ! posting_enabled; then VERDICT=held; HELD_WHY="posting is disabled ($POSTING_SWITCH does not exist); the run was neither published nor posted"; fi
+        if [ "$VERDICT" = pass ] && [ -n "$NO_PUBLISH" ]; then VERDICT=held; HELD_WHY="--no-publish: the artifacts were not published, so the report has no evidence to carry"; fi
+        if [ "$VERDICT" = pass ]; then publish_run || true; run_verdict; fi
+        if [ "$VERDICT" != pass ]; then hold_run; exit 1; fi
         if [ -n "$DRY_RUN" ]; then comment_text; exit 0; fi
         comment_text >/dev/null
         post_report
-        [ "$FAIL_N" = 0 ] && [ "$VM_RC" = 0 ]
         ;;
 esac

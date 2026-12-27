@@ -1100,16 +1100,36 @@ request, to Blossom, and to the scratch:
   with `nak` from the build root — the key read from a file, passed in the
   environment of one shell, never printed, never in a VM — at least one server
   per file; a file not taken is kept and marked. Every URL is
-  `https://<server>/<sha256>`.
-- **The report**: a commit status on the head sha (`ci-hp/<repo>`) and ONE
-  comment from a fixed template — commit, per-job table with seconds, artifacts
-  by target device with sha256, URL and a fetch-and-verify line, the failing
-  step's last lines, the line that says this ran on the HP outside GitHub
-  Actions. `--dry-run` prints it instead. Nothing else is done to a PR.
+  `https://<server>/<sha256>`. A PASS only: nothing of a run that did not pass
+  is uploaded.
+- **The report — asymmetric (owner ruling 2026-12-27, Amperstrand/ops
+  `state/decisions.tsv`: an automated harness posts only a positive result with
+  positive evidence; a FAIL is never posted automatically).** A run PASSES only
+  when every job exited 0, the VM exited 0, the results list is not empty, and
+  every artifact and the logs were published with their sha256 recorded. A
+  pass is posted: a commit status on the head sha (`ci-hp/<repo>`, `success`)
+  and ONE comment from a fixed template — commit, per-job table with seconds,
+  artifacts by target device with sha256, URL and a fetch-and-verify line, the
+  line that says this ran on the HP outside GitHub Actions. Anything else — a
+  failing job, a non-zero VM exit, no results, a publish that did not complete,
+  a timeout, a transport failure — is **held**: nothing is posted and nothing
+  published; the comment as it would have been is `HELD.md` in the run
+  directory, the queue row says `held` (not `done`, and never run again by the
+  queue), and `/scratch/ci-manual/HELD.tsv` has one line per held run (when,
+  repository, PR, sha, why, run directory, posted). Review it, then
+  `post-held --repo R --run DIR` posts it by hand — the one way a failure ever
+  reaches GitHub from this tool; `status` lists the held runs not yet posted.
+  `post --run` re-posts a PASS whose report did not go out, and refuses a run
+  that did not pass. `--dry-run` prints the comment instead.
+- **The kill switch**: the poster refuses outright unless
+  `~/.config/ci-jobvm/POSTING_ENABLED` exists — inside the HP's build root
+  `/root/.config/ci-jobvm/POSTING_ENABLED` (`CI_MANUAL_POSTING_ENABLED` names
+  another path). Without it a passing run is held too, unpublished. Remove the
+  file and nothing leaves the machine, whatever a queue or a workflow does.
 - **The queue** (`--all-prs`): every open PR newest first, one VM at a time,
-  the state in `queue.tsv` after each; resumable; a failed checkout or build is
-  recorded failed, not retried. `post --run` / `post-missing` give a finished
-  run its report; `render` shows it; `republish` publishes again.
+  the state in `queue.tsv` after each; resumable; a held run is recorded held,
+  not retried. `post-missing` gives passed runs their missing comment;
+  `render` shows a comment; `republish` publishes again.
 - **Scratch**: `/scratch/ci-manual/<owner>-<name>/<sha>/<timestamp>/`;
   `prune` — older than 14 days, beyond the newest 10 per repository, and the
   oldest first while the scratch is over 60 % full.
