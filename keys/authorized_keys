@@ -1,0 +1,60 @@
+# keys/authorized_keys — the fleet's operator keys (kali-live-headless#104)
+#
+# The committed default list for AUTHORIZED_KEYS_FILE: `./build.sh
+# --authorized-keys keys/authorized_keys` (or the same variable in the
+# environment / ./config) bakes this file VERBATIM into the image's
+# /etc/kali-live-headless/authorized_keys, which the boot hook installs for
+# the live user. PUBLIC halves only — a public key is safe to publish; never
+# put a private key here. Every line must parse (ssh-keygen -lf) or the
+# build stops; build.sh and the manifest list the fingerprints baked.
+#
+# To supply your own keys: copy this file, replace the key lines, point
+# AUTHORIZED_KEYS_FILE at your copy. Format: one key per line, `#` comments
+# and blank lines allowed. Each key below carries its fingerprint and the
+# file it was read from, so a line can be re-verified against its host.
+#
+# Provenance (2026-12-27): every key was read from the machine named in its
+# section (not transcribed), and its fingerprint matches the list the owner
+# collected in kali-live-headless#104.
+#
+# Not in this list — `klh-seedling-fleet`, SHA256:day2jIXzQ3e3g79tccZznsrhaTo8VIe11HA3qXxCY0E:
+# the seedling fleet identity that the TCU `debian-recovery` payload bakes
+# next to `user@x280` (Amperstrand/uefi-spike, tcu/04-payloads — that root
+# is built there, not by this repo). Its public half is in no repo: paste it
+# here if it must survive the next bake.
+
+# --- ai-legion, root — read from the machine: /root/.ssh/*.pub
+# id_ed25519_kali.pub — SHA256:6cHmNFTxAjpMou+JYlyo39f7a0WiAsTCO5LineZN2MI hermes-ai-legion->kali-live (ED25519)
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII1WAiz/bWJsxQvm1HMTOcUqJLi41dZUZZie2hrhNqA1 hermes-ai-legion->kali-live
+# id_ed25519.pub — is the MacBook's key despite the file name (the same
+# blob as github.com/Amperstrand.keys #1); listed ONCE, under MacBook below
+# labgrid_numo.pub — SHA256:amI6CchOePdymr3zPZHtfSoDfrjKffd7qThLEzk0Gq8 labgrid-numo-emu@ai-legion (ED25519)
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA8qGHKHTWay9y8Ia3WtH6/6j33L0TBUpD7eVqw4FpsU labgrid-numo-emu@ai-legion
+# opencode_amperstrand_ed25519.pub — SHA256:i+KvKEbEcVxd/samGCQBjCdXYD/8L2XjO+tO7q4/JI8 opencode-20260704@ai-legion (ED25519)
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILVM2Vjun7IHK058kYHBKk3EKx3QS7CLgvzqGW4pcjfp opencode-20260704@ai-legion
+# webssh_key.pub — SHA256:w2xMgsP9S0w6eH8F1UV5d3kk3ccVx9Tc+Bhoz7vLtU4 webssh-proxy (ED25519)
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHKAhAApMcSdVxg4f+syMDkdHXw+Go/XLTUbz2vGQvne webssh-proxy
+
+# --- ai-legion-small, ubuntu — read from the machine: ~/.ssh/*.pub
+# google_compute_engine.pub — SHA256:Dm8ZVErurVylEMnAt/aQPHrCQmtX8eaa7zPl4VZoyuY ubuntu@ai-legion-small (RSA)
+ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCQXwPTAI1BqgH1Mmz0ri8UrXFfzIy+B69WqMjUdzxTUy3xXTPEHBKaqnzQMwYPzEKm76tsFtRBgOs5zFsACFgjaE3Mwqks2BEvavmMWvlNzvXMsKxUCZl32M6GPKSPwHkJRSQVf5epkJxbfPDOHw5KCV2oAlQsc5zNofWV3+CHcY8Z20/2WySqj7qL/gWIur41swkoyw6uofkP2bagmsPoSjxZrTdHM+gbtb/RGxjaCm5K6AMBRplhUvYzmXBEA43o2qYxUzi2H9PDadO9An7WqEon9vpEQm5B2Mm7VL8eSkAAOAAzBfz5uMSr3etaCAcNJkGyWMWpvo/aTtQyD/l9pR2a6Af6SrJDMFJOQzEeFgY2dfNAaa140Rgpho1/OPNseeYLl1urPRcC9VwYPm+gqiREly/tEQU+5UimEF6Lah2KYtQb7r3L8NbUlOo8vAXzGXPSAizhFijJmAmtuPIbmMfpkhTyjUA1x249s02PC0Aa1Bumq1fKiPdk6kJAMNk= ubuntu@ai-legion-small
+# id_ed25519.pub — SHA256:RLAv6Sski9ytTboInsKqxnr72t51sVyMFIYvWQtSuxM ubuntu@ubuntu-Legion-T5-26AMR5 (ED25519)
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM/CoI0W/rAX+Y9q1AtPyq19ZfFfyYmd2DBWEcXo4J7m ubuntu@ubuntu-Legion-T5-26AMR5
+# rsim-relay-donor.pub — SHA256:0nVBHuPJVchm7ysI9LgJWMnbfJBt9GwWLCFX+1IOMT4 rsim-relay-ai-legion-small (ED25519)
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMqxVkZUpTwaYNPF7rkOrWPJNn0agiqzBpAFHX89nttR rsim-relay-ai-legion-small
+# tollgate_cloud_key.pub — SHA256:0fj6L35qd2VDXjfciO5qo8kv4zvXrJ6g8luiCqaU3w8 tollgate-cloud-lab (ED25519)
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII4SfYbW8geCq8XpErDc1YbPDgdeEE/tLnXgFhnNi7XZ tollgate-cloud-lab
+# tollgate_test_rsa.pub — SHA256:jPe94uDq6ZxJYTV3XGGiHUcprUZpGaqXn318G+Mkmhc ubuntu@ai-legion-small (RSA)
+ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDFAkuyx7GWSqIPAAhKM5+PficMiIJqfxPVvyIaB7QpYqY+gZ5f3kX0ps7CCchFM9ZQ0l8NoD2glRZ+7t9terCsdyNeFY0f+QEdrllLvNG/ZHey0q6N9MICK1E0WmbdwegTOAQgPVaDp5tBM1f3kJ6ExlmR01oql6F8goOYORi0xMrx0sCt+JKhj8lbCh4OWdBIzwDsEgh9H9uQkpe/tZEmYPiRsfTFfJxyV4AqS1ULvYWXcLDj7QkXZ/SqQGxugH4UrmrhSbkz7sx1d5H+0A7A76hYpET+VOPgHdAEcDm66tjbgOp+rjxjRvJBUNgseL+BKDAOl77FTTI6Gt4Z/5GT ubuntu@ai-legion-small
+
+# --- x280, user — the owner key the TCU recovery root bakes today; blob read
+#     from ai-legion-small's ~/.ssh/authorized_keys, identical to the owner's
+#     github.com/Amperstrand.keys entry; x280 itself was not reachable
+# id_ed25519.pub — SHA256:JpR9SAXltR3LNzXVABUKkbtqqIncvsJyAlt1xwDMk94 user@x280 (ED25519)
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDQjhJAxDYCgZJBzll6zlCINYHZ229D3T1063pxW8x9T user@x280
+
+# --- MacBook — registered on the owner's GitHub account (github.com/Amperstrand.keys,
+#     no title exposed), carried as root@ai-legion id_ed25519.pub and in
+#     ai-legion-small's authorized_keys; all three blobs identical
+# macbook.pub — SHA256:Q/7PTDaaakgRBt+eTV5jgNX0UuZfbZb53Ipb+FHyMRk macbook@macbooks-MBP.lan (RSA)
+ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCvKdpfnu9jwCwTwAMqrEPRQBcWWWZengibGIDmAXN0dxtQ3+3n1eAbDD5nL92pvCdWbnv3Hx762So4DGBcYF2ic18Wc9+iBj/ZU7TpzapR8aymqldodlw0YSUEuW+0yscZOnPQaUTaCfmaucQNHyM5+IZZ5jW71lBOtx7ip2cI9jvL12/J59a+OMGpGdUuS8iJuMe/MJIdtvydXqMXMrl7Dw4BJ3GwPWYx1G69NgMFWpJTMRsO+cZNCupEaN/x+lC3RUR+e+UEvBKkFrUsRXgej93VV9almfoiOla1Q5rETsbJodL0jPJ0Lu+8Wpbrs8ZM/+Ig+G2A4kKpt/EfrfCYwlbocHMfk5SrBPV81VSj9X6CYaXHDsyfLdm7ZxUZmcbemjhBHQCoG+JckXk5Si13UDv4tOZnCWuW/AZIW0L3lEYt8Am9nerRiE97w512rJTmM4823rui68YxGCSCezs9uz+Gzc/I92NAiM3sY633AmLEwZodSCHFs9iudxl3iuE= macbook@macbooks-MBP.lan

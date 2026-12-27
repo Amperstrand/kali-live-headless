@@ -23,6 +23,7 @@ CONFIG_FILE="$REPO_DIR/config"
 ASSUME_YES=false
 OPT_HOSTNAME="" OPT_HOSTNAME_SCHEME="" OPT_SSID="" OPT_KEYMGMT="" OPT_HIDDEN="" OPT_REGDOM=""
 OPT_PUBKEY="" OPT_EXTRA=""
+OPT_AUTHORIZED_KEYS="${AUTHORIZED_KEYS_FILE:-}"
 OPT_BOOTDEFAULT="" OPT_PASSMODE="" OPT_KVM=""
 OPT_WG_ENDPOINT="${WG_ENDPOINT:-}" OPT_WG_PEER="${WG_PEER_PUBKEY:-}" OPT_WG_NET="" OPT_WG_PORT="" OPT_WG_HUB="${WG_HUB_ADDR:-}"
 OPT_WG_ENROLL_HUB="${WG_ENROLL_HUB_NPUB:-}" OPT_WG_ENROLL_RELAYS="${WG_ENROLL_RELAYS:-}"
@@ -42,6 +43,13 @@ Options:
   -r, --regdom CC         ISO 3166-1 alpha-2 regulatory domain (e.g. US); empty skips
   -k, --pubkey PATH       Path to SSH public key (e.g. ~/.ssh/id_ed25519.pub)
   -e, --extra-pubkeys P   Extra public keys, space-separated paths
+      --authorized-keys F
+                          Bake this authorized_keys file VERBATIM (one public
+                          key per line, '#' comments allowed) instead of the
+                          two options above; keys/authorized_keys is the
+                          committed fleet list — copy it to supply your own.
+                          -k/--pubkey still names the key the suite and
+                          hw-check log in with: keep it IN the list
   -B, --boot-default D    Default boot entry: live (default) or forensic
   -P, --password-mode M   Console password: random (default) or kali
       --with-kvm B        Bake in KVM/libvirt stack: true (default) or false
@@ -77,6 +85,7 @@ EOF
     -r|--regdom)         OPT_REGDOM=${2:?}; shift 2 ;;
     -k|--pubkey)         OPT_PUBKEY=${2:?}; shift 2 ;;
     -e|--extra-pubkeys)  OPT_EXTRA=${2:?}; shift 2 ;;
+    --authorized-keys)   OPT_AUTHORIZED_KEYS=${2:?}; shift 2 ;;
     -B|--boot-default)   OPT_BOOTDEFAULT=${2:?}; shift 2 ;;
     -P|--password-mode)  OPT_PASSMODE=${2:?}; shift 2 ;;
     --with-kvm)          OPT_KVM=${2:?}; shift 2 ;;
@@ -220,6 +229,19 @@ if [ -n "$SSH_EXTRA_PUBKEYS" ]; then
   done
 fi
 
+# The whole-list parameter (kali-live-headless#104): checked line by line
+# here, so a bad list is refused before it reaches ./config at all.
+AK_FPS=""
+if [ -n "$OPT_AUTHORIZED_KEYS" ]; then
+  OPT_AUTHORIZED_KEYS=$(klh_resolve_keys_path "$OPT_AUTHORIZED_KEYS")
+  AK_FPS=$(klh_authorized_keys_check "$OPT_AUTHORIZED_KEYS" | sed 's/^/    /')
+  # a list inside the repo is written repo-relative, so tools/remote-build.sh
+  # (which syncs the repo and ./config) finds it on the builder too
+  case "$OPT_AUTHORIZED_KEYS" in
+    "$REPO_DIR"/*) OPT_AUTHORIZED_KEYS="${OPT_AUTHORIZED_KEYS#"$REPO_DIR"/}" ;;
+  esac
+fi
+
 # --------------------------------------------------- boot + security options
 BOOT_DEFAULT=${OPT_BOOTDEFAULT:-}
 if [ -z "$BOOT_DEFAULT" ]; then
@@ -286,6 +308,7 @@ TMP=$(mktemp)
   printf 'WIFI_REGDOM=%q\n' "$WIFI_REGDOM"
   printf 'SSH_PUBKEY_PATH=%q\n' "$SSH_PUBKEY_PATH"
   printf 'SSH_EXTRA_PUBKEYS=%q\n' "$SSH_EXTRA_PUBKEYS"
+  printf 'AUTHORIZED_KEYS_FILE=%q\n' "$OPT_AUTHORIZED_KEYS"
   printf 'BOOT_DEFAULT=%q\n' "$BOOT_DEFAULT"
   printf 'LIVE_PASSWORD_MODE=%q\n' "$LIVE_PASSWORD_MODE"
   printf 'WITH_KVM=%q\n' "$WITH_KVM"
@@ -316,6 +339,10 @@ klh_info "Wi-Fi SSID      : $WIFI_SSID  ($WIFI_KEYMGMT$( [ "$WIFI_HIDDEN" = true
 [ -n "$WIFI_REGDOM" ] && klh_info "regdom          : $WIFI_REGDOM" || klh_info "regdom          : (not set)"
 klh_info "authorized key  : $PUBKEY_FP"
 [ -n "$EXTRA_FPS" ] && klh_info "extra keys      : $EXTRA_FPS"
+if [ -n "$OPT_AUTHORIZED_KEYS" ]; then
+  klh_info "baked list      : $OPT_AUTHORIZED_KEYS (AUTHORIZED_KEYS_FILE — replaces the two lines above; SSH_PUBKEY_PATH stays the suite's login key)"
+  printf '%s\n' "$AK_FPS"
+fi
 klh_info "boot default    : $BOOT_DEFAULT (auto-boots after 5s)"
 klh_info "console password: $LIVE_PASSWORD_MODE"
 klh_info "wireguard       : ${WG_ENDPOINT:-off}${WG_TUNNET:+ ($WG_TUNNET.0/24 via $WG_TUNNET hub)}"
