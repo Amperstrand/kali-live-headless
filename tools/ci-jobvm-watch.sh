@@ -330,15 +330,28 @@ api_error() {
     fi
 }
 
+api_fail() {
+    # $1 = repo, $2 = what was asked. Ends the look (it runs inside
+    # queued_jobs' subshell) with the status that says what failed: 2 when
+    # GitHub's rate limit is the cause, else 1. The pause travels to the
+    # caller as that status: RATE_PAUSED, set in api_error, used to die with
+    # the subshell (2026-12-27: the watcher logged "pausing for 60 s" and
+    # slept its plain interval, into the rate limit).
+    api_error "$@"
+    [ -n "${RATE_PAUSED:-}" ] && exit 2
+    exit 1
+}
+
 queued_jobs() {
     # $1 = repo. Prints every queued job of the repository — one per line:
     # run id, job id, job name, run name, labels (comma-joined) — and the
     # caller sorts them by kind. Every call is checked: one that fails makes
-    # the whole look fail (status 1), and the caller leaves the repository
-    # alone — nothing is decided on part of the picture.
+    # the whole look fail (status 1; 2 on GitHub's rate limit) and the
+    # caller leaves the repository alone — nothing is decided on part of the
+    # picture.
     local r=$1 runs more id jobs jid name labels seen=0
-    runs=$(gh_api "repos/$r/actions/runs?status=queued&per_page=100" '.workflow_runs[] | [.id, .name] | @tsv' 2>"$API_ERR") || { api_error "$r" "runs?status=queued"; return 1; }
-    more=$(gh_api "repos/$r/actions/runs?status=in_progress&per_page=100" '.workflow_runs[] | [.id, .name] | @tsv' 2>"$API_ERR") || { api_error "$r" "runs?status=in_progress"; return 1; }
+    runs=$(gh_api "repos/$r/actions/runs?status=queued&per_page=100" '.workflow_runs[] | [.id, .name] | @tsv' 2>"$API_ERR") || api_fail "$r" "runs?status=queued"
+    more=$(gh_api "repos/$r/actions/runs?status=in_progress&per_page=100" '.workflow_runs[] | [.id, .name] | @tsv' 2>"$API_ERR") || api_fail "$r" "runs?status=in_progress"
     [ -z "$more" ] || runs+="${runs:+$'\n'}$more"
     while IFS=$'\t' read -r id _run || [ -n "$id" ]; do
         [ -n "$id" ] || continue
@@ -347,7 +360,7 @@ queued_jobs() {
             log "note: more than $MAX_RUNS runs queued or in progress for $r — the first $MAX_RUNS were looked into this tick"
             break
         fi
-        jobs=$(gh_api "repos/$r/actions/runs/$id/jobs?per_page=100" '.jobs[] | select(.status == "queued") | [.id, .name, (.labels | join(",")), .run_id] | @tsv' 2>"$API_ERR") || { api_error "$r" "runs/$id/jobs"; return 1; }
+        jobs=$(gh_api "repos/$r/actions/runs/$id/jobs?per_page=100" '.jobs[] | select(.status == "queued") | [.id, .name, (.labels | join(",")), .run_id] | @tsv' 2>"$API_ERR") || api_fail "$r" "runs/$id/jobs"
         while IFS=$'\t' read -r jid name labels _rid || [ -n "$jid" ]; do
             [ -n "$jid" ] || continue
             printf '%s\t%s\t%s\t%s\n' "$id" "$jid" "$name" "$labels"
@@ -440,9 +453,13 @@ sort_jobs() {
 
 poll_repo() {
     # $1 = repo. One tick for one repository: look, sort by kind, decide, log.
-    local r=$1 jobs n why k count names running
-    if ! jobs=$(queued_jobs "$r"); then
+    local r=$1 jobs n why k count names running rc=0
+    # the look's own status says whether GitHub's rate limit is the cause (2):
+    # RATE_PAUSED is set inside that subshell and would die with it
+    rc=0; jobs=$(queued_jobs "$r") || rc=$?
+    if [ "$rc" != 0 ]; then
         log "$r: left alone this tick (an API call failed)"
+        [ "$rc" = 2 ] && RATE_PAUSED=1
         return 0
     fi
     n=$(printf '%s' "$jobs" | grep -c . || true)
@@ -690,6 +707,41 @@ cmd_self_test() {
     [ -z "$(our_factory_pids)" ] || die "self-test: a stale pid file made this shell one of our factories"
     trap - EXIT
     echo "ci-jobvm-watch: self-test: a factory is ours only when its process says so — our own, for another kind, is not one started by hand; a subshell of ours is ours; one started by hand blocks every kind of its repository; a stale pid file names nothing"
+    # GitHub's rate limit: the pause must reach the loop. The look runs in a
+    # command substitution — a subshell — and a variable set there dies with
+    # it: the log said "pausing for 60 s" and the loop slept its plain
+    # interval. A stand-in gh, first in PATH, so no real call: GitHub's
+    # rate-limit words end the look with status 2, any other failure with 1.
+    mkdir -p "$tmp/stub"
+    cat > "$tmp/stub/gh" <<'G'
+#!/usr/bin/env bash
+printf '%s\n' "${GH_STUB_SAYS:-HTTP 500: Internal Server Error}" >&2
+exit 1
+G
+    chmod +x "$tmp/stub/gh"
+    rate_test() {
+        : > "$API_ERR"
+        # queued_jobs as the caller invokes it: in a command substitution (its api_fail ends that subshell)
+        export GH_STUB_SAYS='HTTP 403: API rate limit exceeded for user ID 1. (But here'"'"'s the good news: Authenticated requests get a higher rate limit.)'
+        rc=0; jobs=$(queued_jobs Amperstrand/x) || rc=$?
+        [ "$rc" = 2 ] || { echo "ci-jobvm-watch: self-test: a rate-limited look ended with $rc, not 2" >&2; exit 1; }
+        export GH_STUB_SAYS='HTTP 403: You have exceeded a secondary rate limit.'
+        rc=0; jobs=$(queued_jobs Amperstrand/x) || rc=$?
+        [ "$rc" = 2 ] || { echo "ci-jobvm-watch: self-test: a secondary rate limit ended the look with $rc, not 2" >&2; exit 1; }
+        export GH_STUB_SAYS='HTTP 500: Internal Server Error'
+        rc=0; jobs=$(queued_jobs Amperstrand/x) || rc=$?
+        [ "$rc" = 1 ] || { echo "ci-jobvm-watch: self-test: a look that failed for another reason ended with $rc, not 1" >&2; exit 1; }
+        RATE_PAUSED=
+        rc=0; poll_repo Amperstrand/x || rc=$?
+        { [ "$rc" = 0 ] && [ -z "$RATE_PAUSED" ]; } || { echo "ci-jobvm-watch: self-test: a look that failed for another reason paused the watcher" >&2; exit 1; }
+        export GH_STUB_SAYS='HTTP 403: You have exceeded a secondary rate limit.'
+        RATE_PAUSED=
+        rc=0; poll_repo Amperstrand/x || rc=$?
+        { [ "$rc" = 0 ] && [ "$RATE_PAUSED" = 1 ]; } || { echo "ci-jobvm-watch: self-test: the rate pause did not reach the caller (RATE_PAUSED='${RATE_PAUSED:-}')" >&2; exit 1; }
+    }
+    out=$(PATH="$tmp/stub:$PATH" TOK=stand-in-not-a-token API_ERR=$tmp/api.err rate_test 2>&1) || die "self-test: the rate-limit pause — $(printf '%s\n' "$out" | tail -1 | cut -c1-200)"
+    printf '%s\n' "$out" | grep -q "GitHub's rate limit: pausing for $RATE_PAUSE s" || die "self-test: the log does not say the watcher pauses on GitHub's rate limit"
+    echo "ci-jobvm-watch: self-test: a look that fails on GitHub's rate limit (primary or secondary) hands the pause to the loop as its status; any other failure leaves the loop awake"
     rm -rf "$tmp"
     echo "ci-jobvm-watch: self-test: the kinds read from the table; a lock and a log per (repository, kind); a job is ours with ci-jobvm and exactly one kind — counted by kind; no kind, or two, is odd and said; a hosted job is nothing"
     echo "ci-jobvm-watch: self-test finished"
