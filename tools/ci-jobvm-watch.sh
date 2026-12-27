@@ -372,7 +372,10 @@ poll_repo() {
     printf '%s\n' "$sorted" | awk -F'\t' '$1 == "odd" { print "  " $3 }' | while IFS= read -r l; do
         [ -n "$l" ] && log "$r: a queued job names ci-jobvm but no one kind this host knows ($(printf '%s' "$KINDS" | tr ' ' ',')) — not started for; its labels: $l"
     done
-    running=$(vm_count)
+    # the VMs on the host now, plus the factories this tick has already started
+    # (their VMs are not in ps for a few seconds: two repositories decided
+    # within seconds of each other ran three VMs at once, 2026-12-27)
+    running=$(( $(vm_count) + ${TICK_STARTED:-0} ))
     while IFS=$'\t' read -r k count names; do
         [ -n "$k" ] && [ "$k" != odd ] || continue
         log "$r: $count queued job(s) ask for the kind $k — $names"
@@ -390,6 +393,7 @@ poll_repo() {
         fi
         start_factory "$r" "$k" "$count"
         running=$((running + 1))
+        TICK_STARTED=$(( ${TICK_STARTED:-0} + 1 ))
     done <<< "$sorted"
     return 0
 }
@@ -454,6 +458,7 @@ cmd_watch() {
     local r
     while :; do
         RATE_PAUSED=
+        TICK_STARTED=0
         for r in "${REPOS[@]}"; do
             poll_repo "$r" || { log "$r: the tick failed — nothing started"; continue; }
         done
