@@ -60,7 +60,11 @@
 #   tools/ci-jobvm-watch.sh --self-test   no root, no network: the kinds, the
 #                   sort of queued jobs by kind, the locks' and logs' names#
 #   --repo          a private repository of ours (repeatable); default:
-#                   Amperstrand/ops
+#                   Amperstrand/ops. It must be in an organisation that
+#                   tools/ci-jobvm-orgs.txt names (owner's ruling 2026-12-27:
+#                   "we only do automated verdicts on opentollgate and
+#                   amperstrand projects. never other repos") — anything else
+#                   is refused in one line before anything is polled.
 #   --standing-label  optional: the machine's own runner label, registered on
 #                   every VM beside the kind, for debugging — a job can ask
 #                   for the machine, but no workflow has to. Same rule as
@@ -133,6 +137,7 @@ MAX_VM=2
 RATE_PAUSE=60
 KINDS_TSV=$HERE/ci-jobvm-kinds.tsv
 KINDS=
+ORGS_FILE=$HERE/ci-jobvm-orgs.txt   # the organisations automated verdicts may touch (owner's ruling 2026-12-27)
 
 REPOS=()
 STANDING_LABEL=
@@ -174,6 +179,31 @@ standing_label_ok() {
 }
 
 repo_ok() { [[ $1 =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; }
+
+# --- where automated verdicts may go (owner's ruling 2026-12-27) ----------------
+#
+# "we only do automated verdicts on opentollgate and amperstrand projects.
+# never other repos": every --repo is held to tools/ci-jobvm-orgs.txt before
+# this watcher polls anything, registers a runner or boots a VM.
+
+org_allowed() {
+    # $1 = OWNER/NAME. Status 0 when OWNER is in tools/ci-jobvm-orgs.txt
+    # (one organisation per line, compared without case); the list must be
+    # readable — without it nothing may run.
+    local owner=${1%%/*} o
+    [ -r "$ORGS_FILE" ] || die "no list of organisations at $ORGS_FILE — nothing may run or post without it"
+    while IFS= read -r o || [ -n "$o" ]; do
+        case "$o" in ''|'#'*) continue ;; esac
+        [ "${o,,}" = "${owner,,}" ] && return 0
+    done < "$ORGS_FILE"
+    return 1
+}
+
+org_refusal() {
+    # $1 = OWNER/NAME. The one-line refusal: the repository, and the list.
+    printf '%s is outside the organisations automated verdicts may touch — %s names: %s (owner ruling 2026-12-27) — nothing is polled, registered, booted or posted\n' \
+        "$1" "$ORGS_FILE" "$(grep -vE '^[[:space:]]*(#|$)' "$ORGS_FILE" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')"
+}
 kind_ok() { has_word "$KINDS" "$1"; }
 has_word() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
 # $1 = repository, $2 = kind: the lock and the log of that (repository, kind)
@@ -537,6 +567,12 @@ cmd_self_test() {
     # a repo with nothing of ours sorts to nothing at all
     out=$(sort_jobs Amperstrand/x "1	11	a	self-hosted,ubuntu-latest")
     [ -z "$out" ] || die "self-test: a hosted job sorted to something ($out)"
+    # the organisations automated verdicts may touch: listed ones (either case), and no other
+    org_allowed Amperstrand/ops && org_allowed OpenTollGate/y && org_allowed opentollgate/y || die "self-test: a listed organisation was refused"
+    out=$(org_refusal torvalds/linux)
+    { ! org_allowed torvalds/linux && case "$out" in *torvalds/linux*"$ORGS_FILE"*OpenTollGate*Amperstrand*) ;; *) false ;; esac; } \
+        || die "self-test: a repository outside the list was not refused naming it and the list ($out)"
+    echo "ci-jobvm-watch: self-test: a repository outside tools/ci-jobvm-orgs.txt is refused naming itself and the list; a listed organisation passes in either case"
     rm -rf "$tmp"
     echo "ci-jobvm-watch: self-test: the kinds read from the table; a lock and a log per (repository, kind); a job is ours with ci-jobvm and exactly one kind — counted by kind; no kind, or two, is odd and said; a hosted job is nothing"
     echo "ci-jobvm-watch: self-test finished"
@@ -574,6 +610,10 @@ while [ $# -gt 0 ]; do
     esac
 done
 [ ${#REPOS[@]} -gt 0 ] || REPOS=(Amperstrand/ops)
+# The organisations automated verdicts may touch (owner's ruling 2026-12-27):
+# every repository here is held to the list before anything is polled,
+# registered or booted — refused in one line, naming the repository.
+for r in "${REPOS[@]}"; do org_allowed "$r" || die "$(org_refusal "$r")"; done
 { [ -n "$SCRATCH_DIR" ] && [ -n "$SCRATCH_GB" ]; } || [ -z "$SCRATCH_DIR$SCRATCH_GB" ] || usage_die "--scratch-dir and --scratch-gb go together"
 if [ "$CMD" = status ] || [ "$CMD" = stop ]; then
     [ -z "$STANDING_LABEL$ONCE$DRY_RUN$SCRATCH_DIR$SCRATCH_GB$DISK_GB" ] && [ "$INTERVAL" = 15 ] && [ "$IDLE_TIMEOUT" = 600 ] && [ "$MAX_LIFETIME" = 7200 ] || usage_die "status and stop take --repo only"

@@ -381,6 +381,68 @@ CONSOLE_STOP=''           # `shell`: a command's exit line — the console is sh
 CONSOLE_DONE=''           # `shell`: set once that line was shown
 
 VM_PATH=${CI_JOBVM_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
+ORGS_FILE=$HERE/ci-jobvm-orgs.txt   # the organisations a job VM may be booted for (owner's ruling 2026-12-27)
+
+# --- where automated verdicts may go (owner's ruling 2026-12-27) ----------------
+#
+# "we only do automated verdicts on opentollgate and amperstrand projects.
+# never other repos": `run --repo` is held to tools/ci-jobvm-orgs.txt in the
+# argument parsing, before anything is made — the same list ci-manual.sh and
+# ci-jobvm-watch.sh read.
+
+org_allowed() {
+    # $1 = OWNER/NAME. Status 0 when OWNER is in tools/ci-jobvm-orgs.txt
+    # (one organisation per line, compared without case); the list must be
+    # readable — without it nothing may run.
+    local owner=${1%%/*} o
+    [ -r "$ORGS_FILE" ] || die "no list of organisations at $ORGS_FILE — nothing may run or post without it"
+    while IFS= read -r o || [ -n "$o" ]; do
+        case "$o" in ''|'#'*) continue ;; esac
+        [ "${o,,}" = "${owner,,}" ] && return 0
+    done < "$ORGS_FILE"
+    return 1
+}
+
+org_refusal() {
+    # $1 = OWNER/NAME. The one-line refusal: the repository, and the list.
+    printf '%s is outside the organisations automated verdicts may touch — %s names: %s (owner ruling 2026-12-27) — nothing is made, registered or posted\n' \
+        "$1" "$ORGS_FILE" "$(grep -vE '^[[:space:]]*(#|$)' "$ORGS_FILE" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')"
+}
+
+as_vm_user() {
+    # Sets VM_LAUNCH: the prefix of both launch chains (the proxy, a job VM
+    # with every nc QEMU spawns for guestfwd). It begins with `env -i`: a
+    # process running as the VM user sees nothing of this shell's
+    # environment, so nothing of it can be read from inside a VM (the
+    # registration credential in particular; 2026-12-06: they inherited it
+    # whole). env comes BEFORE setpriv: the environment is dropped while the
+    # process is still root's, not once it has become the VM user's.
+    # Everything a chain needs is passed explicitly; --self-test runs both
+    # chains with stubs and reads back what they saw.
+    VM_LAUNCH=(env -i "PATH=$VM_PATH" setpriv --reuid="$VM_USER" --regid="$VM_USER" --init-groups)
+}
+
+# --- the registration credential -----------------------------------------------
+# CI_JOBVM_GH_TOKEN (or _FILE) is a token for ONE repository. It lives in
+# REG_TOKEN, a plain shell variable, and goes to gh per call (reg_gh): in that
+# one call's environment and in no other process. It is never put into this
+# shell's environment, so no child of this tool inherits it. A token given as
+# a variable is taken out of the environment before anything else runs; across
+# the re-exec into the CI namespace it travels on a file descriptor.
+REG_TOKEN=
+if [ -n "${CI_JOBVM_GH_TOKEN:-}" ]; then
+    REG_TOKEN=$CI_JOBVM_GH_TOKEN
+    unset CI_JOBVM_GH_TOKEN
+fi
+if [ "${CI_JOBVM_TOKEN_FD:-}" = 1 ]; then
+    t=
+    { IFS= read -r t <&3; } 2>/dev/null || t=
+    { exec 3<&-; } 2>/dev/null || true
+    unset CI_JOBVM_TOKEN_FD
+    [ -n "$t" ] || { printf 'ci-jobvm: the registration credential did not survive the entry into the namespace\n' >&2; exit 3; }
+    REG_TOKEN=$t
+fi
+
 
 as_vm_user() {
     # Sets VM_LAUNCH: the prefix of both launch chains (the proxy, a job VM
@@ -3871,6 +3933,12 @@ LIMITS
     rc=0; out=$("$0" status --repo o/r --kind rust 2>&1 >/dev/null) || rc=$?
     { [ "$rc" = 2 ] && case "$out" in *'--kind is an option of run'*) true;; *) false;; esac; } || die "self-test: status did not refuse --kind, an option it has not (rc=$rc)"
     echo "ci-jobvm: self-test: --kind is refused whole before anything else — malformed, unknown, on a command that has it not — and a known one passes"
+    # a repository outside tools/ci-jobvm-orgs.txt (owner's ruling 2026-12-27): refused in the parsing, before anything is made
+    org_allowed Amperstrand/x && org_allowed OpenTollGate/y && org_allowed opentollgate/y || die "self-test: a listed organisation was refused"
+    rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" run --repo torvalds/linux --session-label ci-0badf00d 2>&1 >/dev/null) || rc=$?
+    { [ "$rc" = 1 ] && case "$out" in *torvalds/linux*"$ORGS_FILE"*OpenTollGate*Amperstrand*) ;; *) false ;; esac; } \
+        || die "self-test: run --repo of a repository outside tools/ci-jobvm-orgs.txt was not refused naming itself and the list (rc=$rc: $(printf '%s' "$out" | head -1 | cut -c1-200))"
+    echo "ci-jobvm: self-test: run --repo of a repository outside tools/ci-jobvm-orgs.txt is refused before anything is made — one line naming the repository and the list"
     rc=0; out=$("$0" --help 2>&1) || rc=$?
     { [ "$rc" = 2 ] && case "$out" in *'[--ram-limit-gb N]'*'a third of the memory available when the run'*'starts, never below 2.'*) true;; *) false;; esac; } \
         || die "self-test: the usage does not say what --ram-limit-gb bounds and what its default is (rc=$rc)"
@@ -6235,6 +6303,9 @@ fi
 if [ -n "$ARTIFACTS" ]; then
     [ "$cmd" = shell ] || { printf 'ci-jobvm: --artifacts is an option of shell, not of %s\n\n' "$cmd" >&2; usage; }
 fi
+# A repository outside tools/ci-jobvm-orgs.txt is refused here, whole — before
+# the namespace, a tunnel, a registration or a VM (owner's ruling 2026-12-27).
+if [ -n "$REPO_SLUG" ]; then org_allowed "$REPO_SLUG" || die "$(org_refusal "$REPO_SLUG")"; fi
 # --scratch-dir and --scratch-gb go together, and are for the commands that
 # boot a VM on a layer of the run's: run, dry-run, shell.
 if [ -n "$SCRATCH_DIR$SCRATCH_GB" ]; then

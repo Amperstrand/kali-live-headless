@@ -1121,6 +1121,13 @@ request, to Blossom, and to the scratch:
   reaches GitHub from this tool; `status` lists the held runs not yet posted.
   `post --run` re-posts a PASS whose report did not go out, and refuses a run
   that did not pass. `--dry-run` prints the comment instead.
+- **Only our own projects** (owner's ruling 2026-12-27: "we only do automated
+  verdicts on opentollgate and amperstrand projects. never other repos"):
+  `tools/ci-jobvm-orgs.txt` names the organisations (one per line) that
+  `ci-manual.sh` (every run and post path), `ci-jobvm-watch.sh` (before it
+  polls, registers or boots) and `ci-jobvm.sh run --repo` accept; a repository
+  outside them is refused in one line, naming itself and the list, and
+  nothing is fetched, booted, published or posted.
 - **The kill switch**: the poster refuses outright unless
   `~/.config/ci-jobvm/POSTING_ENABLED` exists — inside the HP's build root
   `/root/.config/ci-jobvm/POSTING_ENABLED` (`CI_MANUAL_POSTING_ENABLED` names

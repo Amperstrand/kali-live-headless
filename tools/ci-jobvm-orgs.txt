@@ -1,0 +1,14 @@
+# Where an automated verdict may be posted, and a job VM may be booted for a
+# repository: one organisation per line, '#' a comment, compared without case.
+#
+# The owner's ruling of 2026-12-27: "we only do automated verdicts on
+# opentollgate and amperstrand projects. never other repos". Read by
+# tools/ci-manual.sh (every run and post path, before anything is fetched,
+# booted, published or posted), by tools/ci-jobvm-watch.sh (before it polls a
+# repository, registers a runner or boots a VM for a queued job) and by
+# tools/ci-jobvm.sh run --repo: a repository outside these organisations is
+# refused in one line, naming the repository and this list, and nothing is
+# created or posted. A tool that posts without such a list is a hazard: add
+# an organisation here only on the owner's word.
+OpenTollGate
+Amperstrand

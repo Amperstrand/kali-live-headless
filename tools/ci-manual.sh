@@ -33,6 +33,12 @@
 # /root/.config/ci-jobvm/POSTING_ENABLED; CI_MANUAL_POSTING_ENABLED names
 # another path). Without it a passing run is held too, unpublished.
 #
+# And only our own projects (owner's ruling 2026-12-27: "we only do automated
+# verdicts on opentollgate and amperstrand projects. never other repos"):
+# every command that names a repository refuses one outside
+# tools/ci-jobvm-orgs.txt — one line, naming the repository and the list —
+# before anything is fetched, booted, published or posted.
+#
 # What one run does, in order:
 #   1. resolves the pull request's head (or the ref): sha, title, draft;
 #   2. fetches the code at that sha into a worktree of a mirror under
@@ -111,6 +117,28 @@ CONTEXT_PREFIX=ci-hp
 # passing run is held for it (owner ruling 2026-12-27).
 POSTING_SWITCH=${CI_MANUAL_POSTING_ENABLED:-${HOME:-/root}/.config/ci-jobvm/POSTING_ENABLED}
 HELD_TSV=$ROOT/HELD.tsv             # one line per held run: when, what, why, where — for review
+ORGS_FILE=$HERE/ci-jobvm-orgs.txt   # the organisations automated verdicts may touch (owner's ruling 2026-12-27): nothing runs or posts for any other
+
+# --- where automated verdicts may go ---------------------------------------------
+
+org_allowed() {
+    # $1 = OWNER/NAME. Status 0 when OWNER is in tools/ci-jobvm-orgs.txt
+    # (one organisation per line, compared without case). The list must be
+    # readable: without it nothing may run.
+    local owner=${1%%/*} o
+    [ -r "$ORGS_FILE" ] || die "no list of organisations at $ORGS_FILE — nothing may run or post without it"
+    while IFS= read -r o || [ -n "$o" ]; do
+        case "$o" in ''|'#'*) continue ;; esac
+        [ "${o,,}" = "${owner,,}" ] && return 0
+    done < "$ORGS_FILE"
+    return 1
+}
+
+org_refusal() {
+    # $1 = OWNER/NAME. The one-line refusal: the repository, and the list.
+    printf '%s is outside the organisations automated verdicts may touch — %s names: %s (owner ruling 2026-12-27) — nothing was fetched, booted, published or posted\n' \
+        "$1" "$ORGS_FILE" "$(grep -vE '^[[:space:]]*(#|$)' "$ORGS_FILE" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')"
+}
 
 REPO='' PR='' REF='' ALL_PRS='' KIND='' KIND_QUEUE='' DRY_RUN='' NO_PUBLISH='' TIME_LIMIT=2700 RUN_DIR_OPT='' REPO_SET=''
 VERDICT=held HELD_WHY=''            # of the run at hand: pass only on positive evidence (run_verdict); else why it is held
@@ -894,6 +922,13 @@ G
     printf 'job\t1\t3\tlog\n' > "$RESULTS"
     ( POSTING_SWITCH=$tmp/on post_run_dir ) >/dev/null 2>&1 && die "self-test: post posted a run that did not pass"
     echo "ci-manual: self-test: a run passes only on positive evidence — a failing job, a VM that did not exit 0, no results, an incomplete publish, a run that did not finish are each held saying why; nothing is posted without the kill switch; post refuses a run that did not pass"
+    # The organisations automated verdicts may touch: listed ones (either
+    # case), and no other; the refusal names the repository and the list.
+    org_allowed Amperstrand/x && org_allowed OpenTollGate/y && org_allowed opentollgate/y || die "self-test: a listed organisation was refused"
+    out=$(org_refusal torvalds/linux)
+    { ! org_allowed torvalds/linux && case "$out" in *torvalds/linux*"$ORGS_FILE"*OpenTollGate*Amperstrand*) ;; *) false ;; esac; } \
+        || die "self-test: a repository outside the list was not refused naming it and the list ($out)"
+    echo "ci-manual: self-test: a repository outside tools/ci-jobvm-orgs.txt is refused naming itself and the list; a listed organisation passes in either case"
     rm -rf "$tmp"
     echo "ci-manual: self-test: the results parser, the device table, the built-in jobs; finished"
 }
@@ -926,6 +961,10 @@ while [ $# -gt 0 ]; do
     esac
 done
 if [ "$CMD" != republish ] && [ "$CMD" != render ] && [ "$CMD" != post-missing ]; then [[ $REPO =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || usage_die "--repo must be OWNER/NAME"; fi
+# The organisations automated verdicts may touch (owner's ruling 2026-12-27):
+# checked here for every command that names a repository — before anything is
+# fetched, booted, published or posted.
+if [ -n "$REPO" ]; then org_allowed "$REPO" || die "$(org_refusal "$REPO")"; fi
 [[ $TIME_LIMIT =~ ^[0-9]+$ ]] && [ "$TIME_LIMIT" -ge 60 ] || usage_die "--time-limit must be a whole number of seconds, at least 60"
 for j in ${JOBS[@]+"${JOBS[@]}"}; do
     case "$j" in *=*) add_job "${j%%=*}" "${j#*=}" ;; *) usage_die "--jobs must be name=command" ;; esac
