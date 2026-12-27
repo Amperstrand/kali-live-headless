@@ -368,6 +368,8 @@ SCRATCH_MOUNT=            # this run's scratch mount (scratch_mount): empty unti
 SCRATCH_IMG=              # the sparse file the scratch mount is a loop of; deleted with the mount
 SCRATCH_PEAK_MB=0         # the most this run's scratch held while a VM ran, as the host saw it (MiB)
 SCRATCH_PEAK_SAID=        # set once the run's line about that most was printed
+ARTIFACTS=                # `shell --artifacts FILE`: a second serial port; the VM writes one tar.gz stream to it and the host reads the file back as bytes — how a local-mode VM hands build outputs out
+ARTIFACTS_MB=${CI_JOBVM_ARTIFACTS_MB:-4096}   # the most a VM may hand out (MiB): more is not sent
 KIND=                     # --kind: the kind of VM a run's jobs ask for (tools/ci-jobvm-kinds.tsv); a label beside the session label, and what picks the image
 KINDS_TSV=$HERE/ci-jobvm-kinds.tsv
 SHELL_TARBALL=checkout.tar
@@ -1286,6 +1288,36 @@ fi
 echo "CI_JOBVM: checkout: $(find "$work" -mindepth 1 ! -type d | wc -l) entries unpacked in $work, runner's"
 SHELL
     image_has_docker && guest_docker_proxy "$1"
+    if [ -n "${ARTIFACTS:-}" ]; then
+        cat <<ARTIFACTS
+# An artifacts file was given (--artifacts): the second serial port, the way
+# a job VM's runner logs leave. If the command left an output directory, it
+# goes out as ONE gzip'd tar stream — raw bytes into a file the host reads
+# back — and nothing comes back any other way. Bounded: over the cap, not sent.
+hand_out() {
+    port=/dev/serial/by-id/virtio-ports/$DIAG_PORT
+    w=0; while [ ! -e "\$port" ] && [ "\$w" -lt 100 ]; do sleep 0.1; w=\$((w + 1)); done
+    if [ ! -e "\$port" ]; then
+        for p_dev in /sys/class/virtio-ports/*; do
+            [ -r "\$p_dev/name" ] && [ "\$(cat "\$p_dev/name")" = "$DIAG_PORT" ] && port=/dev/\$(basename "\$p_dev")
+        done
+    fi
+    [ -e "\$port" ] || { echo "CI_JOBVM: artifacts not sent: no serial port for $DIAG_PORT"; return 1; }
+    [ -d "\$work/.ci-out" ] || { echo "CI_JOBVM: no .ci-out directory — nothing to hand out"; return 0; }
+    mb=\$(du -sm "\$work/.ci-out" | cut -f1)
+    if [ "\${mb:-0}" -gt "$ARTIFACTS_MB" ]; then
+        echo "CI_JOBVM: artifacts not sent: \${mb} MB in .ci-out, over the cap of $ARTIFACTS_MB MB"
+        return 1
+    fi
+    if tar -C "\$work" -czf - .ci-out > "\$port" 2>/tmp/ci-jobvm-artifacts.err; then
+        echo "CI_JOBVM: artifacts handed out: \$(find "\$work/.ci-out" -type f | wc -l) file(s), \${mb} MB uncompressed, to \$port"
+    else
+        echo "CI_JOBVM: artifacts not sent: \$(head -1 /tmp/ci-jobvm-artifacts.err)"
+        return 1
+    fi
+}
+ARTIFACTS
+    fi
     if [ "$2" = command ]; then
         shift 2
         printf 'set --%s\n' "$(for arg; do sh_word "$arg"; done)"
@@ -1308,6 +1340,7 @@ echo "CI_JOBVM: command starts — as runner, in $work, through the egress proxy
 rc=$(cat /run/ci-jobvm-shell.rc 2>/dev/null) || rc=125
 case "$rc" in ''|*[!0-9]*) rc=125 ;; esac
 rm -f /run/ci-jobvm-shell.rc
+if type hand_out >/dev/null 2>&1; then hand_out; fi
 echo
 echo "CI_JOBVM_SHELL: exit $rc"
 systemctl poweroff
@@ -1388,6 +1421,8 @@ start_vm() {
     # console to serial.log in its directory.
     # restrict=on: no host, no site LAN, no internet — only guestfwd (the proxy),
     # and nothing at all when no proxy port is given (verification boots).
+    # (Local mode's --artifacts uses the second serial port — $3 — the way a
+    # job VM's runner logs leave: a raw file the host reads back as bytes.)
     local nic="user,model=virtio-net-pci,restrict=on,ipv6=off" tail tty=
     [ -n "${2:-}" ] && nic="$nic,guestfwd=tcp:$PROXY_IN_VM:$2-cmd:nc 127.0.0.1 $2"
     if [ "${4:-}" = tty ]; then
@@ -2365,7 +2400,9 @@ cmd_shell() {
     kill -0 "$PROXY_PID" 2>/dev/null || die "the egress proxy did not start"
     note "local mode, the $PROFILE image (built $(man_get "${img%.qcow2}.manifest" built | sed 's/^$/unknown/')), ${SMP} vCPU / ${MEM} MB; $n entries of $dir_abs copied in — nothing comes back; layer on disk: $dir"
     note "egress: the job's boundary ($ALLOWLIST); the VM ends after ${MAX_LIFETIME} s at most$( [ "$mode" = shell ] && printf ' — or earlier: leaving the shell makes it power off; Ctrl-A x ends it from here')"
-    start_vm "$dir" "$port" "" "$tty"
+    # --artifacts: the second serial port, the way a job VM's runner logs leave
+    # — what the VM writes to it lands in this file, raw; read back as bytes.
+    start_vm "$dir" "$port" "$ARTIFACTS" "$tty"
     # the console up to the command's exit line; the VM's own shutting down is not shown
     CONSOLE_STOP=''; [ "$mode" != command ] || CONSOLE_STOP='CI_JOBVM_SHELL: exit '
     wait_shell_vm "$dir" "$tty"
@@ -3829,6 +3866,8 @@ LIMITS
     rc=0; out=$(env CI_JOBVM_NS=ci-jobvm-self-test-none "$0" run --repo Amperstrand/x --kind rust 2>&1 >/dev/null) || rc=$?
     { [ "$rc" != 2 ] && case "$out" in *'no CI network'*) true;; *) false;; esac; } \
         || die "self-test: --kind rust did not pass validation — the refusal is about something else (rc=$rc: $(printf '%s' "$out" | tail -1 | cut -c1-160))"
+    rc=0; out=$("$0" dry-run --artifacts /x/y 2>&1 >/dev/null) || rc=$?
+    { [ "$rc" = 2 ] && case "$out" in *'--artifacts is an option of shell'*) true;; *) false;; esac; } || die "self-test: dry-run did not refuse --artifacts, an option it has not (rc=$rc)"
     rc=0; out=$("$0" status --repo o/r --kind rust 2>&1 >/dev/null) || rc=$?
     { [ "$rc" = 2 ] && case "$out" in *'--kind is an option of run'*) true;; *) false;; esac; } || die "self-test: status did not refuse --kind, an option it has not (rc=$rc)"
     echo "ci-jobvm: self-test: --kind is refused whole before anything else — malformed, unknown, on a command that has it not — and a known one passes"
@@ -6159,6 +6198,7 @@ while [ $# -gt 0 ]; do
             shift 2 ;;
         --profile) PROFILE_FILE=${2:?}; shift 2 ;;
         --dir) SHELL_DIR=${2:?}; shift 2 ;;
+        --artifacts) ARTIFACTS=${2:?}; shift 2 ;;
         --) [ "$cmd" = shell ] || { printf 'ci-jobvm: unknown option for %s: --\n\n' "$cmd" >&2; usage; }
             # a `--` with nothing after it is neither a command nor "no -- at all"
             [ $# -ge 2 ] || { printf 'ci-jobvm: nothing follows -- : give the command the VM runs, or no -- at all for a shell\n\n' >&2; usage; }
@@ -6190,6 +6230,10 @@ fi
 # build` keep theirs on disk.
 if [ -n "$RAM_LIMIT_GIVEN" ] && [ "$cmd" != run ] && [ "$cmd" != dry-run ] && [ "$cmd" != image-verify ]; then
     printf 'ci-jobvm: --ram-limit-gb is an option of run, dry-run and image verify, not of %s\n\n' "$cmd" >&2; usage
+fi
+# --artifacts is local mode's (shell): the second serial port, where the VM hands out.
+if [ -n "$ARTIFACTS" ]; then
+    [ "$cmd" = shell ] || { printf 'ci-jobvm: --artifacts is an option of shell, not of %s\n\n' "$cmd" >&2; usage; }
 fi
 # --scratch-dir and --scratch-gb go together, and are for the commands that
 # boot a VM on a layer of the run's: run, dry-run, shell.
