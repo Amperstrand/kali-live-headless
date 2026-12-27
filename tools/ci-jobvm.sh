@@ -2354,11 +2354,19 @@ cmd_shell() {
         fi
     fi
     [ -z "$SHELL_ENDED" ] || note "the VM was ended: $SHELL_ENDED"
+    # The proxy's decisions, kept: what this VM asked for and what was
+    # refused — the measurement an allowlist entry must come from (never a
+    # guess). A small file, beside the factory logs.
+    if [ -r "$dir/egress.log" ]; then
+        mkdir -p "$STORE/logs"
+        cp -f "$dir/egress.log" "$STORE/logs/$(basename "$dir")-egress.log"
+        note "egress decisions: $(grep -cE ' (ALLOW|DENY|FAIL) ' "$dir/egress.log") — kept in $STORE/logs/$(basename "$dir")-egress.log; refused: $(grep -E ' DENY ' "$dir/egress.log" | awk '{print $3}' | sed -E 's/:[0-9]+$//' | sort -u | tr '\n' ' ' | sed 's/ *$//')"
+    fi
     # With a scratch, what the VM's layer held is said before it goes — the
     # factory's own line — and the scratch's most after.
     [ -z "${SCRATCH_MOUNT:-}" ] || layer_size_line "$dir"
+    scratch_peak_line                      # the most the scratch held, read while the layer is still there
     teardown_vm "$dir" no-log
-    scratch_peak_line
     scratch_unmount
     kill "$PROXY_PID" 2>/dev/null || true
     PROXY_PID=

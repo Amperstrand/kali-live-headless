@@ -38,6 +38,12 @@ crates.io
 # every module fetch was to these two.
 proxy.golang.org
 sum.golang.org
+# ... and where a module download is served from: proxy.golang.org answers the
+# request for a module's .zip with a redirect to storage.googleapis.com
+# (/proxy-golang-org-prod/…), which the go command follows. Measured
+# 2026-12-27: the repository's first `go build ./...` in a job VM was denied
+# 20-odd such fetches (btcd, lnd, btcwallet, neutrino) and failed on them.
+storage.googleapis.com
 # The Go toolchain tarball. The repository's own manifest names
 # https://go.dev/dl/go<version>.linux-amd64.tar.gz (packaging/build-inputs.json),
 # which answers with a redirect to dl.google.com/go/…; downloaded by
@@ -45,5 +51,18 @@ sum.golang.org
 # go feature. Ports 80 and 443 only, like every entry here.
 go.dev
 dl.google.com
+
+# Docker Hub (2026-12-27, OpenTollGate/tollgate-module-basic-go on the HP): the
+# registry the repository's own workflows pull from — `docker pull alpine:3.20`
+# (build-package.yml "Happy path (suite on the built .apk)", happy-path.yml
+# "Install the runner-side dependencies of the suite", `docker run … alpine:edge`
+# in build-package.yml) and the images its path-parity build is FROM
+# (tests/cloud-lab/Dockerfile.tollgate: golang:<pinned>-bookworm,
+# debian:bookworm-slim; repro-check.yml path-parity). Each host below is one
+# the proxy's own log refused during a real pull in a job VM on 2026-12-27 —
+# never a guess, and no CDN wildcard: the host the blobs were served from.
+registry-1.docker.io
+auth.docker.io
+production.cloudfront.docker.com
 
 # JavaScript/Python/ESP hosts are NOT listed by default: add them per project.
