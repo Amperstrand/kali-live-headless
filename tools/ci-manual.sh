@@ -624,7 +624,7 @@ queue_run() {
         log "queue: PR #$n ${sha:0:7} — $title"
         printf '%s\t%s\t%s\trunning\t-\t-\n' "$n" "$sha" "$draft" >> "$q"
         rcode=0
-        PR='' REF='' KIND=$KIND run_one || rcode=$?
+        PR=$n REF='' KIND=$KIND run_one || rcode=$?
         res=fail; [ "$rcode" = 0 ] && res=pass
         publish_run || true
         if [ -n "$DRY_RUN" ]; then log "dry run: the comment as it would be posted:"; comment_text >/dev/null; cat "$RUN_DIR/comment.md"
