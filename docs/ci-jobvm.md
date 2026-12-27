@@ -49,7 +49,10 @@ factory's registration token is whatever `gh` is logged in as.
 | File | Role |
 |---|---|
 | `tools/ci-jobvm.sh` | the factory: `image base`, `image build`, `image verify`, `image info`, `image script`, `dry-run`, `run`, `status`, `clean`, `net-*`, `fuzz`, `--self-test`; `shell`: local mode, section 3 |
-| `tools/ci-jobvm-watch.sh` | the just-in-time watcher (section 7, "JIT on the HP"): polls GitHub for queued jobs that name the machine's standing label and starts one factory per repository — private repositories, by the owner's decision of 2026-12-27 |
+| `tools/ci-jobvm-watch.sh` | the just-in-time watcher (section 7, "JIT on the HP" and "Labels name the kind of VM"): polls GitHub for queued jobs that name `ci-jobvm` and one kind and starts one factory per repository per kind — private repositories of the organisations `ci-jobvm-orgs.txt` names, by the owner's decision of 2026-12-27 |
+| `tools/ci-jobvm-kinds.tsv` | the kinds of VM a job may ask for (`runs-on: [self-hosted, ci-jobvm, rust]`) and the profile whose image serves each |
+| `tools/ci-jobvm-orgs.txt` | the organisations an automated verdict may touch — `OpenTollGate`, `Amperstrand`; every tool refuses any other repository before anything is polled, fetched, booted, published or posted |
+| `tools/ci-manual.sh` | a repository's CI by hand when GitHub will not run it (section 7, "Running the CI by hand"): one job VM, Blossom, and a report that posts a PASS only, held otherwise |
 | `tools/ci-jobvm-egress.py` | the egress proxy (Python 3, standard library only) |
 | `tools/ci-jobvm-allow.list` | the default allowlist: GitHub's documented hosts, Debian, Rust |
 | `tools/ci-jobvm-profiles/<project>.sh` | what a project's job VM needs: feature flags and the dependencies it adds. `core.sh` is the shared core; every other is a layer on it |
@@ -767,10 +770,12 @@ lock the factory itself holds (`flock`, for its whole life: a watcher that
 dies and comes back finds it) or a hand-started `run` process. Every
 decision is logged; `status` and `stop` are subcommands, and `stop` tears
 down the factories the watcher started through the factory's own SIGTERM
-path. It fails closed: no registration credential → said, exit 3; a
+path — signalling a pid only when the process still is the factory of that
+(repository, kind), or the watcher: a pid file in `/run` outlives its writer,
+and a pid is recycled. It fails closed: no registration credential → said, exit 3; a
 credential GitHub refuses at start → said, exit 3; an API error → logged and
-the repository left alone until the next tick — nothing starts on partial
-data. A factory it starts still refuses by itself without the tunnel and the
+the repository left alone until the next tick (60 s on GitHub's rate limit,
+primary or secondary) — nothing starts on partial data. A factory it starts still refuses by itself without the tunnel and the
 hub's address (`need_tunnel`): the watcher bypasses nothing and does not
 bring the tunnel up. The credential is `CI_JOBVM_GH_TOKEN_FILE`, read and
 handed to each `gh` call in that call's environment.
@@ -1065,7 +1070,8 @@ R --jobs <count> --kind K` — so jobs of different kinds queued in one
 repository never starve each other: one factory per repository per kind, each
 with its own lock and log, and they may run side by side within `--max-vm`
 (default 2 job VMs on a host — each takes its VM memory); beyond that a tick
-defers, and the jobs wait in GitHub's queue. A job that names `ci-jobvm` with
+defers, and the jobs wait in GitHub's queue. A factory counts from the moment
+it exists — its VM takes seconds to appear in `ps`. A job that names `ci-jobvm` with
 no kind, or two kinds, is logged as odd and never started for; a job without
 `ci-jobvm` is nothing of ours. A factory for the repository started by hand
 (one holding none of the watcher's locks) still blocks that repository —
@@ -1085,7 +1091,10 @@ request, to Blossom, and to the scratch:
   shell`, the kind's image or the repository's own layer, the layer on the
   scratch, **`shell --artifacts FILE`** (a second serial port, the one the
   runner logs leave by: the VM writes one `tar.gz` of `.ci-out/` and the host
-  reads it back as bytes, checked as a tar before extraction) — runs the jobs
+  reads it back as bytes — extracted as root on the host only when it is a
+  tar of plain files and directories under `.ci-out/`: no link, device or
+  fifo member, nothing absolute or climbing; the archive is written by the
+  pull request's code) — runs the jobs
   one after the other, each with its log, exit code and seconds. Results are
   read from the console (`CI_MANUAL: job …` lines). An isolation probe runs
   first in every VM and is said on the console (first run: `host rc=7 lan rc=7
@@ -1100,19 +1109,28 @@ request, to Blossom, and to the scratch:
   with `nak` from the build root — the key read from a file, passed in the
   environment of one shell, never printed, never in a VM — at least one server
   per file; a file not taken is kept and marked. Every URL is
-  `https://<server>/<sha256>`. A PASS only: nothing of a run that did not pass
-  is uploaded.
+  `https://<server>/<sha256>`, and the sha256 recorded is the file's own,
+  held against what the server names before it is written down (a server
+  that refuses a file, or names another sha256, is said on standard error —
+  never read back as a URL). The logs archive carries the job script with
+  the host's own two probe addresses withheld. A PASS only: nothing of a run
+  that did not pass is uploaded.
 - **The report — asymmetric (owner ruling 2026-12-27, Amperstrand/ops
   `state/decisions.tsv`: an automated harness posts only a positive result with
   positive evidence; a FAIL is never posted automatically).** A run PASSES only
-  when every job exited 0, the VM exited 0, the results list is not empty, and
-  every artifact and the logs were published with their sha256 recorded. A
-  pass is posted: a commit status on the head sha (`ci-hp/<repo>`, `success`)
-  and ONE comment from a fixed template — commit, per-job table with seconds,
-  artifacts by target device with sha256, URL and a fetch-and-verify line, the
-  line that says this ran on the HP outside GitHub Actions. Anything else — a
-  failing job, a non-zero VM exit, no results, a publish that did not complete,
-  a timeout, a transport failure — is **held**: nothing is posted and nothing
+  when every job exited 0, the VM exited 0, every job the VM was started with
+  has its result and the script reached its own last line (a run cut short
+  must not read as "the rest passed"), and every artifact and the logs were
+  published with their sha256 recorded. A pass is posted: a commit status on
+  the head sha (`ci-hp/<repo>`, `success`) and ONE comment from a fixed
+  template — commit, per-job table with seconds, artifacts by target device
+  with sha256, URL and a fetch-and-verify line, the line that says this ran on
+  the HP outside GitHub Actions — and the comment **quotes what it did not
+  write**: the pull request's title and the artifact names are escaped, so a
+  mention, a link or HTML in them acts as nothing under our account.
+  Anything else — a failing job, a non-zero VM exit, no results, a results
+  list that is not whole, a publish that did not complete, a timeout, a
+  transport failure — is **held**: nothing is posted and nothing
   published; the comment as it would have been is `HELD.md` in the run
   directory, the queue row says `held` (not `done`, and never run again by the
   queue), and `/scratch/ci-manual/HELD.tsv` has one line per held run (when,
@@ -1120,26 +1138,33 @@ request, to Blossom, and to the scratch:
   `post-held --repo R --run DIR` posts it by hand — the one way a failure ever
   reaches GitHub from this tool; `status` lists the held runs not yet posted.
   `post --run` re-posts a PASS whose report did not go out, and refuses a run
-  that did not pass. `--dry-run` prints the comment instead.
+  that did not pass. `--dry-run` prints the comment instead and posts nothing
+  (a pass is published all the same, so what it prints carries real URLs).
 - **Only our own projects** (owner's ruling 2026-12-27: "we only do automated
   verdicts on opentollgate and amperstrand projects. never other repos"):
   `tools/ci-jobvm-orgs.txt` names the organisations (one per line) that
-  `ci-manual.sh` (every run and post path), `ci-jobvm-watch.sh` (before it
-  polls, registers or boots) and `ci-jobvm.sh run --repo` accept; a repository
-  outside them is refused in one line, naming itself and the list, and
-  nothing is fetched, booted, published or posted.
+  `ci-manual.sh` (every run, publish and post path — `republish`, which names
+  no repository, holds the run's own record to it), `ci-jobvm-watch.sh`
+  (before it polls, registers or boots) and `ci-jobvm.sh run --repo` accept;
+  a repository outside them is refused in one line, naming itself and the
+  list, and nothing is fetched, booted, published or posted.
 - **The kill switch**: the poster refuses outright unless
   `~/.config/ci-jobvm/POSTING_ENABLED` exists — inside the HP's build root
   `/root/.config/ci-jobvm/POSTING_ENABLED` (`CI_MANUAL_POSTING_ENABLED` names
   another path). Without it a passing run is held too, unpublished. Remove the
   file and nothing leaves the machine, whatever a queue or a workflow does.
 - **The queue** (`--all-prs`): every open PR newest first, one VM at a time,
-  the state in `queue.tsv` after each; resumable; a held run is recorded held,
-  not retried. `post-missing` gives passed runs their missing comment;
-  `render` shows a comment; `republish` publishes again.
+  the state in `queue.tsv` after each. A stop loses nothing: the PR in flight
+  keeps its `running` row and the next call takes it again. A held run is
+  recorded held, not retried — and so is a PR the queue itself dies on (one
+  that will not resolve, a sha that will not fetch), with the reason, instead
+  of being taken again at the top of every later list. `post-missing` gives
+  passed runs their missing comment; `render` shows a comment; `republish`
+  publishes again.
 - **Scratch**: `/scratch/ci-manual/<owner>-<name>/<sha>/<timestamp>/`;
   `prune` — older than 14 days, beyond the newest 10 per repository, and the
-  oldest first while the scratch is over 60 % full.
+  oldest run directory first while the scratch is over 60 % full (run
+  directories only: a mirror's own directories are never taken).
 - **Device → target**, by evidence from the bench registry
   (`conwrt-bench/registry/devices/*.yaml`): `arm64` = mt3000 (filogic, aarch64)
   and ex5700 (MT7986A, aarch64_cortex-a53); `armv7` = ws3915i (IPQ4019,
@@ -1150,6 +1175,38 @@ request, to Blossom, and to the scratch:
 Measured on the HP (2026-12-27, PR #1350): nine jobs green — main-test 48 s,
 five targets 104 s; 25 files handed out (105 MB); 16 published to Blossom in
 29 s; one binary fetched back from outside and sha256-verified.
+
+### Posting to public repositories (owner ruling, 2026-12-27)
+
+**Where:** an automated verdict is posted only on a repository of
+`OpenTollGate` or `Amperstrand`, never on any other — no automated comment,
+status, check run or review from a script or a harness on an upstream or a
+third-party repository (a finding there is a hand-written comment under the
+human gate). **How:** a script may post only a **positive** result, and only
+with positive evidence; a **FAIL is never posted automatically**. Any
+non-pass — a mismatch, a transport error, a timeout, an incomplete or
+unparseable run — is UNVERIFIED: it goes to a private ledger and is posted
+only after a reviewed reproduction with a hand-run on the target. One
+comment per thread, never one per device or per attempt. Every automated
+poster carries a kill-switch file and refuses to post without it.
+
+The incident behind it: on 2026-12-27 a different harness (the tgtest
+campaign) posted five false FAILs on OpenTollGate pull requests — a verdict
+taken from an incomplete run, and an output parser validated on one device
+applied to another. Editing a comment notifies nobody, so a false FAIL
+already mailed cannot be undone; the owner had them deleted.
+
+In this tooling the rule is code. `tools/ci-jobvm-orgs.txt` is the list:
+every run, publish, post and poll, and `ci-jobvm.sh run --repo`, refuses a
+repository outside it before anything is fetched, booted, published or
+posted. `ci-manual.sh` computes its verdict before anything leaves the
+machine, and a pass needs every piece of evidence (above); anything else
+is **held** — `HELD.md` in the run directory, a `held` row in `queue.tsv`,
+a line in the private ledger `HELD.tsv` — and leaves by hand only
+(`post-held`, after review). It posts one comment per run
+(`comment.posted` keeps `post-missing` from a second), quotes what it did
+not write, and the one place anything is posted refuses without the kill
+switch `~/.config/ci-jobvm/POSTING_ENABLED`.
 
 ## 8. The stick
 
@@ -1236,12 +1293,21 @@ registration, deny-by-default egress with a log.
   "JIT on the HP"): there `/toolchain/ops-ci/start.sh` brings it up — still by
   hand, after a reboot; a boot hook in the signed image is not done. The
   watcher itself never brings it up.
-- The watcher (2026-12-27) is proven on one machine, for one repository, with
-  one job. Not yet seen: two repositories at once (one factory each, two
-  locks); a job that never gets a runner (`--jobs` counts it, and the factory
-  keeps a VM for it until the idle timeout replaces it and the max lifetime
-  ends the run); a run that is `in_progress` with a later job queued (looked
-  into, never observed); the hub peer is live only (inr2's disk was full). And a job the
+- The watcher (2026-12-27) is proven on one machine, the HP: a repository and
+  one kind end to end, the `stop` against a live factory, and two
+  repositories deciding within seconds of each other — which ran three VMs
+  at once before `--max-vm` counted a tick's own starts, and before it
+  counted a factory whose VM is not in `ps` yet (both counted since; the
+  second by the self-test only). Not yet seen: two kinds of one repository
+  side by side — until this review the watcher took its own factory for one
+  started by hand, so a repository's second kind waited for the first
+  kind's factory to exit (fixed; held by the self-test with stand-in
+  processes, not yet seen on the HP); a job that never gets a runner
+  (`--jobs` counts it, and the factory keeps a VM for it until the idle
+  timeout replaces it and the max lifetime ends the run); a run that is
+  `in_progress` with a later job queued (looked into, never observed); the
+  hub peer is in the hub's conf since the same day — a hub reboot has not
+  proven it. And a job the
   watcher's `stop` interrupts stays `in_progress` on GitHub, its runner
   `offline busy=true`, until GitHub's own lost-runner timeout concludes it —
   the VM and the layer are gone at once on our side (measured 2026-12-27:
