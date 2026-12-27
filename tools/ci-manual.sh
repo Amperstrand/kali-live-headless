@@ -398,7 +398,7 @@ load_run_dir() {
     # From a run's own record (run.conf) and its files: the repository, the
     # sha, the pull request, the kind; the results, the verdict, the logs' URL.
     RUN_DIR=${RUN_DIR%/}; RUN_DIR=$(readlink -f "$RUN_DIR")
-    while IFS='=' read -r k v; do
+    while IFS='=' read -r k v || [ -n "$k" ]; do      # a record without a final newline keeps its last line (AGENTS.md #29)
         case "$k" in repo) REPO=$v ;; sha) PR_SHA=$v ;; head) PR_HEAD=$v ;; draft) PR_DRAFT=$v ;; url) PR_URL=$v ;; pr) PR=$v ;; title) PR_TITLE=$v ;; kind) KIND=$v ;; profile) PROFILE=$v ;; esac
     done < "$RUN_DIR/run.conf"
     RESULTS=$RUN_DIR/results.tsv; PASS_N=$(awk -F'\t' '$2 == 0' "$RESULTS" | wc -l); FAIL_N=$(awk -F'\t' '$2 != 0' "$RESULTS" | wc -l)
@@ -506,8 +506,8 @@ post_run_dir() {
     load_run_dir
     run_verdict
     [ "$VERDICT" = pass ] || die "that run did not pass ($HELD_WHY) — nothing is posted automatically; review $RUN_DIR/HELD.md and use post-held"
-    comment_text >/dev/null
-    post_report
+    comment_text </dev/null >/dev/null
+    post_report </dev/null
 }
 
 run_one() {
@@ -645,7 +645,7 @@ publish_file() {
     k=$(tr -d '[:space:]' < "$KEY_FILE")
     case "$k" in nsec*) k=$(nak_nostr_hex "$k") ;; esac
     want=$(sha256sum "$f" | cut -d' ' -f1)
-    while IFS= read -r server; do
+    while IFS= read -r server || [ -n "$server" ]; do
         [ -n "$server" ] || continue
         # $0 is the binary: nothing of the key is an argument of the shell
         out=$(env K="$k" PATH="$(dirname "$NAK"):/usr/bin:/bin" sh -c '"$0" blossom upload --server "$1" --sec "$K" "$2" </dev/null' "$NAK" "$server" "$f" 2>>"$RUN_DIR/publish.err" | tail -n 1) || true
@@ -730,7 +730,7 @@ publish_run() {
     sort_parts() { awk -F'\t' '{ k = ($1 ~ /^tg\//) ? $1 : "zz/" $1; sub(/^tg\//, "", k); split(k, p, "/"); order["arm64"]=1; order["armv7"]=2; order["mipsle-softfloat"]=3; order["mips-softfloat"]=4; order["amd64"]=5; bo["tollgate-wrt"]=1; bo["tollgate"]=2; bo["SHA256SUMS"]=3; printf "%d\t%d\t%s\n", order[p[1]], bo[p[2]], $0 }' | sort -n -k1,1 -k2,2 | cut -f3-; }
     if [ ! -r "$SERVERS_FILE" ] || [ ! -s "$SERVERS_FILE" ]; then log "no Blossom server list at $SERVERS_FILE — nothing published; kept on the scratch"; printf 'unpublished: no server list\n' > "$RUN_DIR/publish.state"; return 0; fi
     mkdir -p "$RUN_DIR/parts"
-    while IFS= read -r f; do
+    while IFS= read -r f || [ -n "$f" ]; do
         f=$RUN_DIR/out/$f
         name=$(basename "$f"); mb=$(( ( $(stat -c %s "$f") + 1048575 ) / 1048576 ))
         if [ "$mb" -le "$PART_MB" ]; then
@@ -801,25 +801,25 @@ comment_text() {
         printf -- '- pull request: #%s — %s\n' "${PR:-—}" "${PR_URL:-https://github.com/$REPO}"
         printf -- '- built and tested on the HP TG01 (`%s` image, one throwaway job VM per run) **outside GitHub Actions** — %s, %s job(s)\n' "$(basename "$PROFILE" .sh)" "$(date -u +%FT%TZ)" "$(wc -l < "$RESULTS")"
         printf '| job | result | seconds |\n|---|---|---|\n'
-        sort -t$'\t' -k4,4 "$RUN_DIR/out/.ci-out/ci-manual/results.tsv" 2>/dev/null | while IFS=$'\t' read -r name rc s _log; do
+        sort -t$'\t' -k4,4 "$RUN_DIR/out/.ci-out/ci-manual/results.tsv" 2>/dev/null | while IFS=$'\t' read -r name rc s _log || [ -n "$name" ]; do
             printf '| %s | %s | %s |\n' "$name" "$( [ "$rc" = 0 ] && printf 'pass' || printf '**fail**' )" "$s"
         done
         if [ -s "$RUN_DIR/out/.ci-out/ci-manual/results.tsv" ] && awk -F'\t' '$2 != 0' "$RUN_DIR/out/.ci-out/ci-manual/results.tsv" | grep -q .; then
             printf '\nFailed step — last lines:\n'
-            while IFS=$'\t' read -r j_name j_rc _j_s j_log; do
+            while IFS=$'\t' read -r j_name j_rc _j_s j_log || [ -n "$j_name" ]; do
                 [ "$j_rc" = 0 ] || { printf '\n**%s** (exit %s):\n```\n%s\n```\n' "$j_name" "$j_rc" "$(tail -n 15 "$RUN_DIR/out/.ci-out/ci-manual/logs/$j_log" | sed 's/```/` ` `/g')"; }
             done < "$RUN_DIR/out/.ci-out/ci-manual/results.tsv"
         fi
         if [ -s "$RUN_DIR/published.tsv" ]; then
             printf '\nArtifacts (Blossom, sha256 is the URL and the checksum):\n'
             printf '| artifact | target device / architecture | size | sha256 | URL |\n|---|---|---|---|---|\n'
-            while IFS=$'\t' read -r c_path c_name c_size c_sha c_url; do
+            while IFS=$'\t' read -r c_path c_name c_size c_sha c_url || [ -n "$c_path" ]; do
                 case "$c_path" in ci-manual/*) continue ;; esac
                 key=$(printf '%s' "$c_path" | sed -nE 's#^tg/([^/]+)/.*#\1#p'); [ -n "$key" ] || key='—'
                 printf '| `%s` | %s | %s | `%s` | %s |\n' "$c_name" "$(device_of "$key")" "$c_size" "$c_sha" "${c_url:-—}"
             done < "$RUN_DIR/published.tsv"
             printf '\nFetch and verify (per artifact; parts of a split file are joined with `cat`):\n'
-            while IFS=$'\t' read -r c_path c_name c_size c_sha c_url; do
+            while IFS=$'\t' read -r c_path c_name c_size c_sha c_url || [ -n "$c_path" ]; do
                 case "$c_path" in ci-manual/*) continue ;; esac
                 printf '```sh\ncurl -fsSL -o %s %s && echo "%s  %s" | sha256sum -c -\n```\n' "$c_name" "${c_url:-<not published>}" "$c_sha" "$c_name"
             done < "$RUN_DIR/published.tsv"
@@ -912,7 +912,7 @@ queue_run() {
     trap queue_on_exit EXIT
     trap 'Q_SIGNALED=1; exit 130' INT
     trap 'Q_SIGNALED=1; exit 143' TERM
-    while IFS=$'\036' read -r qn qsha qdraft _updated qtitle; do
+    while IFS=$'\036' read -r qn qsha qdraft _updated qtitle || [ -n "$qn" ]; do
         # a done row of that pull request decides, whatever running rows came
         # after it (a running row with no live queue is a stale one: a queue
         # that was stopped); a row the first version wrote with an empty sha
@@ -925,7 +925,9 @@ queue_run() {
         Q_INFLIGHT=$qn$'\t'$qsha$'\t'$qdraft
         rcode=0
         PR=$qn; REF=''; KIND=${KIND_QUEUE:-}
-        run_one || rcode=$?
+        # stdin is the queue's own list (a process substitution, below):
+        # nothing inside a run, a publish or a post may read it
+        run_one </dev/null || rcode=$?
         # Asymmetric (owner ruling 2026-12-27): the verdict comes before
         # anything leaves the machine. A run that did not pass is held here —
         # not published, not posted. A pass is published, and the publish
@@ -935,16 +937,16 @@ queue_run() {
             VERDICT=held; HELD_WHY="posting is disabled ($POSTING_SWITCH does not exist); the run was neither published nor posted"
         fi
         if [ "$VERDICT" = pass ]; then
-            publish_run || true
+            publish_run </dev/null || true
             run_verdict "$rcode"
         fi
         if [ "$VERDICT" = pass ]; then
-            if [ -n "$DRY_RUN" ]; then log "dry run: the comment as it would be posted:"; comment_text >/dev/null; cat "$RUN_DIR/comment.md"
-            else comment_text >/dev/null; post_report || log "note: the report did not go out for #$qn (post or post-missing, by hand)"; fi
+            if [ -n "$DRY_RUN" ]; then log "dry run: the comment as it would be posted:"; comment_text </dev/null >/dev/null; cat "$RUN_DIR/comment.md"
+            else comment_text </dev/null >/dev/null; post_report </dev/null || log "note: the report did not go out for #$qn (post or post-missing, by hand)"; fi
             printf '%s\t%s\t%s\tdone\tpass\t%s\n' "$qn" "$qsha" "$qdraft" "$RUN_DIR" >> "$q"
             log "queue: PR #$qn pass — $RUN_DIR"
         else
-            hold_run "$qn"
+            hold_run "$qn" </dev/null
             printf '%s\t%s\t%s\theld\theld\t%s\n' "$qn" "$qsha" "$qdraft" "$RUN_DIR" >> "$q"
             log "queue: PR #$qn held — $RUN_DIR"
         fi
@@ -980,7 +982,7 @@ prune_runs() {
             age=$(( (now - $(stat -c %Y "$d")) / 86400 ))
             if [ "$age" -gt "$KEEP_DAYS" ]; then log "prune: $d (${age} days)"; rm -rf "$d"; fi
         done
-        ls -1dt "$repo_dir"/*/*/ 2>/dev/null | tail -n +"$((KEEP_RUNS + 1))" | while read -r d; do log "prune: $d (beyond the newest $KEEP_RUNS)"; rm -rf "$d"; done
+        ls -1dt "$repo_dir"/*/*/ 2>/dev/null | tail -n +"$((KEEP_RUNS + 1))" | while read -r d || [ -n "$d" ]; do log "prune: $d (beyond the newest $KEEP_RUNS)"; rm -rf "$d"; done
     done
     used_pct=$(df -P /scratch | awk 'NR==2{gsub(/%/,""); print $5}')
     while [ "${used_pct:-0}" -gt "$SCRATCH_HIGH_PCT" ]; do
@@ -1045,6 +1047,10 @@ N
     printf '%s\n' https://refuses.invalid > "$SERVERS_FILE"
     out=$(first_upload "$pf" 2>/dev/null) && die "self-test: a file no server took was published"
     [ -z "$out" ] || die "self-test: a refusal came back as data ($out)"
+    # a server list whose last line has no newline keeps that server (AGENTS.md #29)
+    printf '%s' https://takes.invalid > "$SERVERS_FILE"
+    rc=0; out=$(first_upload "$pf" 2>/dev/null) || rc=$?
+    { [ "$rc" = 0 ] && [ "$out" = "$want_line" ]; } || die "self-test: a server list without a final newline lost its only server (rc=$rc: $out)"
     RUN_DIR=$save_run KEY_FILE=$save_key NAK=$save_nak SERVERS_FILE=$save_servers
     echo "ci-manual: self-test: publish_file prints data only — a refusal or a wrong sha256 is said on stderr, never read as a URL; the sha256 is the file's own; a file two servers took is published"
     # the logs archive: the job script with the host's own two probe addresses withheld, nothing else changed
@@ -1115,6 +1121,12 @@ PY
     trap - EXIT; Q_INFLIGHT='' Q_SIGNALED='' DIE_WHY=''
     ROOT=$save_root REPO=$save_repo HELD_TSV=$save_held
     echo "ci-manual: self-test: a run the queue dies on is held with its reason in HELD.tsv, in HELD.md and in the queue, and is not run again; a stopped queue leaves the row running"
+    # a run record whose last line has no newline keeps that line (AGENTS.md #29)
+    mkdir -p "$tmp/ld/out/.ci-out/ci-manual"
+    printf 'repo=owner/name\nsha=abc123\nkind=go' > "$tmp/ld/run.conf"
+    printf 'job\t0\t3\tlog\n' > "$tmp/ld/results.tsv"; printf 'CI_JOBVM_SHELL: exit 0\n' > "$tmp/ld/console.log"
+    ( RUN_DIR=$tmp/ld load_run_dir; [ "$REPO" = owner/name ] && [ "$PR_SHA" = abc123 ] && [ "$KIND" = go ] ) || die "self-test: a run record without a final newline lost its last line"
+    echo "ci-manual: self-test: a list whose last line has no newline keeps that line — a run record, a server list"
     # The verdict is asymmetric, and the poster has a kill switch: a pass
     # only on positive evidence — one missing piece holds the run — and
     # nothing is posted without the switch, whatever the verdict. A stand-in
@@ -1280,13 +1292,13 @@ case "$CMD" in
             load_run_dir
             run_verdict
             [ "$VERDICT" = pass ] || log "posting a run that did NOT pass, by hand: $HELD_WHY"
-            publish_complete || { [ -n "$NO_PUBLISH" ] || publish_run || true; }
-            comment_text >/dev/null
-            post_report || die "the report did not go out"
+            publish_complete || { [ -n "$NO_PUBLISH" ] || publish_run </dev/null || true; }
+            comment_text </dev/null >/dev/null
+            post_report </dev/null || die "the report did not go out"
             held_mark_posted "$RUN_DIR"
         else
             q=$(queue_file); [ -e "$q" ] || die "no queue for $REPO"
-            while IFS=$'\036' read -r qn qsha _qd qstate _qres qdir; do
+            while IFS=$'\036' read -r qn qsha _qd qstate _qres qdir || [ -n "$qn" ]; do
                 [ "$qstate" = "done" ] && [ -d "$qdir" ] && [ ! -e "$qdir/comment.posted" ] || continue
                 # the queue row knows the pull request even where an old run's record does not
                 RUN_DIR=$qdir
@@ -1294,8 +1306,8 @@ case "$CMD" in
                 PR=$qn
                 run_verdict
                 [ "$VERDICT" = pass ] || { log "note: the run of #$qn did not pass ($HELD_WHY) — not posted; post-held by hand after review"; continue; }
-                comment_text >/dev/null
-                post_report || true
+                comment_text </dev/null >/dev/null
+                post_report </dev/null || true
             done < <(tsv_lines "$q")
         fi
         ;;
@@ -1310,17 +1322,17 @@ case "$CMD" in
     prune) prune_runs ;;
     run)
         if [ -n "$ALL_PRS" ]; then queue_run; exit $?; fi
-        run_one
+        run_one </dev/null
         # Asymmetric: a pass is published and posted (and only with the kill
         # switch); anything else is held and nothing leaves the machine. The
         # exit status says which: 0 a pass that was posted, 1 held.
         run_verdict
         if ! posting_enabled; then VERDICT=held; HELD_WHY="posting is disabled ($POSTING_SWITCH does not exist); the run was neither published nor posted"; fi
         if [ "$VERDICT" = pass ] && [ -n "$NO_PUBLISH" ]; then VERDICT=held; HELD_WHY="--no-publish: the artifacts were not published, so the report has no evidence to carry"; fi
-        if [ "$VERDICT" = pass ]; then publish_run || true; run_verdict; fi
-        if [ "$VERDICT" != pass ]; then hold_run; exit 1; fi
-        if [ -n "$DRY_RUN" ]; then comment_text; exit 0; fi
-        comment_text >/dev/null
-        post_report
+        if [ "$VERDICT" = pass ]; then publish_run </dev/null || true; run_verdict; fi
+        if [ "$VERDICT" != pass ]; then hold_run </dev/null; exit 1; fi
+        if [ -n "$DRY_RUN" ]; then comment_text </dev/null; exit 0; fi
+        comment_text </dev/null >/dev/null
+        post_report </dev/null
         ;;
 esac
