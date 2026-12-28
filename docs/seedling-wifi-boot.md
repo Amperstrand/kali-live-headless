@@ -259,3 +259,34 @@ machine-identity-bootstrap.md).
   Signing with our own SB keys is the natural hardening next step.
 - The SSID/PSK never enter any repo, archive, or log: `write-wifi-conf.sh`
   reads them hidden and writes via mtools.
+
+## Reused by another kit: the stick label is a parameter (2026-12-28)
+
+The uefi-spike TCU kit (ThinkPad X280 onboarding, uefi-spike
+`docs/PHYSICAL-X280.md`, `tools/physical/iter10/`) boots from a menu whose
+ESP is labelled `TCU4ESP` and already carries the same wpa_supplicant
+`wifi.conf` for its own Debian payload. Instead of a third copy of the
+Wi-Fi-initramfs logic, the kit wraps THIS project's `initrd-wifi.img` and
+the same Debian kernel (`6.12.107+deb13-amd64`, sha256 `2b2358b3…`) into a
+signed UKI (`tcu-seedling-wifi.efi`: `ukify build` + `sbsign` with the kit's
+MOK key) and names its ESP on the cmdline:
+
+```
+bb.wifi=LABEL=TCU4ESP:/wifi.conf
+```
+
+`script-bboot-wifi` v5 now takes `bb.wifi=LABEL=<label>[:<path>]` or
+`PARTLABEL=<label>[:<path>]` (default `LABEL=BBOOT:/wifi.conf`, unchanged);
+the boot journal mounts the same partition. One credential file on the
+stick, two consumers (the kit's `tcu-wifi` userspace and this initramfs).
+Unit asserts: "stick label is a parameter" — the parser runs standalone.
+
+Facts found while wiring it (2026-12-28): the `m1build` container cannot
+start any more — it binds `testenv-m1/pki/ca.crt`, a path the "one testenv
+state dir" change renamed to `testenv/pki/` (recreate the container before
+the next in-container `build-initrd`); the 2026-11-06
+`out-dogfood/initrd-wifi.img` carries a CA (`2E:89:59…`) that matches none
+of the three PKIs now on disk and a script 117 diff-lines behind this file.
+The kit's initrd is therefore produced by the extract → swap → repack
+technique (current script + a current CA); a proper `build-initrd` needs the
+container recreated first.

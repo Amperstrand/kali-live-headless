@@ -389,6 +389,34 @@ if command -v sgdisk >/dev/null 2>&1 && command -v mdir >/dev/null 2>&1; then
 		bad "stick: wifi.conf round-trips byte-identical"
 fi
 
+echo "unit: stick label is a parameter (another kit's ESP reuses this initrd)"
+# the default must stay this project's own stick
+grep -q '^STICK_TAG="LABEL=BBOOT"' "$here/script-bboot-wifi" &&
+	ok "default stick tag is LABEL=BBOOT" || bad "default stick tag is LABEL=BBOOT"
+# both blkid lookups (journal + wifi.conf discovery) go through the parameter
+[ "$(grep -c -- '-t "\$STICK_TAG" -o device' "$here/script-bboot-wifi")" = 2 ] &&
+	ok "both blkid lookups use \$STICK_TAG" || bad "both blkid lookups use \$STICK_TAG"
+! grep -q 'LABEL=BBOOT -o device' "$here/script-bboot-wifi" &&
+	ok "no hardcoded label left in a blkid call" || bad "no hardcoded label left in a blkid call"
+# the parser runs standalone: extract STICK_TAG/CONF_REL/stick_spec and feed it fake cmdlines
+sed -n '/^STICK_TAG=/,/^}/p' "$here/script-bboot-wifi" > "$BIN/stick_spec.sh"
+spec_run() { CMDLINE_FILE="$BIN/cmdline" sh -c ". '$BIN/stick_spec.sh'; stick_spec; echo \"\$STICK_TAG|\$CONF_REL\""; }
+printf '%s\n' "boot=bboot bb.wifi=LABEL=TCU4ESP:/wifi.conf quiet" > "$BIN/cmdline"
+[ "$(spec_run)" = "LABEL=TCU4ESP|/wifi.conf" ] &&
+	ok "LABEL=<label>:/path parses" || bad "LABEL=<label>:/path parses"
+printf '%s\n' "boot=bboot bb.wifi=PARTLABEL=TCU4ESP:/etc/net/wifi.conf" > "$BIN/cmdline"
+[ "$(spec_run)" = "PARTLABEL=TCU4ESP|/etc/net/wifi.conf" ] &&
+	ok "PARTLABEL=<label>:<path> parses" || bad "PARTLABEL=<label>:<path> parses"
+printf '%s\n' "boot=bboot bb.wifi=LABEL=KALIESP" > "$BIN/cmdline"
+[ "$(spec_run)" = "LABEL=KALIESP|/wifi.conf" ] &&
+	ok "LABEL without a path keeps /wifi.conf" || bad "LABEL without a path keeps /wifi.conf"
+printf '%s\n' "boot=bboot bb.wifi=/etc/my.conf" > "$BIN/cmdline"
+[ "$(spec_run)" = "LABEL=BBOOT|/wifi.conf" ] &&
+	ok "a plain bb.wifi=<path> leaves the stick tag alone" || bad "a plain bb.wifi=<path> leaves the stick tag alone"
+printf '%s\n' "boot=bboot root=/dev/nbd0" > "$BIN/cmdline"
+[ "$(spec_run)" = "LABEL=BBOOT|/wifi.conf" ] &&
+	ok "no bb.wifi = the default stick" || bad "no bb.wifi = the default stick"
+
 echo
 echo "RESULT: unit pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]
