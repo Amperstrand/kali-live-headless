@@ -39,6 +39,24 @@ def baked_tool():
     return body, after
 
 
+STEP_OPEN = "run_step 'ci-jobvm-licensed: takes an entry off a disc' as_runner sh -c '"
+
+
+def baked_step():
+    """The script of the hook's build-time check of the tool: the lines from its
+    run_step to the one that closes its single quote (the quote is the line's last
+    character — the body keeps the rest of that line)."""
+    lines = HOOK.read_text().split("\n")
+    starts = [i for i, line in enumerate(lines) if line == STEP_OPEN]
+    if len(starts) != 1:
+        raise AssertionError("the hook checks ci-jobvm-licensed at build time %d times, not once" % len(starts))
+    start = starts[0]
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].endswith("'")), None)
+    if end is None:
+        raise AssertionError("the sh -c of the hook's build-time check is never closed")
+    return lines[start + 1:end] + [lines[end][:-1]]
+
+
 class TestLicensed(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="javacard-licensed-")
@@ -202,7 +220,39 @@ class TestLicensed(unittest.TestCase):
     def test_the_hook_checks_it_at_build_time(self):
         text = HOOK.read_text()
         self.assertIn("run_step 'ci-jobvm-licensed: sh -n' sh -n /usr/local/bin/ci-jobvm-licensed", text)
-        self.assertIn("run_step 'ci-jobvm-licensed: takes an entry off a disc' as_runner sh -c '", text)
+        self.assertIn(STEP_OPEN, text)
+
+
+class TheHooksBuildTimeCheck(unittest.TestCase):
+    """The step the javacard hook runs in the build VM, run HERE as it is written —
+    against the tool as it is baked — with only the two absolute paths it names
+    (the tool's place in the image, its own scratch) pointed at this test's.
+    The first real build (2026-12-28, the HP) stopped at this step: it had
+    written a plain file as jcdk.tar and expected a copy, where the tool
+    unpacks a NAME.tar — the tool's own tests above assert the refusal, and
+    nothing had run the step itself."""
+
+    def test_the_step_passes_against_the_tool_as_baked(self):
+        body, _ = baked_tool()
+        step = baked_step()
+        script = "\n".join(step) + "\n"
+        self.assertIn("/usr/local/bin/ci-jobvm-licensed", script)
+        self.assertIn("/tmp/ci-jobvm-licensed-test", script)
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                tmp = tempfile.TemporaryDirectory(prefix="javacard-step-")
+                self.addCleanup(tmp.cleanup)
+                t = pathlib.Path(tmp.name)
+                tool = t / "ci-jobvm-licensed"
+                tool.write_text("\n".join(body) + "\n")
+                tool.chmod(0o755)
+                scratch = t / "scratch"
+                here = script.replace("/usr/local/bin/ci-jobvm-licensed", str(tool)).replace("/tmp/ci-jobvm-licensed-test", str(scratch))
+                r = subprocess.run([shell, "-c", here], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.splitlines(), ["took jcdk off the disc: %s/out/jcdk" % scratch,
+                                                        "took note off the disc: %s/out/note" % scratch])
+                self.assertFalse(scratch.exists())
 
 
 if __name__ == "__main__":

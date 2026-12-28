@@ -240,13 +240,22 @@ chmod 755 /usr/local/bin/ci-jobvm-licensed
 run_step 'ci-jobvm-licensed: sh -n' sh -n /usr/local/bin/ci-jobvm-licensed
 # ... and it works in this image, as the user a job runs as, on a directory
 # that stands for the disc (the image has no xorriso: a real disc is root's to
-# mount, and the slot service is the one that does).
+# mount, and the slot service is the one that does) — in both forms the host
+# stages (licensed_stage): a directory as one tar stream NAME.tar, made the
+# way the host makes it (entries from the top, root's owner), unpacked to
+# DEST/NAME; a file as itself, copied. test/javacard-hook runs this step's
+# script as it is, against the tool as it is baked.
 run_step 'ci-jobvm-licensed: takes an entry off a disc' as_runner sh -c '
-    rm -rf /tmp/ci-jobvm-licensed-test && mkdir -p /tmp/ci-jobvm-licensed-test/disc/sub
-    printf "a licensed input\n" > /tmp/ci-jobvm-licensed-test/disc/jcdk.tar
-    out=$(CI_JOBVM_SEED=/tmp/ci-jobvm-licensed-test/disc /usr/local/bin/ci-jobvm-licensed jcdk /tmp/ci-jobvm-licensed-test/out) || exit 1
-    [ "$out" = /tmp/ci-jobvm-licensed-test/out/jcdk ] && cmp -s /tmp/ci-jobvm-licensed-test/disc/jcdk.tar "$out" && echo "took jcdk off the disc: $out"
-    rm -rf /tmp/ci-jobvm-licensed-test'
+    t=/tmp/ci-jobvm-licensed-test
+    rm -rf "$t" && mkdir -p "$t/disc" "$t/kit/sim/runtime/bin"
+    printf "not a simulator\n" > "$t/kit/sim/runtime/bin/jcsl"
+    tar -C "$t/kit" --owner=0 --group=0 --numeric-owner -cf "$t/disc/jcdk.tar" .
+    printf "a licensed file\n" > "$t/disc/note"
+    out=$(CI_JOBVM_SEED="$t/disc" /usr/local/bin/ci-jobvm-licensed jcdk "$t/out") || exit 1
+    [ "$out" = "$t/out/jcdk" ] && cmp -s "$t/kit/sim/runtime/bin/jcsl" "$out/sim/runtime/bin/jcsl" && echo "took jcdk off the disc: $out"
+    out=$(CI_JOBVM_SEED="$t/disc" /usr/local/bin/ci-jobvm-licensed note "$t/out") || exit 1
+    [ "$out" = "$t/out/note" ] && cmp -s "$t/disc/note" "$out" && echo "took note off the disc: $out"
+    rm -rf "$t"'
 
 # The slot service (tools/javacard-sim/README.md): javacard_sim — the image's
 # copy of amperstrand-ops tools/javacard-sim-runner, with slot.py, this

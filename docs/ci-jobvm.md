@@ -371,7 +371,8 @@ inside, the internet reports the hub's address (pinned on the machine by
 fallback: a job simply does not run.
 
 A project that needs more hosts than the default allowlist gets them for one
-factory run — or one local-mode session — only: `CI_JOBVM_ALLOWLIST=<file>`,
+factory run — one local-mode session, or one image build — only:
+`CI_JOBVM_ALLOWLIST=<file>`,
 a copy of the default list with the additions. The factory refuses a list
 that drops a default entry (an override may add, never remove), logs what
 was added, and uses the list for that run only. (Found and fixed
@@ -872,8 +873,12 @@ switched off and guest memory kept out of core dumps (2026-12-05; the
 verification boot and the dry run pass under it).
 
 Adding a host is a decision: every entry is a way for untrusted code to talk
-out. Do it per project and per factory run — `CI_JOBVM_ALLOWLIST`, a copy of
-this list with the additions (section 3) — not in the default list.
+out. Do it per project and per run — a factory run, a local-mode session, an
+image build — `CI_JOBVM_ALLOWLIST`, a copy of
+this list with the additions (section 3) — not in the default list. The image
+build honours it as the others do (2026-12-28: a build VM's hook installs
+from the hosts its project needs — the javacard image's pysatochip from PyPI
+— and the build's proxy had been handed the installed default).
 
 ## 7. Trigger policy (owner decision, 2026-12-04; session label 2026-12-06)
 
