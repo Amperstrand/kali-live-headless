@@ -95,7 +95,15 @@ export SATOCHIP_TOOL="$PWD/rust/target/debug/satochip-tool"
 # the slot the VM lends (its status waited for, up to 120 s), the card as the
 # client sees it, the journey (L1: SETUP, the PIN, the account key, one
 # signature), then the result
-python3 rust/board/tools/jcslot/jcslot.py check
+if ! python3 rust/board/tools/jcslot/jcslot.py check; then
+    echo "=== the slot service, as the job can see it (no root here: properties, listings, status.json)"
+    ls -la /run/javacard/ /run/javacard/caps 2>&1 || true
+    for f in /run/javacard/*/status.json; do [ -e "$f" ] && { echo "--- $f"; cat "$f"; }; done
+    systemctl show javacard-slot.service -p ActiveState -p SubState -p Result -p ExecMainCode -p ExecMainStatus \
+        -p ExecMainStartTimestamp -p ExecMainExitTimestamp 2>&1
+    echo "=== end of the slot service's state"
+    exit 99
+fi
 python3 rust/board/tools/jcslot/jcslot.py status
 python3 rust/board/tools/jcslot/jcslot.py journey --record /tmp/jcslot-journey.jsonl
 python3 rust/board/tools/jcslot/jcslot.py evidence runner-jcslot-result.json --record /tmp/jcslot-journey.jsonl
