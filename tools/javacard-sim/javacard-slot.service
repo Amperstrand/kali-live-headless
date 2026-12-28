@@ -15,6 +15,15 @@ RemainAfterExit=yes
 Environment=JAVACARD_SLOTS_DIR=/run/javacard
 Environment=JAVACARD_KIT=/run/ci-jobvm-licensed/jcdk
 Environment=JAVACARD_SLOT_MANIFEST=/usr/share/javacard-slots/vjc-satochip-0.16-0.2.json
+# The card is waited for 45 s, not slot.py's 120: this service is ordered
+# before cloud-final, and the factory ends a local-mode VM that has not
+# reached its start-up script 120 s after boot (ci-jobvm.sh BOOT_TIMEOUT).
+# A card that does not come up must END the service — ready: false, with the
+# lane's last lines in status.json — well inside that window, or the reason
+# dies with the VM and the job never starts (the first run on the HP,
+# 2026-12-28: 120 s of waiting met 120 s of boot). On the bench a lane is up
+# in about a second.
+Environment=JAVACARD_SLOT_TIMEOUT=45
 # /run/ci-jobvm-licensed: made at start, removed with the service — the kit
 # does not outlive the slot
 RuntimeDirectory=ci-jobvm-licensed

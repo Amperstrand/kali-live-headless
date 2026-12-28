@@ -12,7 +12,7 @@ input: the Oracle kit") and reaches a VM only after the boot.
 |---|---|
 | `javacard_sim/` | the eight files of the runner, byte for byte as they are at `78872c4`, but for one line of `lane.py` (below) |
 | `javacard_sim/slot.py` | this repository's one addition: ONE slot of the farm brought up at a VM's boot and lent to the job as a PC/SC socket |
-| `javacard-slot.service` | the unit that runs it, before cloud-final (the runner and the job start after it has ended) |
+| `javacard-slot.service` | the unit that runs it, before cloud-final (the runner and the job start after it has ended — ready or not, and the card wait is 45 s so that it always ends inside the factory's 120 s boot window; a lane that does not come up leaves its last lines in `status.json`) |
 | `slots/vjc-satochip-0.16-0.2.json` | the farm's manifest of the default slot, byte for byte (amperstrand-ops `reports/javacard-farm/slots/`, `tools/javacard-farm` at `7dd7ca4`), the image's `/usr/share/javacard-slots/` |
 
 `test/javacard-hook/test_javacard_sim.py` pins every file's sha256 — the

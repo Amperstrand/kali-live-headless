@@ -266,6 +266,9 @@ class UnitAndRequirements(unittest.TestCase):
         self.assertIn("ExecStop=/usr/bin/python3 -m javacard_sim.slot --manifest ${JAVACARD_SLOT_MANIFEST} stop\n", text)
         self.assertIn("Environment=JAVACARD_SLOT_MANIFEST=/usr/share/javacard-slots/vjc-satochip-0.16-0.2.json\n", text)
         self.assertIn("Environment=JAVACARD_KIT=/run/ci-jobvm-licensed/jcdk\n", text)
+        # the card wait ends inside the factory's boot window (120 s): a card that does not
+        # come up must leave its reason in status.json before the VM is ended
+        self.assertIn("Environment=JAVACARD_SLOT_TIMEOUT=45\n", text)
         self.assertIn("RuntimeDirectory=ci-jobvm-licensed\n", text)
         self.assertIn("Type=oneshot\nRemainAfterExit=yes\n", text)
         self.assertNotIn("\r", text)  # the file is text, whole — no CRLF
