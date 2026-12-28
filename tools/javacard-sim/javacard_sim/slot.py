@@ -383,12 +383,36 @@ def start(a, env=None, runner=subprocess.run, lane_mod=None, gpmod=None, capsmod
         return 0
     except Exception as e:  # noqa: BLE001 — ANY failure: the lane down, the reason in status.json
         if lane is not None:
-            lane.down()
+            try:
+                lane.down()
+            except Exception:  # noqa: BLE001 — the reason is the first failure's; the teardown is its best here
+                pass
         reason = "%s: %s" % (type(e).__name__, e)
+        expose_status(slots_dir, slot_id)
         write_status(slots_dir, slot_id, {"ready": False, "slot": slot_id, "reason": reason})
         print("javacard slot %s: not ready: %s" % (slot_id, reason), file=sys.stderr)
         traceback.print_exc(file=sys.stderr)
         return 1
+
+
+def expose_status(slots_dir, slot_id):
+    """After a failure, the job must still reach its verdict: the lane's workdir IS the slot's
+    directory, and up() made it 0700, root's — on success expose() opens it; on failure nothing
+    did, status.json was written into a directory the job could not enter, and the consumer
+    found "no status.json yet" until it gave up (the first run on the HP, 2026-12-28). The
+    directory 0755, status.json 0644, every other file of the lane's 0600 — its logs and pid
+    files are not the job's."""
+    d = Path(slots_dir) / slot_id
+    try:
+        os.chmod(d, 0o755)
+    except OSError:
+        return
+    for p in d.iterdir():
+        try:
+            if p.is_file() or p.is_symlink():
+                os.chmod(p, 0o644 if p.name == STATUS else 0o600)
+        except OSError:
+            pass
 
 
 def _gp():

@@ -314,9 +314,12 @@ class FakeLane:
 
     def up(self, timeout=30.0):
         FakeLane.log.append(("up", self.name, timeout))
+        # as the real up() does: the workdir 0700, root's, with the lane's log — before
+        # anything is started, so a lane that fails leaves exactly this behind
+        self.workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (self.workdir / "lane.log").write_text("pcscd: a stand-in\n")
         if FakeLane.up_fails:
             raise FakeLane.up_fails
-        self.workdir.mkdir(parents=True, exist_ok=True)
         return self
 
     def down(self):
@@ -483,6 +486,12 @@ class Start(unittest.TestCase):
         self.assertIn("LaneError: lane: card not ready", said["reason"])
         self.assertEqual(FakeLane.log[-1], ("down", "vjc-satochip-0.16-0.2"))
         self.assertEqual(FakeGP.calls, [])
+        # ... and the job can READ it: the lane's workdir (0700 from up()) is the slot's
+        # directory; it is opened, the verdict is 0644, the lane's own files stay 0600
+        slot_dir = self.slots / "vjc-satochip-0.16-0.2"
+        self.assertEqual(stat.S_IMODE(slot_dir.stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((slot_dir / "status.json").stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE((slot_dir / "lane.log").stat().st_mode), 0o600)
 
     def test_a_load_that_is_not_9000_installs_nothing_and_goes_down(self):
         FakeGP.load_sw = "6A80"
