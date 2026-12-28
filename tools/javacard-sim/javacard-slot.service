@@ -1,0 +1,27 @@
+[Unit]
+Description=JavaCard virtual card slot: the manifest's CAPs on the Oracle JCDK simulator, lent to the job as a PC/SC socket
+# After cloud-init's local stage the seed disc has been read (the kit and the
+# proxy come off it); after its network stage, and network-online, the CAPs can
+# be fetched. Before cloud-final: the user-data script — the runner, the job —
+# starts once this service has ENDED, ready or not (a failed oneshot holds
+# nothing back: there is no Requires=). The job polls status.json for 120 s.
+After=cloud-init-local.service cloud-init.service network-online.target
+Wants=network-online.target
+Before=cloud-final.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=JAVACARD_SLOTS_DIR=/run/javacard
+Environment=JAVACARD_KIT=/run/ci-jobvm-licensed/jcdk
+Environment=JAVACARD_SLOT_MANIFEST=/usr/share/javacard-slots/vjc-satochip-0.16-0.2.json
+# /run/ci-jobvm-licensed: made at start, removed with the service — the kit
+# does not outlive the slot
+RuntimeDirectory=ci-jobvm-licensed
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/python3 -m javacard_sim.slot --manifest ${JAVACARD_SLOT_MANIFEST} start
+ExecStop=/usr/bin/python3 -m javacard_sim.slot --manifest ${JAVACARD_SLOT_MANIFEST} stop
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

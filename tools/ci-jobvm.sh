@@ -158,11 +158,18 @@
 #
 #   --image   golden image; default $CI_JOBVM_STORE/golden.qcow2 (the newest
 #               build). dry-run also accepts the bare Debian cloud base.
+#               `run` without it takes the one project image built for --repo
+#               (its manifest's project_repo); where two profiles claim the
+#               repository — specte-rs's and javacard's do — it refuses and
+#               names each image: give --image (docs/ci-jobvm.md, section 3).
 #   --profile for image build and for shell: tools/ci-jobvm-profiles/<project>.sh
 #             (a project's own build steps, if it has them, are its
 #             PROFILE_BUILD_HOOK: tools/ci-jobvm-profiles/hooks/<project>.sh —
 #             never in the profiles' directory, where a glob would load a
-#             list of build steps as a profile, on the host)
+#             list of build steps as a profile, on the host; a list, run in
+#             the order given. PROFILE_INSTALL="FROM:TO ..." carries files of
+#             this tree into the image by sha256 — a directory's files under
+#             TO — before any hook runs)
 #   --dir     for shell: the checkout that is copied in (default: .)
 #   --layer-tmpfs  for shell: the VM's layer in host memory, not on a disk —
 #               a tmpfs of the run's own, bounded (--ram-limit-gb, else the
@@ -3078,6 +3085,126 @@ CALLS
         { [ "$rc" != 0 ] && case "$out" in *'not a profile: '"$HERE"'/ci-jobvm-profiles/hooks/specte-rs.sh does not begin with PROFILE_NAME'*) true;; *) false;; esac; } \
             || die "self-test: specte-rs's build hook is loaded as a profile (rc=$rc: $(printf '%s' "$out" | sed -n '1p' | cut -c1-160))"
         echo "ci-jobvm: self-test: a build hook is not a profile — a file that does not begin with PROFILE_NAME is refused before any of it runs, the shipped hook included; a hook is a project's, a readable file, sh; and it is rendered whole and in order into the project's build script, before the package list"
+        # PROFILE_BUILD_HOOK is a list: several hooks, in the order given, each
+        # whole and in order after the line that names it.
+        printf '#!/bin/sh\necho hook-a\n' > "$tmp/hook-a.sh"
+        printf '#!/bin/sh\necho hook-b\n' > "$tmp/hook-b.sh"
+        printf '%s\n' 'PROFILE_NAME=h' 'PROFILE_LAYER=project' 'PROFILE_FEATURES="rust"' "PROFILE_BUILD_HOOK=$tmp/hook-a.sh $tmp/hook-b.sh" > "$tmp/h2.sh"
+        hook_check "$tmp/h2.sh" "$tmp/hook-a.sh" && hook_check "$tmp/h2.sh" "$tmp/hook-b.sh" \
+            || die "self-test: a profile with two hooks does not carry both whole, each after the line that names it"
+        ( load_profile "$tmp/h2.sh"; core_fake "$tmp"; guest_project_script 3128 ) > "$tmp/p"
+        [ "$(grep -o 'build hook: hook-[a-z]*\.sh' "$tmp/p" | tr '\n' ' ')" = 'build hook: hook-a.sh build hook: hook-b.sh ' ] \
+            || die "self-test: two hooks are not rendered in the order the profile names them"
+        echo "ci-jobvm: self-test: PROFILE_BUILD_HOOK is a list — several hooks, each rendered whole and in order after the line that names it"
+        # PROFILE_INSTALL: files of the tree into the image, by sha256 — a
+        # directory and a file, rendered with the image's paths under the
+        # scratch directory, and the block run here under /bin/sh as the
+        # build VM runs it: every file lands whole and the list of digests
+        # verifies; one byte changed in the copy, and it does not.
+        mkdir -p "$tmp/inst/pkg/sub" "$tmp/img"
+        printf 'a = 1\n# $HOME `x` \\ "q" '"'"'s'"'"'\n\ttab\n' > "$tmp/inst/pkg/a.py"
+        printf 'sub\n' > "$tmp/inst/pkg/sub/b.txt"
+        printf 'one\n' > "$tmp/inst/one.txt"
+        iprof() { printf '%s\n' 'PROFILE_NAME=i' 'PROFILE_LAYER=project' 'PROFILE_FEATURES="rust"' "PROFILE_INSTALL=$1" > "$tmp/i.sh"; }
+        iprof "\"$tmp/inst/pkg:$tmp/img/pkg $tmp/inst/one.txt:$tmp/img/one.txt\""
+        ( load_profile "$tmp/i.sh"; core_fake "$tmp"; guest_project_script 3128 ) > "$tmp/pi" || die "self-test: PROFILE_INSTALL: the build script was not rendered"
+        sh -n "$tmp/pi" || die "self-test: PROFILE_INSTALL: the build script does not parse under /bin/sh"
+        l_ins=$(grep -n -F 'echo "CI_JOBVM_IMAGE: install: 3 file(s) from the tree, by sha256"' "$tmp/pi" | cut -d: -f1)
+        l_end=$(grep -n -F 'echo "CI_JOBVM_IMAGE: install: 3 file(s): every sha256 as on the host"' "$tmp/pi" | cut -d: -f1)
+        l_list=$(grep -n '^list=/tmp/ci-jobvm-install' "$tmp/pi" | cut -d: -f1)
+        l_pkg=$(grep -n 'CI_JOBVM_IMAGE: packages sha256 ' "$tmp/pi" | cut -d: -f1)
+        { [ -n "$l_ins" ] && [ -n "$l_list" ] && [ -n "$l_end" ] && [ "$l_ins" -lt "$l_list" ] && [ "$l_list" -lt "$l_end" ] && [ "$l_end" -lt "$l_pkg" ]; } \
+            || die "self-test: PROFILE_INSTALL is not rendered, with its digest check, before the package list (lines $l_ins, $l_list, $l_end, $l_pkg)"
+        for f in pkg/a.py pkg/sub/b.txt one.txt; do
+            grep -qF "cat >'$tmp/img/$f' << 'CI_JOBVM_INSTALL_EOF'" "$tmp/pi" || die "self-test: $f is not written by a quoted heredoc"
+            grep -qF "chmod 644 --'$tmp/img/$f'" "$tmp/pi" || die "self-test: $f is not made 644"
+        done
+        grep -qF "$(sha256sum "$tmp/inst/pkg/sub/b.txt" | cut -d' ' -f1)  $tmp/img/pkg/sub/b.txt" "$tmp/pi" || die "self-test: the digest list does not carry a file's sha256 with its path in the image"
+        { echo 'run_step() { "$@" || { echo "FAIL $1"; exit 1; }; }'; sed -n "$((l_ins + 1)),${l_end}p" "$tmp/pi"; } > "$tmp/pi.block"
+        sh "$tmp/pi.block" || die "self-test: the install block did not run under /bin/sh"
+        for f in pkg/a.py pkg/sub/b.txt one.txt; do cmp -s "$tmp/img/$f" "$tmp/inst/$f" || die "self-test: $f did not land in the image as it is in the tree"; done
+        { echo 'run_step() { "$@" || { echo "FAIL $1"; exit 1; }; }'; sed -n "${l_list},${l_end}p" "$tmp/pi"; } > "$tmp/pi.list"
+        sh "$tmp/pi.list" || die "self-test: the digest list did not verify files that are the tree's"
+        printf 'changed\n' >> "$tmp/img/one.txt"
+        sh "$tmp/pi.list" 2>/dev/null && die "self-test: a file that differs from the tree's passed the sha256 check of the image"
+        # ... and what is refused, each saying which and why
+        irefuse() {
+            # $1 = PROFILE_INSTALL, $2 = words the refusal must say
+            local rc=0 out
+            iprof "$1"; out=$( load_profile "$tmp/i.sh" 2>&1 ) || rc=$?
+            { [ "$rc" != 0 ] && case "$out" in *"$2"*) true ;; *) false ;; esac; } \
+                || die "self-test: PROFILE_INSTALL took '$1', or refused it without saying '$2' (rc=$rc: $(printf '%s' "$out" | head -1 | cut -c1-160))"
+        }
+        mkdir "$tmp/inst/pkg/__pycache__" && printf 'x\n' > "$tmp/inst/pkg/__pycache__/a.cpython-312.pyc"
+        irefuse "\"$tmp/inst/pkg:$tmp/img/pkg\"" 'is bytecode of a test run'
+        rm -rf "$tmp/inst/pkg/__pycache__"
+        ln -s "$tmp/inst/one.txt" "$tmp/inst/link.txt"
+        irefuse "\"$tmp/inst/link.txt:$tmp/img/link.txt\"" 'not a regular file'
+        rm -f "$tmp/inst/link.txt"
+        ln -s "$tmp/inst/pkg" "$tmp/inst/linkdir"
+        irefuse "\"$tmp/inst/linkdir:$tmp/img/linkdir\"" 'not a regular file nor a directory under the tree'
+        rm -f "$tmp/inst/linkdir"
+        printf 'no newline' > "$tmp/inst/nn.txt"
+        irefuse "\"$tmp/inst/nn.txt:$tmp/img/nn.txt\"" 'no final newline'
+        rm -f "$tmp/inst/nn.txt"
+        printf 'a\nCI_JOBVM_INSTALL_EOF\nb\n' > "$tmp/inst/mark.txt"
+        irefuse "\"$tmp/inst/mark.txt:$tmp/img/mark.txt\"" "the heredoc's marker on a line of its own"
+        rm -f "$tmp/inst/mark.txt"
+        printf 'a\0b\n' > "$tmp/inst/nul.txt"
+        irefuse "\"$tmp/inst/nul.txt:$tmp/img/nul.txt\"" 'a NUL byte in it'
+        rm -f "$tmp/inst/nul.txt"
+        { INSTALL_MAX=10; irefuse "\"$tmp/inst/one.txt:$tmp/img/one.txt\"" 'bytes, over the 10 one file may be'; INSTALL_MAX=$((1 << 20)); }
+        mkdir "$tmp/inst/empty"
+        irefuse "\"$tmp/inst/empty:$tmp/img/empty\"" 'holds no file'
+        rmdir "$tmp/inst/empty"
+        mkfifo "$tmp/inst/fifo"
+        irefuse "\"$tmp/inst:$tmp/img/inst\"" 'is not a regular file nor a directory'
+        rm -f "$tmp/inst/fifo"
+        irefuse "\"$tmp/inst/one.txt:img/one.txt\"" 'TO must be a path in the image, absolute'
+        irefuse "\"$tmp/inst/one.txt:$tmp/img/../x\"" 'TO has a . or a .. in it'
+        irefuse "\"$tmp/inst/one.txt:$tmp/img/one/\"" 'TO has a trailing slash'
+        irefuse "\"$tmp/no-such:$tmp/img/x\"" 'FROM is not a regular file nor a directory under the tree'
+        irefuse "\"$tmp/inst/one.txt\"" "is not FROM:TO"
+        printf '%s\n' 'PROFILE_NAME=c' 'PROFILE_LAYER=core' 'PROFILE_FEATURES="rust"' 'PROFILE_RUST_TOOLCHAIN=1.99.0' 'PROFILE_PACKAGES=jq' "PROFILE_INSTALL=\"$tmp/inst/one.txt:$tmp/img/one.txt\"" > "$tmp/ic.sh"
+        rc=0; out=$( load_profile "$tmp/ic.sh" 2>&1 ) || rc=$?
+        { [ "$rc" != 0 ] && case "$out" in *'PROFILE_INSTALL is for a project image'*) true ;; *) false ;; esac; } \
+            || die "self-test: PROFILE_INSTALL on a core is not refused as such (rc=$rc: $(printf '%s' "$out" | head -1 | cut -c1-160))"
+        echo "ci-jobvm: self-test: PROFILE_INSTALL carries files of the tree into the image by sha256 — each as a quoted heredoc, checked in the build VM against the host's (the block run here under /bin/sh: whole, and a changed byte fails); a directory's files under TO; refused: a symlink, bytecode, no final newline, the marker, a NUL, over the bound, an empty directory, a stranger under a directory, a TO not absolute or with a trailing slash, a . or a .., a FROM not there, a malformed entry, a core"
+        # The javacard profile: specte-rs's image and the farm's runtime —
+        # its two hooks whole and in order; the package (with slot.py), the
+        # unit, the manifest and the requirements installed by sha256; the
+        # slot service enabled and Debian's pcscd masked; pysatochip by hash;
+        # and it claims specte-rs's repository, as specte-rs.sh does — so
+        # `run --repo` with both images built refuses, naming each.
+        hook_check "$HERE/ci-jobvm-profiles/javacard.sh" "$HERE/ci-jobvm-profiles/hooks/specte-rs.sh" \
+            && hook_check "$HERE/ci-jobvm-profiles/javacard.sh" "$HERE/ci-jobvm-profiles/hooks/javacard.sh" \
+            || die "self-test: the javacard profile does not carry both of its hooks whole and in order"
+        ( load_profile "$HERE/ci-jobvm-profiles/javacard.sh"; core_fake "$tmp"; guest_project_script 3128 ) > "$tmp/pj" || die "self-test: javacard: its build script was not rendered"
+        sh -n "$tmp/pj" || die "self-test: javacard: its build script does not parse under /bin/sh"
+        n_ins=$(load_profile "$HERE/ci-jobvm-profiles/javacard.sh"; printf '%s' "${#INSTALL_TO[@]}")
+        [ "$n_ins" -eq 13 ] || die "self-test: the javacard profile installs $n_ins files, not the 13 of its four entries (9 of the package, the unit, the manifest, the requirements)"
+        for to in javacard_sim/__init__.py javacard_sim/slot.py javacard_sim/scenarios/lifecycle.py; do
+            grep -qF "cat >'/usr/lib/python3/dist-packages/$to' << 'CI_JOBVM_INSTALL_EOF'" "$tmp/pj" || die "self-test: the javacard build script does not install $to"
+        done
+        for line in "cat >'/usr/lib/systemd/system/javacard-slot.service' << 'CI_JOBVM_INSTALL_EOF'" \
+                    "cat >'/usr/share/javacard-slots/vjc-satochip-0.16-0.2.json' << 'CI_JOBVM_INSTALL_EOF'" \
+                    "cat >'/usr/local/share/javacard/requirements-pysatochip.txt' << 'CI_JOBVM_INSTALL_EOF'" \
+                    'systemctl mask pcscd.service pcscd.socket' 'systemctl enable javacard-slot.service' \
+                    'python3 -m pip install --no-cache-dir --require-hashes --break-system-packages' 'hashlib.new("ripemd160")'; do
+            grep -qF "$line" "$tmp/pj" || die "self-test: the javacard build script lacks: $line"
+        done
+        ( load_profile "$HERE/ci-jobvm-profiles/javacard.sh"; python3 -c 'import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' "${INSTALL_FROM[@]}" ) \
+            || die "self-test: a file the javacard profile installs is not Python that parses"
+        unit=$HERE/javacard-sim/javacard-slot.service
+        grep -qx 'After=cloud-init-local.service cloud-init.service network-online.target' "$unit" && grep -qx 'Before=cloud-final.service' "$unit" \
+            && grep -qxF 'ExecStart=/usr/bin/python3 -m javacard_sim.slot --manifest ${JAVACARD_SLOT_MANIFEST} start' "$unit" \
+            && grep -qx 'RuntimeDirectory=ci-jobvm-licensed' "$unit" \
+            || die "self-test: javacard-slot.service lost its order (after cloud-init's local and network stages, before cloud-final), its ExecStart or its runtime directory"
+        url_spec=$(load_profile "$HERE/ci-jobvm-profiles/specte-rs.sh"; printf '%s' "$PROFILE_PROJECT_URL")
+        url_jc=$(load_profile "$HERE/ci-jobvm-profiles/javacard.sh"; printf '%s' "$PROFILE_PROJECT_URL")
+        [ "$url_spec" = https://github.com/Amperstrand/specte-rs.git ] && [ "$url_jc" = "$url_spec" ] \
+            || die "self-test: javacard does not claim the repository specte-rs's profile claims ($url_jc vs $url_spec)"
+        echo "ci-jobvm: self-test: the javacard profile is specte-rs's and the farm's — both hooks whole, 13 files installed by sha256 (the package with slot.py, the unit, the manifest, the requirements), the slot service enabled and pcscd masked, pysatochip by hash; it claims specte-rs's repository as specte-rs.sh does"
         load_profile "$HERE/ci-jobvm-profiles/core.sh"
         resolve_rust_toolchain
         guest_core_script 3128 > "$tmp/image"
@@ -3188,6 +3315,12 @@ V
         [ "$(image_for_repo Amperstrand/x)" = "$STORE/golden-a.qcow2" ] || die "self-test: the image for a repository was not found"
         [ -z "$(image_for_repo Amperstrand/y)" ] || die "self-test: an image was found for a repository that has none"
         echo "ci-jobvm: self-test: the image for a repository is found by its manifest"
+        printf 'profile=javacard\nlayer=project\nproject_repo=Amperstrand/x\nbuilt=2026-01-02T00:00:00Z\n' > "$STORE/golden-javacard.manifest"
+        rc=0; out=$( image_for_repo Amperstrand/x 2>&1 ) || rc=$?
+        { [ "$rc" = 1 ] && case "$out" in *'2 images are built for Amperstrand/x — give --image'*"$STORE/golden-a.qcow2 (profile a,"*"$STORE/golden-javacard.qcow2 (profile javacard, built 2026-01-02T00:00:00Z)"*) true;; *) false;; esac; } \
+            || die "self-test: two images for one repository are not refused by naming each, with its profile and build time (rc=$rc: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200))"
+        rm -f "$STORE/golden-javacard.manifest"
+        echo "ci-jobvm: self-test: two project images for one repository — `run --repo` refuses and names each image, its profile and when it was built (specte-rs's and javacard's claim the same repository)"
         # The repository's own pin (PROFILE_RUST_TOOLCHAIN=repo): the version
         # is read from the repository's rust-toolchain.toml — here, by gh —
         # and anything but an exact version is refused, saying what was
@@ -5283,6 +5416,83 @@ cargo_tool_ok() {
     [ "${ver//[^.]}" = ".." ]
 }
 
+# --- PROFILE_INSTALL: files of the tree, into the image by sha256 -----------------
+#
+# What a build hook cannot carry: a program too long to be a profile's heredoc
+# (the javacard slot service: a package of Python and a unit), and a file the
+# hook cannot read in the guest — only its own text is there. A profile names
+# each FROM:TO; load_profile checks every file here, and the build script
+# writes each as a quoted heredoc and checks its sha256 in the build VM against
+# the host's: a build whose copy differs yields no image.
+INSTALL_MARK=CI_JOBVM_INSTALL_EOF      # the heredocs' delimiter: in no file (refused)
+INSTALL_MAX=$((1 << 20))               # bytes: one file of the tree, at most
+
+profile_install_file() {
+    # $1 = the profile, $2 = a file under the tree, $3 = its path in the image.
+    # Regular, with a final newline (the heredoc needs one), under INSTALL_MAX,
+    # no NUL in it, not the heredoc's marker on a line of its own, and no
+    # bytecode: a .pyc of the host's Python is not the image's to run.
+    local p=$1 f=$2 why
+    { [ -f "$f" ] && [ ! -L "$f" ]; } || die "$p: PROFILE_INSTALL: not a regular file: $f"
+    case "$f" in */__pycache__/*|*.pyc)
+        die "$p: PROFILE_INSTALL: $f is bytecode of a test run — remove it (run the tests with PYTHONDONTWRITEBYTECODE=1)" ;;
+    esac
+    why=$(python3 - "$f" "$INSTALL_MAX" "$INSTALL_MARK" <<'PY'
+import sys
+
+path, limit, mark = sys.argv[1], int(sys.argv[2]), sys.argv[3].encode()
+with open(path, "rb") as f:
+    data = f.read()
+if b"\0" in data:
+    sys.exit("a NUL byte in it")
+if len(data) > limit:
+    sys.exit("%d bytes, over the %d one file may be" % (len(data), limit))
+if not data.endswith(b"\n"):
+    sys.exit("no final newline (the heredoc needs one)")
+if mark in data.split(b"\n"):
+    sys.exit("the heredoc's marker on a line of its own")
+PY
+    ) || die "$p: PROFILE_INSTALL: $f is not carried: $why"
+    INSTALL_FROM+=("$f") INSTALL_TO+=("$3")
+}
+
+profile_install_load() {
+    # $1 = the profile. PROFILE_INSTALL is a list of FROM:TO — FROM a file or
+    # a directory under this tree, TO its path in the image (a directory's
+    # files go under it, in order). Leaves INSTALL_FROM and INSTALL_TO, file
+    # by file; refuses what is not a regular file (a symlink, a directory's
+    # stranger), a directory with no file in it, and a TO that is not an
+    # absolute path without a trailing slash, a . or a ...
+    local p=$1 e from to f rel odd
+    INSTALL_FROM=() INSTALL_TO=()
+    [ "$PROFILE_LAYER" = project ] || [ -z "${PROFILE_INSTALL:-}" ] || die "$p: PROFILE_INSTALL is for a project image — the core is built by this tool's own script"
+    for e in ${PROFILE_INSTALL:-}; do
+        case "$e" in *:*) from=${e%%:*} to=${e#*:} ;; *) die "$p: PROFILE_INSTALL: '$e' is not FROM:TO" ;; esac
+        [ -n "$from" ] && [ -n "$to" ] || die "$p: PROFILE_INSTALL: '$e' is not FROM:TO"
+        case "$to" in
+            /*) ;;
+            *) die "$p: PROFILE_INSTALL: TO must be a path in the image, absolute: '$to' in '$e'" ;;
+        esac
+        case "$to" in */) die "$p: PROFILE_INSTALL: TO has a trailing slash: '$to'" ;; esac
+        case "/$to/" in *//./*|*//../*) die "$p: PROFILE_INSTALL: TO has a . or a .. in it: '$to'" ;; esac
+        case "$from" in /*) ;; *) from=$HERE/../$from ;; esac
+        from=$(readlink -m -- "$from")
+        if [ -f "$from" ] && [ ! -L "$from" ]; then
+            profile_install_file "$p" "$from" "$to"
+        elif [ -d "$from" ] && [ ! -L "$from" ]; then
+            odd=$(find "$from" \( ! -type f ! -type d \) -print -quit)
+            [ -z "$odd" ] || die "$p: PROFILE_INSTALL: $odd is not a regular file nor a directory"
+            [ -n "$(find "$from" -type f -print -quit)" ] || die "$p: PROFILE_INSTALL: $from holds no file"
+            while IFS= read -r -d '' f; do
+                rel=${f#"$from"/}
+                profile_install_file "$p" "$f" "$to/$rel"
+            done < <(find "$from" -type f -print0 | sort -z)
+        else
+            die "$p: PROFILE_INSTALL: FROM is not a regular file nor a directory under the tree: $from ('$e')"
+        fi
+    done
+}
+
 load_profile() {
     # $1 = profile file. Sources it and checks every value: declared and well
     # formed, or empty. A token that reaches a guest script is a plain token.
@@ -5291,7 +5501,7 @@ load_profile() {
     unset PROFILE_NAME PROFILE_LAYER PROFILE_FEATURES PROFILE_PACKAGES PROFILE_RUST_TOOLCHAIN \
         PROFILE_RUST_COMPONENTS PROFILE_RUST_TARGETS PROFILE_RUST_EXTRA_TOOLCHAINS PROFILE_CARGO_INSTALL \
         PROFILE_PROJECT_URL PROFILE_PROJECT_REF PROFILE_RUNNER_VERSION PROFILE_RUNNER_SHA256 PROFILE_BUILD_HOOK \
-        RUST_TOOLCHAIN_SOURCE RUST_TOOLCHAIN_BLOB RUST_TOOLCHAIN_VERSION
+        PROFILE_INSTALL RUST_TOOLCHAIN_SOURCE RUST_TOOLCHAIN_BLOB RUST_TOOLCHAIN_VERSION
     # A profile declares itself first — its first line that says anything
     # is PROFILE_NAME — and a file that does not is refused before any of
     # its lines run. (Seen 2026-12-27: a build hook left among the profiles
@@ -5311,15 +5521,19 @@ load_profile() {
     case "$PROFILE_LAYER" in core|project) ;; *) die "$p: PROFILE_LAYER must be core or project" ;; esac
     # A project's own build steps, beyond its features and packages: public
     # files only — an image is what every session of it boots, so no
-    # credential is ever written by one. A file, read as sh, before anything
-    # is made; and its path, relative to this tree, is made absolute.
-    PROFILE_BUILD_HOOK=${PROFILE_BUILD_HOOK:-}
-    if [ -n "$PROFILE_BUILD_HOOK" ]; then
+    # credential is ever written by one. A list of one hook or several, each
+    # read as sh, before anything is made, in the order they run (a hook
+    # cannot run another inside the guest: only its text is there); and each
+    # path, relative to this tree, is made absolute.
+    PROFILE_BUILD_HOOKS=()
+    for h in ${PROFILE_BUILD_HOOK:-}; do
         [ "$PROFILE_LAYER" = project ] || die "$p: PROFILE_BUILD_HOOK is for a project image — the core is built by this tool's own script"
-        case "$PROFILE_BUILD_HOOK" in /*) ;; *) PROFILE_BUILD_HOOK=$(readlink -m -- "$HERE/../$PROFILE_BUILD_HOOK") ;; esac
-        { [ -f "$PROFILE_BUILD_HOOK" ] && [ -r "$PROFILE_BUILD_HOOK" ]; } || die "$p: PROFILE_BUILD_HOOK is not a readable file: $PROFILE_BUILD_HOOK"
-        sh -n "$PROFILE_BUILD_HOOK" 2>/dev/null || die "$p: PROFILE_BUILD_HOOK does not parse as sh: $PROFILE_BUILD_HOOK"
-    fi
+        case "$h" in /*) ;; *) h=$(readlink -m -- "$HERE/../$h") ;; esac
+        { [ -f "$h" ] && [ -r "$h" ]; } || die "$p: PROFILE_BUILD_HOOK is not a readable file: $h"
+        sh -n "$h" 2>/dev/null || die "$p: PROFILE_BUILD_HOOK does not parse as sh: $h"
+        PROFILE_BUILD_HOOKS+=("$h")
+    done
+    profile_install_load "$p"
     PROFILE_FEATURES=${PROFILE_FEATURES:-}
     [ -n "$PROFILE_FEATURES" ] || die "$p: PROFILE_FEATURES is not set (known: $(feature_list))"
     for f in $PROFILE_FEATURES; do feature_apt "$f" >/dev/null; done
@@ -5572,6 +5786,12 @@ image_manifest() {
         printf 'project_repo=%s\n' "$repo"
         printf 'project_cache=%s@%s\n' "$PROFILE_PROJECT_URL" "$PROFILE_PROJECT_REF"
         printf 'project_cache_commit=%s\n' "$CACHE_COMMIT"
+        # what the profile installed from the tree (PROFILE_INSTALL): how many
+        # files, and the sha256 of their list (digest and path, a line each) —
+        # the digests themselves are in the build log's install step
+        if [ "$PROFILE_LAYER" != core ] && [ ${#INSTALL_TO[@]} -gt 0 ]; then
+            printf 'install=%s file(s) %s\n' "${#INSTALL_TO[@]}" "$(for i in "${!INSTALL_TO[@]}"; do printf '%s  %s\n' "$(sha256sum "${INSTALL_FROM[$i]}" | cut -d' ' -f1)" "${INSTALL_TO[$i]}"; done | sha256sum | cut -d' ' -f1)"
+        fi
         printf 'golden_sha256=%s\n' "$sha"
         printf 'golden_bytes=%s\n' "$bytes"
         printf 'build_log=%s\n' "$STORE/logs/$BUILD_ID-serial.log"
@@ -5676,16 +5896,27 @@ runner_eol_check() {
 image_for_repo() {
     # $1 = OWNER/NAME. Prints the one project image built for that repository,
     # by its manifest — or nothing. With several projects on a host, "the
-    # newest image" is the wrong default for a factory.
-    local m n=0 found=
+    # newest image" is the wrong default for a factory; and with two profiles
+    # claiming one repository (specte-rs's development VM and javacard, which
+    # is that image and the farm's runtime) the refusal names each image, so
+    # the operator knows what to give --image, or to rebuild or remove.
+    local m n=0 found imgs=() profs=() built=()
+    found=''
     [ -d "$STORE" ] || return 0
     for m in "$STORE"/golden-*.manifest; do
         [ -r "$m" ] || continue
         [ "$(man_get "$m" layer)" = project ] && [ "$(man_get "$m" project_repo)" = "$1" ] || continue
         found=${m%.manifest}.qcow2
+        imgs+=("$found") profs+=("$(man_get "$m" profile)") built+=("$(man_get "$m" built)")
         n=$((n + 1))
     done
-    [ "$n" -le 1 ] || { printf 'ci-jobvm: %s images are built for %s — give --image\n' "$n" "$1" >&2; return 1; }
+    if [ "$n" -gt 1 ]; then
+        printf 'ci-jobvm: %s images are built for %s — give --image; one of:\n' "$n" "$1" >&2
+        for m in "${!imgs[@]}"; do
+            printf '    %s (profile %s, built %s)\n' "${imgs[$m]}" "${profs[$m]}" "${built[$m]:-?}" >&2
+        done
+        return 1
+    fi
     [ -n "$found" ] && printf '%s\n' "$found"
     return 0
 }
@@ -5946,14 +6177,43 @@ guest_project_script() {
     fi
     for f in $PROFILE_FEATURES; do guest_feature_project "$f"; done
     has_word "$PROFILE_FEATURES" rust && guest_toolchain_record "$EFF_RUST_TOOLCHAIN"
+    # the files of PROFILE_INSTALL, each by its sha256, before any step that
+    # reads one: a hook's pip step reads the requirements a profile installs
+    guest_install_files
     # the project's own steps, verbatim: run_step, as_runner and apt_install of
-    # the prelude are its tools, as they are of the features above it
-    if [ -n "${PROFILE_BUILD_HOOK:-}" ]; then
-        guest_echo "build hook: $(basename "$PROFILE_BUILD_HOOK")"
-        cat "$PROFILE_BUILD_HOOK"
-    fi
+    # the prelude are its tools, as they are of the features above it — one
+    # hook or several, in the order the profile names them
+    local h
+    for h in ${PROFILE_BUILD_HOOKS[@]+"${PROFILE_BUILD_HOOKS[@]}"}; do
+        guest_echo "build hook: $(basename "$h")"
+        cat "$h"
+    done
     guest_package_export
     guest_epilogue
+}
+
+guest_install_files() {
+    # The files of PROFILE_INSTALL into the build VM: every directory made,
+    # each file written as a quoted heredoc (its bytes, nothing expanded),
+    # mode 644 — then every file checked there against the host's sha256 by
+    # one run_step: a build whose copy differs yields no image. Requires
+    # load_profile. POSIX sh.
+    local i n=${#INSTALL_TO[@]} to
+    [ "$n" -gt 0 ] || return 0
+    guest_echo "install: $n file(s) from the tree, by sha256"
+    for to in "${INSTALL_TO[@]}"; do echo "install -d -m 755 --$(sh_word "$(dirname -- "$to")")"; done
+    for i in "${!INSTALL_TO[@]}"; do
+        printf 'cat >%s <<%s\n' "$(sh_word "${INSTALL_TO[$i]}")" "$(sh_word "$INSTALL_MARK")"
+        cat "${INSTALL_FROM[$i]}"
+        printf '%s\n' "$INSTALL_MARK"
+        echo "chmod 644 --$(sh_word "${INSTALL_TO[$i]}")"
+    done
+    printf 'list=/tmp/ci-jobvm-install.$$.sha256\n'
+    printf 'cat >"$list" <<%s\n' "$(sh_word "$INSTALL_MARK")"
+    for i in "${!INSTALL_TO[@]}"; do printf '%s  %s\n' "$(sha256sum "${INSTALL_FROM[$i]}" | cut -d' ' -f1)" "${INSTALL_TO[$i]}"; done
+    printf '%s\n' "$INSTALL_MARK"
+    printf '%s\n' "run_step 'install: $n file(s) as the tree has them' sh -c 'sha256sum -c \"\$1\" && rm -f \"\$1\"' sh \"\$list\""
+    echo 'echo "CI_JOBVM_IMAGE: install: '"$n"' file(s): every sha256 as on the host"'
 }
 
 ensure_base() {

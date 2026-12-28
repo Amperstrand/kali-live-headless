@@ -1,0 +1,55 @@
+{
+  "schema": "amperstrand.javacard.slot/v1",
+  "id": "vjc-satochip-0.16-0.2",
+  "kind": "single",
+  "backend": "oracle-jcdk-26.1",
+  "card": {
+    "persistent": false,
+    "fresh_on": "every simulator start"
+  },
+  "gp": {
+    "scp": "03",
+    "kvn": "0x20",
+    "keys": "globalplatform-default-test"
+  },
+  "applets": [
+    {
+      "family": "satochip",
+      "version": "0.16-0.2",
+      "cap": {
+        "sha256": "4a3d2ef537eebed8aaadc31c2fdaeef9fd42db0e08b65c4355940d0dba715a40",
+        "url": "https://github.com/Toporin/SatochipApplet/releases/download/v0.16-0.2/satochip-v0.16-0.2.cap",
+        "pin_source": "release asset; digest verified by #380 on 2026-12-27 against the cached copy on ai-legion-small, equal to the pin in #373 javacard_sim/caps.py"
+      },
+      "package_aid": "5361746F43686970",
+      "instances": [
+        {
+          "aid": "5361746F4368697000",
+          "class": "org.satochip.applet.Satochip"
+        },
+        {
+          "aid": "5361746F4368697001",
+          "class": "org.satochip.applet.NDEFApplet"
+        }
+      ]
+    }
+  ],
+  "clients": {
+    "globalplatformpro": "proven-on-ai-legion (PR #347, E9)",
+    "pysatochip": "proven-on-ai-legion (PR #347, E10)",
+    "specte-rs": "declared"
+  },
+  "consumers": [
+    "specte-rs",
+    "specter-diy"
+  ],
+  "status": "proven-on-ai-legion",
+  "evidence": [
+    "reports/javacard-satochip-review-2026-12-27/evidence.txt#E9",
+    "reports/javacard-satochip-review-2026-12-27/evidence.txt#E10"
+  ],
+  "notes": [
+    "The current release; the spike's main target.",
+    "The NDEF applet is listed under the AID it carries in the CAP; on a physical card its instance is D2760000850101."
+  ]
+}

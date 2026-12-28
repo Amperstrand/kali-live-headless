@@ -247,3 +247,38 @@ run_step 'ci-jobvm-licensed: takes an entry off a disc' as_runner sh -c '
     out=$(CI_JOBVM_SEED=/tmp/ci-jobvm-licensed-test/disc /usr/local/bin/ci-jobvm-licensed jcdk /tmp/ci-jobvm-licensed-test/out) || exit 1
     [ "$out" = /tmp/ci-jobvm-licensed-test/out/jcdk ] && cmp -s /tmp/ci-jobvm-licensed-test/disc/jcdk.tar "$out" && echo "took jcdk off the disc: $out"
     rm -rf /tmp/ci-jobvm-licensed-test'
+
+# The slot service (tools/javacard-sim/README.md): javacard_sim — the image's
+# copy of amperstrand-ops tools/javacard-sim-runner, with slot.py, this
+# repository's addition — the service's unit and the farm's manifest of the
+# default slot came in by PROFILE_INSTALL before this hook ran, each checked
+# in this VM against the tree's sha256. The slot's private pcscd is the
+# image's only one: Debian's own service and socket are masked (its daemon
+# exits by itself while no reader is attached, and brings libccid).
+systemctl mask pcscd.service pcscd.socket
+systemctl enable javacard-slot.service
+run_step 'javacard-slot.service: enabled' systemctl is-enabled javacard-slot.service
+run_step 'javacard-slot.service: the unit is sound' systemd-analyze verify /usr/lib/systemd/system/javacard-slot.service
+run_step 'javacard_sim: imports' as_runner python3 -c 'import javacard_sim, javacard_sim.kit, javacard_sim.lane, javacard_sim.gp, javacard_sim.caps, javacard_sim.scenario, javacard_sim.scenarios.lifecycle, javacard_sim.slot'
+run_step 'javacard_sim.slot: its command line' as_runner python3 -m javacard_sim.slot --help
+# What the consumer of a slot asks of the image in its own first step, said
+# here first, where one missing fails the build: RIPEMD-160 (the consumer
+# derives an account key in Python). Debian 13's libssl3t64 3.5.10 serves it
+# from the DEFAULT provider — the legacy provider is neither loaded nor
+# installed — and CPython 3.13 takes every digest by EVP_MD_fetch (measured
+# 2026-12-27 on trixie's packages; docs/ci-jobvm.md, "A licensed input").
+run_step 'hashlib: ripemd160' as_runner python3 -c 'import hashlib; hashlib.new("ripemd160"); print("ripemd160: yes")'
+run_step 'cryptography: import' as_runner python3 -c 'import cryptography; print("cryptography", cryptography.__version__)'
+run_step 'libpcsclite: pkg-config' as_runner pkg-config --modversion libpcsclite
+
+# pysatochip from PyPI by hash — the rule for PyPI on the egress allowlist is
+# `pip install --require-hashes` and nothing else (docs/ci-jobvm.md,
+# section 6). Every requirement of pysatochip is pinned by == and by sha256
+# in the file PROFILE_INSTALL brought in; five of the seven are Debian's
+# already (the profile's packages), so pysatochip and pycryptodomex are the
+# two that download. --break-system-packages: Debian's Python is marked
+# externally managed (PEP 668) and this image is what manages it;
+# --no-cache-dir: root's cache is one the cleanup does not reach.
+run_step 'pysatochip: by hash from PyPI' python3 -m pip install --no-cache-dir --require-hashes --break-system-packages \
+    --root-user-action=ignore -r /usr/local/share/javacard/requirements-pysatochip.txt
+run_step 'pysatochip: import' as_runner python3 -c 'import pysatochip, Cryptodome; from importlib.metadata import version; print("pysatochip", version("pysatochip"), "pycryptodomex", version("pycryptodomex"))'

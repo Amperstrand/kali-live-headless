@@ -1,0 +1,41 @@
+# pysatochip for the javacard image, from PyPI by hash — the rule for PyPI on the egress
+# allowlist is `pip install --require-hashes`, and tools/ci-jobvm-profiles/hooks/javacard.sh
+# installs this file so (Amperstrand/kali-live-headless #111; docs/ci-jobvm.md, section 6).
+#
+# Every requirement of Toporin/pysatochip 0.18.10 (its requires_dist, read from PyPI's JSON
+# API on 2026-12-27) is pinned by == and by sha256: in --require-hashes mode pip wants a hash
+# on every line, satisfied or not. Five of the seven Debian 13 provides, and each == is the
+# version the Debian package's dist-info or egg-info names (read from trixie's .deb files on
+# 2026-12-27): while apt's version holds, nothing downloads for those — the hash on such a
+# line is the one of the file pip would fetch were the package not there. pysatochip and
+# pycryptodomex are not in Debian under these names: they download, and their hashes are
+# checked for real. Every digest below is PyPI's, of the file it names:
+#
+#   pysatochip     0.18.10    downloads: the one wheel
+#   pycryptodomex  3.24.2     downloads: the cp37-abi3 manylinux x86_64 wheel (pysatochip's
+#                              fallback backend; python3-pycryptodome is the other namespace)
+#   pyscard        2.2.2      python3-pyscard 2.2.2-1 — no Linux x86_64 wheel for CPython 3.13
+#                              on PyPI: the sdist's digest, what pip would build
+#   pyaes          1.6.1      python3-pyaes 1.6.1-6 — sdist only
+#   cryptography   43.0.0     python3-cryptography 43.0.0-3+deb13u1 — its two cp39-abi3 wheels
+#   pyOpenSSL      25.0.0     python3-openssl 25.0.0-1+deb13u1
+#   certifi        2025.1.31  python3-certifi 2025.1.31+ds-1 (its egg-info says 2025.1.31)
+#
+# A security update that moves one of the Debian packages to another upstream version makes
+# pip fetch that one instead — its hash is here — or refuse where that version is not on PyPI:
+# the build stops at the step that installs this file, and the pin is read again.
+pysatochip==0.18.10 \
+    --hash=sha256:9a1ea1eff06b3d26fc1818562f904703547983970f25b94d3aa8dc2be60bc927
+pycryptodomex==3.24.2 \
+    --hash=sha256:e340408a601003f235b50117cd16f87b2a5b4760765aafe93340eeaadeb0414d
+pyscard==2.2.2 \
+    --hash=sha256:c77481fb86f4a17bc441d7b36551c1d36a9d3a48c4bb30ab8118886e6f275081
+pyaes==1.6.1 \
+    --hash=sha256:02c1b1405c38d3c370b085fb952dd8bea3fadcee6411ad99f312cc129c536d8f
+cryptography==43.0.0 \
+    --hash=sha256:cb013933d4c127349b3948aa8aaf2f12c0353ad0eccd715ca789c8a0f671646f \
+    --hash=sha256:299d3da8e00b7e2b54bb02ef58d73cd5f55fb31f33ebbf33bd00d9aa6807df7e
+pyOpenSSL==25.0.0 \
+    --hash=sha256:424c247065e46e76a37411b9ab1782541c23bb658bf003772c3405fbaa128e90
+certifi==2025.1.31 \
+    --hash=sha256:ca78db4565a652026a4db2bcdf68f2fb589ea80d0be70e03929ed730746b84fe
