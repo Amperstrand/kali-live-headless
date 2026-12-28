@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -108,7 +109,7 @@ class Manifest(unittest.TestCase):
         self.refuse(lambda d: d.update(schema="amperstrand.javacard.slot/v2"), "schema .* is not")
         self.refuse(lambda d: d.update(kind="multi"), "kind multi takes two or more applet")
         self.refuse(lambda d: d.update(kind="blank"), "kind blank takes 0 applet")
-        self.refuse(lambda d: d.update(applets=[]), "takes 0 applet")
+        self.refuse(lambda d: d.update(applets=[]), "kind single takes 1 applet")
         self.refuse(lambda d: d["applets"][0]["instances"][0].update(aid="5361746F4368697ZZ"), "not an even-length hex AID")
         self.refuse(lambda d: d["applets"][0]["instances"][0].update(aid="A000000151000000"), "not under the package RID")
         self.refuse(lambda d: d["applets"][0]["cap"].update(sha256="4A3D" * 16), "not 64 lower-case hex digits")
@@ -129,23 +130,35 @@ class Manifest(unittest.TestCase):
 
 
 class FakeCurl:
-    """A curl on the PATH that writes what it is told to the -o path, and records its words."""
+    """A curl on the PATH that writes what it is told to the -o path, and records its words.
+
+    The served bytes go in a data file the script cats out (binary CAPs survive
+    no other way); a nonzero rc is an exit before anything is written."""
 
     def __init__(self, path, content=b"", rc=0):
         self.calls = pathlib.Path(path) / "curl.calls"
-        script = '#!/bin/sh\nprintf "%s\\n" "$*" >> %s\nout=\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && { out=$2; shift; } ; shift; done\n%s\n' % (
-            self.calls, "" if rc else 'printf "%%s" %s > "$out"' % repr(content.decode("latin1")).replace("'", "'\\''").join(["'", "'"]))
+        data = pathlib.Path(path) / "curl.data"
+        data.write_bytes(content)
+        script = ('#!/bin/sh\n'
+                  'printf "%%s\\n" "$*" >> %s\n'
+                  'out=\n'
+                  'while [ $# -gt 0 ]; do [ "$1" = -o ] && { out=$2; shift; }; shift; done\n'
+                  '%s'
+                  'exit %d\n') % (shlex.quote(str(self.calls)),
+                                  ('cat %s > "$out"\n' % shlex.quote(str(data))) if rc == 0 else "",
+                                  rc)
         (pathlib.Path(path) / "curl").write_text(script)
         (pathlib.Path(path) / "curl").chmod(0o755)
 
 
 class Cap(unittest.TestCase):
-    def run_case(self, content_on_the_server, rc=0, there=None):
+    GOOD = b"a CAP, random bytes standing in for one\n"
+
+    def run_case(self, content_on_the_server=None, rc=0, there=None):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d)
-        FakeCurl(d, content_on_the_server, rc)
-        good = b"a CAP, random bytes standing in for one\n"
-        dest = pathlib.Path(d) / "caps" / (sha256(good) + ".cap")
+        FakeCurl(d, self.GOOD if content_on_the_server is None else content_on_the_server, rc)
+        dest = pathlib.Path(d) / "caps" / (sha256(self.GOOD) + ".cap")
         dest.parent.mkdir()
         if there is not None:
             dest.write_bytes(there)
@@ -156,10 +169,10 @@ class Cap(unittest.TestCase):
             env = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"])
             return subprocess.run(cmd, env=env, **kw)
 
-        return d, good, dest, runner, seen
+        return d, self.GOOD, dest, runner, seen
 
     def test_a_cap_is_fetched_verified_and_installed(self):
-        d, good, dest, runner, seen = self.run_case(good)
+        d, good, dest, runner, seen = self.run_case()
         out = slot.fetch_cap("https://x/satochip.cap", sha256(good), dest, "http://10.0.2.2:3128", runner)
         self.assertEqual(out, dest)
         self.assertEqual(dest.read_bytes(), good)
@@ -175,7 +188,9 @@ class Cap(unittest.TestCase):
         with self.assertRaisesRegex(slot.SlotError, "sha256 .* is not the manifest's"):
             slot.fetch_cap("https://x/satochip.cap", sha256(good), dest, None, runner)
         self.assertEqual(list(dest.parent.iterdir()), [])
-        self.assertEqual(seen[0][-3:], ["--max-time", "60", "-o"] if False else seen[0][-3:])  # the words reached curl
+        self.assertEqual(seen[0][0], "curl")
+        self.assertEqual(seen[0][-1], "https://x/satochip.cap")  # the words reached curl
+        self.assertNotIn("--proxy", seen[0])  # no proxy, none named
 
     def test_a_download_that_fails_leaves_nothing(self):
         d, good, dest, runner, seen = self.run_case(b"", rc=7)
@@ -184,13 +199,13 @@ class Cap(unittest.TestCase):
         self.assertEqual(list(dest.parent.iterdir()), [])
 
     def test_a_cap_already_there_and_right_is_not_fetched_again(self):
-        d, good, dest, runner, seen = self.run_case(b"never asked for\n", there=good)
+        d, good, dest, runner, seen = self.run_case(b"never asked for\n", there=self.GOOD)
         slot.fetch_cap("https://x/satochip.cap", sha256(good), dest, None, runner)
         self.assertEqual(seen, [])
         self.assertFalse(pathlib.Path(d, "curl.calls").exists())
 
     def test_a_stale_file_that_differs_is_replaced(self):
-        d, good, dest, runner, seen = self.run_case(good, there=b"stale\n")
+        d, good, dest, runner, seen = self.run_case(there=b"stale\n")
         slot.fetch_cap("https://x/satochip.cap", sha256(good), dest, None, runner)
         self.assertEqual(dest.read_bytes(), good)
         self.assertEqual(len(seen), 1)
@@ -212,7 +227,7 @@ class LaneFacts(unittest.TestCase):
             lane.assert_lane_socket("/run/pcscd/pcscd.comm")
 
     def test_lane_module_sets_the_root_before_the_import_and_refuses_another(self):
-        code = ("import sys; sys.path.insert(0, %r); from javacard_sim import slot, lane\n"
+        code = ("import sys; sys.path.insert(0, %r); from javacard_sim import slot\n"
                 "lm = slot.lane_module('/run/javacard')\n"
                 "assert str(lm.LANES_ROOT) == '/run/javacard', lm.LANES_ROOT\n"
                 "import os; assert os.environ['JAVACARD_SIM_LANES_ROOT'] == '/run/javacard'\n"
@@ -242,17 +257,18 @@ class Status(unittest.TestCase):
 class UnitAndRequirements(unittest.TestCase):
     def test_the_unit_orders_itself_between_cloud_init_stages_and_final(self):
         text = UNIT.read_text()
+        directives = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
         self.assertIn("After=cloud-init-local.service cloud-init.service network-online.target\n", text)
         self.assertIn("Wants=network-online.target\n", text)
         self.assertIn("Before=cloud-final.service\n", text)
-        self.assertNotIn("Requires=", text)
+        self.assertNotIn("Requires=", directives)  # a failed oneshot holds nothing back
         self.assertIn("ExecStart=/usr/bin/python3 -m javacard_sim.slot --manifest ${JAVACARD_SLOT_MANIFEST} start\n", text)
         self.assertIn("ExecStop=/usr/bin/python3 -m javacard_sim.slot --manifest ${JAVACARD_SLOT_MANIFEST} stop\n", text)
         self.assertIn("Environment=JAVACARD_SLOT_MANIFEST=/usr/share/javacard-slots/vjc-satochip-0.16-0.2.json\n", text)
         self.assertIn("Environment=JAVACARD_KIT=/run/ci-jobvm-licensed/jcdk\n", text)
         self.assertIn("RuntimeDirectory=ci-jobvm-licensed\n", text)
         self.assertIn("Type=oneshot\nRemainAfterExit=yes\n", text)
-        self.assertEqual(text.count("\n\n"), text.count("\n\n"))  # the file is text, whole
+        self.assertNotIn("\r", text)  # the file is text, whole — no CRLF
         self.assertTrue(text.endswith("WantedBy=multi-user.target\n"))
 
     def test_the_requirements_are_pinned_by_version_and_hash_every_one(self):
@@ -359,8 +375,6 @@ class Start(unittest.TestCase):
         self.manifest = base / (self.doc["id"] + ".json")
         self.manifest.write_text(json.dumps(self.doc))
         (base / "proxy").write_text("http://10.0.2.2:3128\n")
-        self.server = base / "server"
-        self.server.write_bytes(self.cap)
         FakeCurl(str(base), self.cap)
         FakeLane.log, FakeGP.calls, FakeLane.up_fails = [], [], None
         FakeGP.load_sw = FakeGP.create_sw = "9000"
@@ -380,15 +394,16 @@ class Start(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, str(base / "proxy") + "\n", "")
             return subprocess.run(cmd, env=env, **kw)
 
+        self.runner = runner
         self.kit_on_disc = True
-        self.args = argparse.Namespace(manifest=str(self.manifest), kit=None, slots_dir=str(self.slots), proxy="http://10.0.2.2:3128", timeout=7)
+        self.args = argparse.Namespace(manifest=str(self.manifest), kit=None, slots_dir=str(self.slots), proxy=None, timeout=7)
 
     def start(self, env=None, kit_check=None):
         def check(kit_dir, _runner):
             self.kit_checks.append(kit_dir)
             if isinstance(kit_check, Exception):
                 raise kit_check
-        return slot.start(self.args, env or {}, runner, types.SimpleNamespace(SimLane=FakeLane, LaneError=FakeLane.LaneError),
+        return slot.start(self.args, env or {}, self.runner, types.SimpleNamespace(SimLane=FakeLane, LaneError=FakeLane.LaneError),
                           FakeGP, FakeCaps, check, lambda a_lane, user: self.exposed.append((a_lane.name, user)))
 
     def status(self):
@@ -411,14 +426,25 @@ class Start(unittest.TestCase):
         # the kit and the proxy off the disc; the CAP from its url by curl, through the proxy
         self.assertEqual(self.ran[0][:2], [slot.LICENSED, "jcdk"])
         self.assertEqual(self.ran[1][:2], [slot.LICENSED, "ci-jobvm-proxy"])
-        self.assertIn("--proxy http://10.0.2.2:3128", self.ran[2])
+        self.assertEqual(self.ran[2][self.ran[2].index("--proxy") + 1], "http://10.0.2.2:3128")
         self.assertEqual(self.ran[2][-1], self.doc["applets"][0]["cap"]["url"])
         self.assertEqual((self.slots / "caps" / (sha256(self.cap) + ".cap")).read_bytes(), self.cap)
         # the proven form: load, then one create per instance of the manifest, then the list
-        self.assertEqual([c[1:4] for c in FakeGP.calls], [("--load",), ("-F", "-k", FakeGP.DEFAULT_TEST_KEY), ("-F", "-k", FakeGP.DEFAULT_TEST_KEY), ("-l", "-v")])
-        self.assertEqual([c[-4] for c in FakeGP.calls[1:3]], APPLET_AIDS)
+        self.assertEqual(FakeGP.calls[0][1:3], ("--load", self.slots / "caps" / (sha256(self.cap) + ".cap")))
+        self.assertEqual([c[1:4] for c in FakeGP.calls[1:]], [("-F", "-k", FakeGP.DEFAULT_TEST_KEY), ("-F", "-k", FakeGP.DEFAULT_TEST_KEY), ("-l", "-v")])
+        self.assertEqual([c[-5] for c in FakeGP.calls[1:3]], APPLET_AIDS)  # the instance's aid, the manifest's
         self.assertEqual([c[-2] for c in FakeGP.calls[1:3]], ["--applet", "--applet"])
         self.assertEqual([c[-3] for c in FakeGP.calls[1:3]], [PKG_AID, PKG_AID])
+
+    def test_a_named_proxy_is_used_as_it_is_and_the_disc_is_not_asked(self):
+        a = argparse.Namespace(**dict(vars(self.args), proxy="http://10.0.2.2:9999"))
+        self.assertEqual(slot.start(a, {}, self.runner, types.SimpleNamespace(SimLane=FakeLane, LaneError=FakeLane.LaneError),
+                                    FakeGP, FakeCaps, lambda k, r: None, lambda l, u: None), 0)
+        self.assertEqual(self.status()["ready"], True)
+        # only the kit off the disc — the proxy was named, the CAPs went through it as it is
+        self.assertEqual([c[:2] for c in self.ran if c[0] == slot.LICENSED], [[slot.LICENSED, "jcdk"]])
+        self.assertEqual(self.ran[1][self.ran[1].index("--proxy") + 1], "http://10.0.2.2:9999")
+        self.assertIn("--noproxy  " + self.doc["applets"][0]["cap"]["url"], pathlib.Path(self.d.name, "curl.calls").read_text())
 
     def test_no_kit_is_nothing_to_lent_exit_0_unless_required(self):
         self.kit_on_disc = False
@@ -439,8 +465,6 @@ class Start(unittest.TestCase):
         self.assertEqual(FakeGP.calls, [])
 
     def test_a_cap_that_is_not_the_manifests_is_refused_before_the_lane(self):
-        self.server.write_bytes(b"not the CAP\n")
-        (pathlib.Path(self.d.name) / "caps" / (sha256(self.cap) + ".cap")).parent.mkdir(exist_ok=True)
         FakeCurl(self.d.name, b"not the CAP\n")
         self.assertEqual(self.start(), 1)
         said = self.status()
@@ -504,8 +528,11 @@ class Start(unittest.TestCase):
         self.assertEqual(slot.read_status(self.slots, self.doc["id"]), {"ready": False, "slot": "vjc-satochip-0.16-0.2", "reason": "stopped"})
 
     def runner_nop(self, cmd, **kw):
-        self.assertEqual(cmd[:2], [slot.LICENSED, "jcdk"])
-        return subprocess.CompletedProcess(cmd, 0, str(self.kit) + "\n", "")
+        if cmd[:2] == [slot.LICENSED, "jcdk"]:
+            return subprocess.CompletedProcess(cmd, 0, str(self.kit) + "\n", "")
+        env = dict(kw.pop("env", os.environ))
+        env["PATH"] = self.d.name + os.pathsep + env["PATH"]
+        return subprocess.run(cmd, env=env, **kw)  # the CAP's curl: the fake one on the PATH
 
 
 if __name__ == "__main__":

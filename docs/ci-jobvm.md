@@ -550,24 +550,76 @@ directory: the simulator archive alone is 8,041,021 bytes (7.7 MiB), and
 the kit as staged on ai-legion is 30 MiB with its archives. And nothing of
 it belongs in an image, which every session of a profile boots.
 
-**The proposal: `--licensed NAME=DIR`.** A host directory attached to the
-VM read-only, as an import sends a file — after the boot, never on the seed
-disc, never in the image — with the VM's layer on the run's bounded tmpfs,
-as an import puts it. `NAME` would set `JAVACARD_KIT` for the session's
-command, and the start-up script would run the check before it. Local mode
-first: a by-hand session, the kit staged by sha256 on that host as
-`kit.json`'s rule says, attached for the life of the VM. A job VM would
-have it only when the broker lends it (section 10): a licensed place, held
-for the VM's life as a board's is, to a job that asks by label. Not built.
-Which mechanism carries the directory — virtiofs, 9p, or a read-only image
-made on the run's tmpfs — is the first thing to prove; none has been tried
-on the cloud kernel.
+**What is built: `--licensed NAME=PATH` on `run` and `shell`.** A licensed
+input goes on the seed disc — the mechanism that already exists: NoCloud's
+cidata disc is made by `make_seed` from the run's own bounded, noswap
+mount, attached read-only, and carries the checkout the same way. `PATH` is
+a readable file of at most 2 GiB, or a directory, packed as one
+uncompressed tar stream `NAME.tar`; the inputs of a run are staged once on
+the run's mount, hard-linked into each job directory, and onto the seed
+disc; with one, the VM's layer is in memory as an import's is. Checked
+before anything is made. Nothing of it reaches an image, the store, or a
+log; what the disc carried is said when the run ends. A job VM gets a
+licensed input only when a dispatch's factory was started with it — the
+owner's word per run, never a default.
+
+**What takes it off: `ci-jobvm-licensed` (in the javacard image).** Root at
+boot (`javacard-slot.service`, which the javacard profile enables —
+`tools/javacard-sim/README.md`) or a session by hand runs it: it finds the
+disc by its `cidata` label, mounts it read-only, takes the entry to
+`/run/ci-jobvm-licensed` (a tmpfs, root's alone), unmounts the disc, and
+prints the path — `--to USER` hands the directory to a user. A kit that
+fails `javacard-kit-check` is never started: the slot service runs the
+check before anything of it is used, and says `ready: false` with the
+reason when it refuses.
 
 **It is the owner's decision.** The licence names the hosts it was accepted
-for, and `kit.json`'s rule already allows a kit "imported into a VM after
-boot or attached read-only". Whether a job VM — untrusted code — may see
-the kit at all, and on which host, is not this tool's to answer; until it
-is answered, the kit reaches a VM in no way built here.
+for, and `kit.json`'s rule allows a kit "imported into a VM after boot or
+attached read-only" — this is that. Whether an untrusted job VM may see
+the kit at all, and on which host, stays the owner's: until it is answered,
+a licensed input is a `shell`'s (a session a person started) or a factory
+the owner started with it.
+
+### The JavaCard slot: a first end-to-end run, by hand
+
+`tools/javacard-first-run.sh KIT_DIR SPECTE_RS_DIR [EVIDENCE_DIR]` is the
+one command of the first run — every gate it passes is said as it passes,
+and anything not met is refused before a VM boots: root and KVM; the tunnel
+up (`net-status`; `net-up` is the operator's, by hand); the factory
+installed (`$CI_JOBVM_LIB`, `$CI_JOBVM_STORE` as the environment names them
+— a shared host's own install is untouched when another is named); the kit
+verified — `javacard-kit-check`, taken out of the javacard hook whole and
+run against `KIT_DIR` on the host first, the image's own gate a second
+time at the boot, the slot service's a third; the checkout a git
+repository with the consumer (`rust/board/tools/jcslot/jcslot.py` of
+Amperstrand/specte-rs, `lane/javacard-cap`); the image built only if
+nothing is built (`golden-javacard.qcow2`; a host with no core is told how
+to get one). Then one local-mode VM — the kit on its seed disc as
+`--licensed jcdk=KIT_DIR`, the checkout carried in as local mode carries
+one — and, inside it, as `runner`, the run the lane workflow runs: what the
+image has, `satochip-tool` built from the tree, `jcslot.py check`, `status`,
+`journey --record`, `evidence`, the result printed between two markers.
+`EVIDENCE_DIR` (default `javacard-first-run-<UTC timestamp>`) keeps
+`console.log` (everything the run said), `exit.code`, and `result.json`
+(the consumer's result, taken out between the markers, checked to be JSON);
+the script exits with the run's code.
+
+The image installs pysatochip from PyPI by hash: a host whose default
+allowlist does not name PyPI yet (kali-live-headless #111) gives the run a
+list that does — `CI_JOBVM_ALLOWLIST` of a file that adds `pypi.org` and
+`files.pythonhosted.org` to the default list, as any factory run's may.
+
+What the run proves, and what it does not:
+`rust/board/tools/jcslot/JOB-VM.md` of the consumer's tree — L1,
+application, over the client's own pcsc path; nothing of L3 or L4, and
+nothing of what a secure element is trusted for.
+
+The slot the VM lends by default is the farm's `vjc-satochip-0.16-0.2`
+(`amperstrand.javacard.slot/v1`), carried into the image byte for byte by
+`PROFILE_INSTALL` from `tools/javacard-sim/slots/` — sha256
+`926a89cb1b9de766fcdfe6c4f97add497a5fd03799222c9ba418dfccfe3cf58c`
+(Amperstrand/amperstrand-ops `tools/javacard-farm` @ `7dd7ca4`), the
+digest a test of `test/javacard-hook/` pins.
 
 ## 4. The hub end
 

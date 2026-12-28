@@ -352,11 +352,12 @@ def start(a, env=None, runner=subprocess.run, lane_mod=None, gpmod=None, capsmod
         caps_dir.mkdir(mode=0o755, exist_ok=True)
         lm = lane_mod or lane_module(slots_dir)
         # an earlier lane of this slot, by its recorded pids; then the directory, so no
-        # stale `ready: true` of an earlier boot survives
-        lane = lm.SimLane(slot_id, workdir=slots_dir / slot_id)
-        if (lane.workdir / "leader.pid").exists():
-            lane.down()
-        shutil.rmtree(lane.workdir, ignore_errors=True)
+        # stale `ready: true` of an earlier boot survives. `stale`, not `lane`: what the
+        # failure handler downs is a lane that came up, and this one never does.
+        stale = lm.SimLane(slot_id, workdir=slots_dir / slot_id)
+        if (stale.workdir / "leader.pid").exists():
+            stale.down()
+        shutil.rmtree(stale.workdir, ignore_errors=True)
         kit_dir, why = take_kit(a.kit, env, runner)
         if kit_dir is None:
             if required:
