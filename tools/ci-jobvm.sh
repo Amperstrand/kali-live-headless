@@ -3901,8 +3901,8 @@ EOS
     # a project needs beyond the default, and the build's proxy was handed
     # the default).
     for fn in cmd_run cmd_shell cmd_dry_run cmd_image_build; do
-        l_pa=$(body_of "$fn" | grep -nxE 'prepare_allowlist' | head -1 | cut -d: -f1)
-        l_sp=$(body_of "$fn" | grep -n 'start_proxy ' | head -1 | cut -d: -f1)
+        l_pa=$(body_of "$fn" | grep -nE '^[[:space:]]*prepare_allowlist[[:space:]]*$' | head -1 | cut -d: -f1 || true)
+        l_sp=$(body_of "$fn" | grep -nE '^[[:space:]]*start_proxy ' | head -1 | cut -d: -f1 || true)
         { [ -n "$l_pa" ] && [ -n "$l_sp" ] && [ "$l_pa" -lt "$l_sp" ]; } \
             || die "self-test: $fn does not prepare the run's allowlist (CI_JOBVM_ALLOWLIST) before its proxy starts (prepare_allowlist at ${l_pa:-none}, start_proxy at ${l_sp:-none})"
     done
