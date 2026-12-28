@@ -3089,7 +3089,7 @@ CALLS
         # whole and in order after the line that names it.
         printf '#!/bin/sh\necho hook-a\n' > "$tmp/hook-a.sh"
         printf '#!/bin/sh\necho hook-b\n' > "$tmp/hook-b.sh"
-        printf '%s\n' 'PROFILE_NAME=h' 'PROFILE_LAYER=project' 'PROFILE_FEATURES="rust"' "PROFILE_BUILD_HOOK=$tmp/hook-a.sh $tmp/hook-b.sh" > "$tmp/h2.sh"
+        printf '%s\n' 'PROFILE_NAME=h' 'PROFILE_LAYER=project' 'PROFILE_FEATURES="rust"' "PROFILE_BUILD_HOOK=\"$tmp/hook-a.sh $tmp/hook-b.sh\"" > "$tmp/h2.sh"
         hook_check "$tmp/h2.sh" "$tmp/hook-a.sh" && hook_check "$tmp/h2.sh" "$tmp/hook-b.sh" \
             || die "self-test: a profile with two hooks does not carry both whole, each after the line that names it"
         ( load_profile "$tmp/h2.sh"; core_fake "$tmp"; guest_project_script 3128 ) > "$tmp/p"
