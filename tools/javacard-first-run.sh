@@ -144,8 +144,11 @@ main() {
     JAVACARD_KIT=$kit JAVACARD_KIT_REQUIRED=1 sh "$check" || die "the kit at $kit is not the one the image checks for — nothing of it runs"
     log "kit: $kit — the eleven digests, verified by the image's own check"
 
-    # 5. the checkout, a git repository with the consumer
+    # 5. the checkout, a git repository with the consumer — one git will list as
+    #    root, as the tool does (a checkout owned by another user is refused by
+    #    git as dubious ownership: it is root's, or named in safe.directory)
     [ -d "$repo/.git" ] || die "$repo is not a git repository — local mode carries what git knows, and nothing else"
+    git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || die "git, as root, refuses $repo (dubious ownership of a checkout that is another user's? make it root's, or name it in git's safe.directory) — the tool lists it as root"
     [ -f "$repo/$CONSUMER" ] || die "no $CONSUMER in $repo — this is not the consumer's checkout"
     log "checkout: $repo (the consumer travels as the files git knows)"
 
