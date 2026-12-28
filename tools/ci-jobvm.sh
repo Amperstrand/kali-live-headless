@@ -3116,14 +3116,14 @@ CALLS
         { [ -n "$l_ins" ] && [ -n "$l_list" ] && [ -n "$l_end" ] && [ "$l_ins" -lt "$l_list" ] && [ "$l_list" -lt "$l_end" ] && [ "$l_end" -lt "$l_pkg" ]; } \
             || die "self-test: PROFILE_INSTALL is not rendered, with its digest check, before the package list (lines $l_ins, $l_list, $l_end, $l_pkg)"
         for f in pkg/a.py pkg/sub/b.txt one.txt; do
-            grep -qF "cat >'$tmp/img/$f' << 'CI_JOBVM_INSTALL_EOF'" "$tmp/pi" || die "self-test: $f is not written by a quoted heredoc"
-            grep -qF "chmod 644 --'$tmp/img/$f'" "$tmp/pi" || die "self-test: $f is not made 644"
+            grep -qF "cat >$(sh_word "$tmp/img/$f") <<$(sh_word "$INSTALL_MARK")" "$tmp/pi" || die "self-test: $f is not written by a quoted heredoc"
+            grep -qF "chmod 644 --$(sh_word "$tmp/img/$f")" "$tmp/pi" || die "self-test: $f is not made 644"
         done
         grep -qF "$(sha256sum "$tmp/inst/pkg/sub/b.txt" | cut -d' ' -f1)  $tmp/img/pkg/sub/b.txt" "$tmp/pi" || die "self-test: the digest list does not carry a file's sha256 with its path in the image"
-        { echo 'run_step() { "$@" || { echo "FAIL $1"; exit 1; }; }'; sed -n "$((l_ins + 1)),${l_end}p" "$tmp/pi"; } > "$tmp/pi.block"
+        { echo 'run_step() { l=$1; shift; "$@" || { echo "FAIL $l"; exit 1; }; }'; sed -n "$((l_ins + 1)),${l_end}p" "$tmp/pi"; } > "$tmp/pi.block"
         sh "$tmp/pi.block" || die "self-test: the install block did not run under /bin/sh"
         for f in pkg/a.py pkg/sub/b.txt one.txt; do cmp -s "$tmp/img/$f" "$tmp/inst/$f" || die "self-test: $f did not land in the image as it is in the tree"; done
-        { echo 'run_step() { "$@" || { echo "FAIL $1"; exit 1; }; }'; sed -n "${l_list},${l_end}p" "$tmp/pi"; } > "$tmp/pi.list"
+        { echo 'run_step() { l=$1; shift; "$@" || { echo "FAIL $l"; exit 1; }; }'; sed -n "${l_list},${l_end}p" "$tmp/pi"; } > "$tmp/pi.list"
         sh "$tmp/pi.list" || die "self-test: the digest list did not verify files that are the tree's"
         printf 'changed\n' >> "$tmp/img/one.txt"
         sh "$tmp/pi.list" 2>/dev/null && die "self-test: a file that differs from the tree's passed the sha256 check of the image"
@@ -3153,7 +3153,7 @@ CALLS
         printf 'a\0b\n' > "$tmp/inst/nul.txt"
         irefuse "\"$tmp/inst/nul.txt:$tmp/img/nul.txt\"" 'a NUL byte in it'
         rm -f "$tmp/inst/nul.txt"
-        { INSTALL_MAX=10; irefuse "\"$tmp/inst/one.txt:$tmp/img/one.txt\"" 'bytes, over the 10 one file may be'; INSTALL_MAX=$((1 << 20)); }
+        { printf '0123456789abcdef\n' > "$tmp/inst/big.txt"; INSTALL_MAX=10; irefuse "\"$tmp/inst/big.txt:$tmp/img/big.txt\"" 'bytes, over the 10 one file may be'; INSTALL_MAX=$((1 << 20)); rm -f "$tmp/inst/big.txt"; }
         mkdir "$tmp/inst/empty"
         irefuse "\"$tmp/inst/empty:$tmp/img/empty\"" 'holds no file'
         rmdir "$tmp/inst/empty"
@@ -3182,19 +3182,20 @@ CALLS
         ( load_profile "$HERE/ci-jobvm-profiles/javacard.sh"; core_fake "$tmp"; guest_project_script 3128 ) > "$tmp/pj" || die "self-test: javacard: its build script was not rendered"
         sh -n "$tmp/pj" || die "self-test: javacard: its build script does not parse under /bin/sh"
         n_ins=$(load_profile "$HERE/ci-jobvm-profiles/javacard.sh"; printf '%s' "${#INSTALL_TO[@]}")
-        [ "$n_ins" -eq 13 ] || die "self-test: the javacard profile installs $n_ins files, not the 13 of its four entries (9 of the package, the unit, the manifest, the requirements)"
+        [ "$n_ins" -eq 12 ] || die "self-test: the javacard profile installs $n_ins files, not the 12 of its four entries (9 of the package: the runner's eight and slot.py; the unit, the manifest, the requirements)"
         for to in javacard_sim/__init__.py javacard_sim/slot.py javacard_sim/scenarios/lifecycle.py; do
-            grep -qF "cat >'/usr/lib/python3/dist-packages/$to' << 'CI_JOBVM_INSTALL_EOF'" "$tmp/pj" || die "self-test: the javacard build script does not install $to"
+            grep -qF "cat >$(sh_word "/usr/lib/python3/dist-packages/$to") <<$(sh_word "$INSTALL_MARK")" "$tmp/pj" || die "self-test: the javacard build script does not install $to"
         done
-        for line in "cat >'/usr/lib/systemd/system/javacard-slot.service' << 'CI_JOBVM_INSTALL_EOF'" \
-                    "cat >'/usr/share/javacard-slots/vjc-satochip-0.16-0.2.json' << 'CI_JOBVM_INSTALL_EOF'" \
-                    "cat >'/usr/local/share/javacard/requirements-pysatochip.txt' << 'CI_JOBVM_INSTALL_EOF'" \
+        for line in "cat >$(sh_word /usr/lib/systemd/system/javacard-slot.service) <<$(sh_word "$INSTALL_MARK")" \
+                    "cat >$(sh_word /usr/share/javacard-slots/vjc-satochip-0.16-0.2.json) <<$(sh_word "$INSTALL_MARK")" \
+                    "cat >$(sh_word /usr/local/share/javacard/requirements-pysatochip.txt) <<$(sh_word "$INSTALL_MARK")" \
                     'systemctl mask pcscd.service pcscd.socket' 'systemctl enable javacard-slot.service' \
                     'python3 -m pip install --no-cache-dir --require-hashes --break-system-packages' 'hashlib.new("ripemd160")'; do
             grep -qF "$line" "$tmp/pj" || die "self-test: the javacard build script lacks: $line"
         done
-        ( load_profile "$HERE/ci-jobvm-profiles/javacard.sh"; python3 -c 'import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' "${INSTALL_FROM[@]}" ) \
-            || die "self-test: a file the javacard profile installs is not Python that parses"
+        ( load_profile "$HERE/ci-jobvm-profiles/javacard.sh"; py=(); for f in "${INSTALL_FROM[@]}"; do case "$f" in *.py) py+=("$f") ;; esac; done
+          python3 -c 'import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' "${py[@]}" ) \
+            || die "self-test: a Python file the javacard profile installs does not parse"
         unit=$HERE/javacard-sim/javacard-slot.service
         grep -qx 'After=cloud-init-local.service cloud-init.service network-online.target' "$unit" && grep -qx 'Before=cloud-final.service' "$unit" \
             && grep -qxF 'ExecStart=/usr/bin/python3 -m javacard_sim.slot --manifest ${JAVACARD_SLOT_MANIFEST} start' "$unit" \
@@ -3204,7 +3205,7 @@ CALLS
         url_jc=$(load_profile "$HERE/ci-jobvm-profiles/javacard.sh"; printf '%s' "$PROFILE_PROJECT_URL")
         [ "$url_spec" = https://github.com/Amperstrand/specte-rs.git ] && [ "$url_jc" = "$url_spec" ] \
             || die "self-test: javacard does not claim the repository specte-rs's profile claims ($url_jc vs $url_spec)"
-        echo "ci-jobvm: self-test: the javacard profile is specte-rs's and the farm's — both hooks whole, 13 files installed by sha256 (the package with slot.py, the unit, the manifest, the requirements), the slot service enabled and pcscd masked, pysatochip by hash; it claims specte-rs's repository as specte-rs.sh does"
+        echo "ci-jobvm: self-test: the javacard profile is specte-rs's and the farm's — both hooks whole, 12 files installed by sha256 (the package with slot.py, the unit, the manifest, the requirements), the slot service enabled and pcscd masked, pysatochip by hash; it claims specte-rs's repository as specte-rs.sh does"
         load_profile "$HERE/ci-jobvm-profiles/core.sh"
         resolve_rust_toolchain
         guest_core_script 3128 > "$tmp/image"
@@ -5486,9 +5487,14 @@ profile_install_load() {
             *) die "$p: PROFILE_INSTALL: TO must be a path in the image, absolute: '$to' in '$e'" ;;
         esac
         case "$to" in */) die "$p: PROFILE_INSTALL: TO has a trailing slash: '$to'" ;; esac
-        case "/$to/" in *//./*|*//../*) die "$p: PROFILE_INSTALL: TO has a . or a .. in it: '$to'" ;; esac
+        case "/$to/" in */./*|*/../*) die "$p: PROFILE_INSTALL: TO has a . or a .. in it: '$to'" ;; esac
         case "$from" in /*) ;; *) from=$HERE/../$from ;; esac
-        from=$(readlink -m -- "$from")
+        # The directory resolved — and the last component kept as it is named:
+        # readlink -m on the whole path would follow a final symlink, and the
+        # refusal of one (profile_install_file's -L) could never fire (found
+        # 2026-12-28 by this self-test, never run before: the symlink case
+        # was taken as the file it pointed to).
+        from=$(readlink -m -- "$(dirname -- "$from")")/$(basename -- "$from")
         if [ -f "$from" ] && [ ! -L "$from" ]; then
             profile_install_file "$p" "$from" "$to"
         elif [ -d "$from" ] && [ ! -L "$from" ]; then
