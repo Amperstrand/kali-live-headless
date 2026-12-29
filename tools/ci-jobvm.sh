@@ -1593,10 +1593,24 @@ teardown_vm() {
     # on the user's own terminal).
     local dir=$1 pid
     if [ -n "${QEMU_PID:-}" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
-        kill "$QEMU_PID" 2>/dev/null || true
-        sleep 2
-        kill -9 "$QEMU_PID" 2>/dev/null || true
-        wait "$QEMU_PID" 2>/dev/null || true
+        # The pid file names this job's QEMU, or it names nothing we may signal:
+        # a stale file whose PID the kernel has reused points at someone else's
+        # process (measured 2026-12-28: a stand-in process was killed; REUSE-20
+        # R4A, amperstrand-ops reports/reuse20-r4a-vmspawn-vs-libvirt). QEMU
+        # runs in the job dir under the process name qemu-system-x86: both must
+        # match. A mismatch is a leak, never a wrong kill; the caller's teardown
+        # of the directory goes on below.
+        local cwd; cwd=$(readlink "/proc/$QEMU_PID/cwd" 2>/dev/null)
+        if [ "$(cat "/proc/$QEMU_PID/comm" 2>/dev/null)" = qemu-system-x86 ] && \
+           { [ "$cwd" = "$(readlink -f "$dir" 2>/dev/null)" ] || [ "$cwd" = "$dir (deleted)" ]; }; then
+            kill "$QEMU_PID" 2>/dev/null || true
+            # QEMU leaves within milliseconds of SIGTERM (measured: 5 ms). Wait
+            # for that, bounded, instead of the fixed 2 s every stop used to pay
+            # (4 s for two VMs stopped one after the other).
+            local i; for i in $(seq 40); do kill -0 "$QEMU_PID" 2>/dev/null || break; sleep 0.05; done
+            kill -9 "$QEMU_PID" 2>/dev/null || true
+            wait "$QEMU_PID" 2>/dev/null || true
+        fi
     fi
     if [ -d "$dir" ]; then
         if [ "${2:-}" != no-log ]; then
