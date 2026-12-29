@@ -259,3 +259,68 @@ machine-identity-bootstrap.md).
   Signing with our own SB keys is the natural hardening next step.
 - The SSID/PSK never enter any repo, archive, or log: `write-wifi-conf.sh`
   reads them hidden and writes via mtools.
+
+## Reused by another kit: the stick label is a parameter (2026-12-28)
+
+The uefi-spike TCU kit (ThinkPad X280 onboarding, uefi-spike
+`docs/PHYSICAL-X280.md`, `tools/physical/iter10/`) boots from a menu whose
+ESP is labelled `TCU4ESP` and already carries the same wpa_supplicant
+`wifi.conf` for its own Debian payload. Instead of a third copy of the
+Wi-Fi-initramfs logic, the kit wraps THIS project's `initrd-wifi.img` and
+the same Debian kernel (`6.12.107+deb13-amd64`, sha256 `2b2358b3…`) into a
+signed UKI (`tcu-seedling-wifi.efi`: `ukify build` + `sbsign` with the kit's
+MOK key) and names its ESP on the cmdline:
+
+```
+bb.wifi=LABEL=TCU4ESP:/wifi.conf
+```
+
+`script-bboot-wifi` v5 now takes `bb.wifi=LABEL=<label>[:<path>]` or
+`PARTLABEL=<label>[:<path>]` (default `LABEL=BBOOT:/wifi.conf`, unchanged);
+the boot journal mounts the same partition. One credential file on the
+stick, two consumers (the kit's `tcu-wifi` userspace and this initramfs).
+Unit asserts: "stick label is a parameter" — the parser runs standalone.
+
+Facts found while wiring it (2026-12-28): the `m1build` container cannot
+start any more — it binds `testenv-m1/pki/ca.crt`, a path the "one testenv
+state dir" change renamed to `testenv/pki/` (recreate the container before
+the next in-container `build-initrd`); the 2026-11-06
+`out-dogfood/initrd-wifi.img` carries a CA (`2E:89:59…`) that matches none
+of the three PKIs now on disk and a script 117 diff-lines behind this file.
+The kit's initrd is therefore produced by the extract → swap → repack
+technique (current script + a current CA); a proper `build-initrd` needs the
+container recreated first.
+
+## One implementation, two consumers — what is shared and what is not (2026-12-28)
+
+Single sources of truth (this table is the reference; uefi-spike's
+docs/PHYSICAL-X280.md links here instead of restating):
+
+| what | single source | consumers |
+|---|---|---|
+| Wi-Fi premount logic | `tools/seedling-wifi/script-bboot-wifi` (this repo) | our UKI initrd; uefi-spike's kit initrd (patched in, never copied) |
+| initrd refresh without the container | `tools/seedling-wifi/patch-initrd-wifi.sh` (this repo) | this repo's dogfood sticks; uefi-spike `tools/physical/iter10/build-iter10.sh` |
+| Wi-Fi credentials | `$SEEDLING_DIR/wifi-creds` (workspace, 0600, wpa_supplicant format) | every stick/kit builder; ends up as the one `wifi.conf` on the boot medium |
+| boot-time `wifi.conf` | one file on the boot ESP, found by label | our initrd (`LABEL=BBOOT:/wifi.conf`); the kit payload (`/run/tcu/wifi.conf`) AND the kit's Seedling initrd (`LABEL=TCU4ESP:/wifi.conf`) |
+| Seedling boot parameters (manifest, npub, relay host/port, CA) | `$SEEDLING_DIR/wifi-env.sh` (workspace; schema in `wifi-env.example`) | `klh-seedling-wifi.sh` variants; uefi-spike `build-iter10.sh` (sources it) |
+
+Intentional differences (each side owns these; do not "fix" one to match
+the other without updating this table):
+
+| topic | this repo (Wi-Fi boot stick) | uefi-spike TCU kit |
+|---|---|---|
+| firmware loader | systemd-stub UKI (or iPXE) | MS-signed shim → Debian-signed grub → menu (factory-key world: Lenovo refuses a custom PK from the OS) |
+| kernel verification | possession (unsigned UKI) or own SB keys | grub verifies the Debian-signed kernel itself; UKI `chainloader` entries optionally verify the whole UKI through the kit cert as MOK |
+| initramfs integrity | whatever signs the UKI | unverified on the `linux`+`initrd` path (stock Debian-live posture), whole-UKI on the `chainloader` path |
+| ESP label | `BBOOT` | `TCU4ESP` (same file name on it: `wifi.conf`) |
+| UKI signing key | this project's SB keys | tcu1-release kernel signing key (read-only use) |
+| QEMU proof | e2e stages here (assoc/tamper/secureboot/…) | OVMF secboot smoke over the kit stick layout (`smoke-mok.sh`), vm_slot flock |
+| testenv state dir | `testenv/` | reads the same `testenv-lan/` PKI + blobs via wifi-env.sh — no second testenv |
+
+Firmware placement differs too: our initrd carries the full wireless
+driver tree + firmware; the kit's Debian/Kali payload roots carry
+`firmware-iwlwifi` and load `iwlwifi` from userspace (udev). A kit payload
+whose root modules do not match the booted kernel loses Wi-Fi that way —
+found 2026-12-28 on the kit's Kali rescue (root modules 6.12.117 vs kit
+kernel 6.12.107); tracked uefi-spike-side, not by the Wi-Fi overlay.
+
