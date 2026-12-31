@@ -850,7 +850,8 @@ just in time. The scope is exact — everything outside it stands as written:
   watcher starts a factory; it cannot make a job less walled.
 
 **The watcher** (`tools/ci-jobvm-watch.sh`, root, where the factory runs).
-Every 15 s, per repository (`--repo`, default `Amperstrand/ops`): the runs
+Every `--interval` seconds (300 by default since the owner's word of 2026-12-30;
+15 s until then), per repository (`--repo`, default `Amperstrand/ops`): the runs
 queued or in progress and each one's queued jobs with their labels, by
 `gh api`; the jobs naming the standing label are counted; when that count
 is over 0 and no factory is running for the repository, **one** is started
@@ -871,9 +872,12 @@ bring the tunnel up. The credential is `CI_JOBVM_GH_TOKEN_FILE`, read and
 handed to each `gh` call in that call's environment.
 
 The budget is the account's: two REST calls per repository per tick plus one
-per run looked into (`--max-runs`, 10). At 15 s that is 480 an hour for one
-idle repository — 10 % of the hour's 5,000, which every lane on the account
-shares. Raise `--interval` before anything else if that ever pinches.
+per run looked into (`--max-runs`, 10). At the default 300 s (the owner's
+word of 2026-12-30: 300 s until webhooks exist) that is 24 an hour for one
+idle repository — half a percent of the hour's 5,000, which every lane on
+the account shares; at the former 15 s it was 480 — ten percent, which ten
+repositories would have spent. Raise `--interval` before anything else if
+that ever pinches.
 
 **The trigger policy's known limit still applies, and the watcher adds a
 reading of it.** GitHub matches a job's labels as a *subset* of a runner's,

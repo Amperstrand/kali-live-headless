@@ -73,7 +73,8 @@
 #                   for the machine, but no workflow has to. Same rule as
 #                   ci-jobvm.sh --standing-label. The watcher keys on kinds,
 #                   never on this.
-#   --interval      seconds between polls (default 15). Two REST calls per
+#   --interval      seconds between polls (default 300 — the owner's word of
+#                   2026-12-30; 15 until then). Two REST calls per
 #                   repository per poll, plus one per run queued or in
 #                   progress (at most --max-runs): the budget is the
 #                   account's, shared with every lane.
@@ -148,7 +149,7 @@ ORGS_FILE=$HERE/ci-jobvm-orgs.txt   # the organisations automated verdicts may t
 
 REPOS=()
 STANDING_LABEL=
-INTERVAL=15
+INTERVAL=300
 IDLE_TIMEOUT=600
 MAX_LIFETIME=7200
 MAX_JOBS=10
@@ -885,7 +886,7 @@ done
 for r in "${REPOS[@]}"; do org_allowed "$r" || die "$(org_refusal "$r")"; done
 { [ -n "$SCRATCH_DIR" ] && [ -n "$SCRATCH_GB" ]; } || [ -z "$SCRATCH_DIR$SCRATCH_GB" ] || usage_die "--scratch-dir and --scratch-gb go together"
 if [ "$CMD" = status ] || [ "$CMD" = stop ]; then
-    [ -z "$STANDING_LABEL$ONCE$DRY_RUN$SCRATCH_DIR$SCRATCH_GB$DISK_GB" ] && [ "$INTERVAL" = 15 ] && [ "$IDLE_TIMEOUT" = 600 ] && [ "$MAX_LIFETIME" = 7200 ] || usage_die "status and stop take --repo only"
+    [ -z "$STANDING_LABEL$ONCE$DRY_RUN$SCRATCH_DIR$SCRATCH_GB$DISK_GB" ] && [ "$INTERVAL" = 300 ] && [ "$IDLE_TIMEOUT" = 600 ] && [ "$MAX_LIFETIME" = 7200 ] || usage_die "status and stop take --repo only"
 fi
 case "$CMD" in
     watch) cmd_watch ;;
