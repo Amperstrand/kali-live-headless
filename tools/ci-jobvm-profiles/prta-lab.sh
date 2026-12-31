@@ -152,10 +152,12 @@ install -d "$LAB/images" "$LAB/overlays"
 ln "$OPT/images/$(jq -r .pins.PRTA_OPENWRT_IMAGE "$EV/preflight.json")" "$LAB/images/"
 ln "$OPT/images/$(jq -r .pins.PRTA_DEBIAN_IMAGE "$EV/preflight.json")" "$LAB/images/"
 cp --sparse=always "$OPT/images/client-provisioned.qcow2" "$LAB/overlays/debian-client.qcow2"
-for step in prepare-image prepare-debian; do
-    ( cd "$RUN/prta" && python3 "scripts/virtual-lab.py" "$step" --host localhost --workdir "$LAB" ) > "$EV/logs/$step.log" 2>&1 \
-        || bail BLOCKED "$step failed (logs/$step.log: $(tail -1 "$EV/logs/$step.log" | head -c 160))"
-done
+# prepare-image names the pinned version explicitly: PRTA's DEFAULT_OPENWRT_VERSION is 24.10.1
+# (D-110: 25.12.7 is the floor), and the image file name derives from it.
+( cd "$RUN/prta" && python3 scripts/virtual-lab.py prepare-image --openwrt-version "$(jq -r .pins.PRTA_OPENWRT_VERSION "$EV/preflight.json")" --host localhost --workdir "$LAB" ) > "$EV/logs/prepare-image.log" 2>&1 \
+    || bail BLOCKED "prepare-image failed (logs/prepare-image.log: $(tail -1 "$EV/logs/prepare-image.log" | head -c 160))"
+( cd "$RUN/prta" && python3 scripts/virtual-lab.py prepare-debian --host localhost --workdir "$LAB" ) > "$EV/logs/prepare-debian.log" 2>&1 \
+    || bail BLOCKED "prepare-debian failed (logs/prepare-debian.log: $(tail -1 "$EV/logs/prepare-debian.log" | head -c 160))"
 mark prepare_done
 
 # ---- 4. cold start: the router fresh, the client ephemeral on the provisioned overlay ----

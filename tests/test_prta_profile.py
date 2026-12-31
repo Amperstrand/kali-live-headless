@@ -21,6 +21,7 @@ ROOT = os.path.dirname(HERE)
 PROF_DIR = os.path.join(ROOT, "tools", "ci-jobvm-profiles")
 PROFILE = os.path.join(PROF_DIR, "prta.sh")
 HOOK = os.path.join(PROF_DIR, "hooks", "prta.sh")
+LAB = os.path.join(PROF_DIR, "prta-lab.sh")
 ALLOW = os.path.join(PROF_DIR, "prta-allow.list")
 DEFAULT_ALLOW = os.path.join(ROOT, "tools", "ci-jobvm-allow.list")
 FACTORY = os.path.join(ROOT, "tools", "ci-jobvm.sh")
@@ -92,6 +93,33 @@ class ProfileContract(unittest.TestCase):
                           ("PRTA_RUNNER_SHA256_PREFLIGHT", "prta-preflight.py")):
             self.assertEqual(prof[key], sha256(open(os.path.join(PROF_DIR, name), "rb").read()), f"{name} moved: re-pin {key}")
         self.assertNotIn("__PRTA_", open(HOOK).read() + open(PROFILE).read())
+
+    def test_every_prepare_image_call_passes_the_pinned_openwrt_version(self):
+        """PRTA's DEFAULT_OPENWRT_VERSION is 24.10.1 at the pin and the image file name derives from
+        the version: a prepare-image without the flag would look for the 24.10 image and miss the
+        pinned one. Every call — the build hook's and the guest entrypoint's — names the pin."""
+        invocation = re.compile(r'virtual-lab\.py["\']?\s+prepare-image\b')
+        for path in (HOOK, LAB):
+            with self.subTest(file=os.path.relpath(path, ROOT)):
+                calls = [l.rstrip("\n") for l in open(path, encoding="utf-8")
+                         if not l.lstrip().startswith("#") and invocation.search(l)]
+                self.assertTrue(calls, "no prepare-image call found")
+                for call in calls:
+                    self.assertIn("--openwrt-version", call, call)
+                    self.assertIn("PRTA_OPENWRT_VERSION", call, call)
+
+    def test_openwrt_version_is_at_least_the_d110_floor(self):
+        """D-110 (amperstrand-ops #291): OpenWrt 25.12.7 is the minimum supported series; 24.10.x
+        is out of interest. A pin below the floor is a 24.10-era router with an .ipk-era lab."""
+        floor = (25, 12, 7)
+        for path in (PROFILE, HOOK):
+            with self.subTest(file=os.path.relpath(path, ROOT)):
+                version = pins_of(path)["PRTA_OPENWRT_VERSION"]
+                self.assertRegex(version, r"^\d+(\.\d+)+$", "PRTA_OPENWRT_VERSION is not a dotted version")
+                parsed = tuple(int(p) for p in version.split("."))
+                self.assertGreaterEqual(parsed, floor,
+                                        f"PRTA_OPENWRT_VERSION={version} is below the D-110 floor "
+                                        f"{'.'.join(map(str, floor))} (amperstrand-ops #291)")
 
     def test_allowlist_only_adds(self):
         default = {l.strip() for l in open(DEFAULT_ALLOW) if l.strip() and not l.startswith("#")}

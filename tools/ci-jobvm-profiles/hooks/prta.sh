@@ -20,15 +20,21 @@
 # Which of the seed's packages the provisioned client holds is recorded; the preflight
 # requires the two the targeted tests need (openssh-server, curl) and reports the rest.
 #
+# What this hook does NOT stage: the router's offline apk dependency closure (tollgate-wrt's
+# runtime dependencies for OpenWrt 25.12.7 x86/64). It is owed from the x280 lane #755
+# (amperstrand-ops #755, branch ci-jobvm/prta-overnight-20261231). Without it, `apk add
+# --allow-untrusted tollgate-wrt.apk` on the router fails in a no-egress guest and the lab
+# BLOCKS at install-package — the correct fail-closed behaviour, not a bug to paper over.
+#
 # The PRTA_* values below are the profile's pins, repeated because a hook is rendered
 # alone; tests/test_prta_profile.py holds the two files to each other.
 
 PRTA_REVISION=3af856aa7ddd135103f0a51d10d8870fddf902ca
 PRTA_URL=https://github.com/OpenTollGate/physical-router-test-automation.git
-PRTA_OPENWRT_VERSION=24.10.1
-PRTA_OPENWRT_IMAGE=openwrt-24.10.1-x86-64-generic-ext4-combined.img.gz
-PRTA_OPENWRT_IMAGE_URL=https://downloads.openwrt.org/releases/24.10.1/targets/x86/64/openwrt-24.10.1-x86-64-generic-ext4-combined.img.gz
-PRTA_OPENWRT_IMAGE_SHA256=924e4b83a34d600914841d53df51bba930d4a56070032a30cba5bca87273c213
+PRTA_OPENWRT_VERSION=25.12.7
+PRTA_OPENWRT_IMAGE=openwrt-25.12.7-x86-64-generic-ext4-combined.img.gz
+PRTA_OPENWRT_IMAGE_URL=https://downloads.openwrt.org/releases/25.12.7/targets/x86/64/openwrt-25.12.7-x86-64-generic-ext4-combined.img.gz
+PRTA_OPENWRT_IMAGE_SHA256=968ef1e1c9aaa312048a13f175c9fe98de758b304fffa08cb9e61e182fca4821
 PRTA_DEBIAN_SNAPSHOT=20261217-2695
 PRTA_DEBIAN_IMAGE=debian-12-generic-amd64.qcow2
 PRTA_DEBIAN_IMAGE_URL=https://cloud.debian.org/images/cloud/bookworm/20261217-2695/debian-12-generic-amd64-20261217-2695.qcow2
@@ -44,7 +50,7 @@ PRTA_SCRATCH_MIN_GB=6
 PRTA_TEST_PLAN="tests/api/test_quote_persistence.py tests/api/test_lightning_backoff.py tests/api/test_payment_regression.py tests/api/test_mint_url_fuzzy.py tests/api/test_double_spend.py tests/api/test_edge_tokens.py"
 PRTA_REQUIRED_TESTS="tests/api/test_quote_persistence.py::test_quotes_json_created_on_invoice tests/api/test_quote_persistence.py::test_quotes_survive_restart tests/api/test_quote_persistence.py::test_corrupt_quotes_json_recovery tests/api/test_quote_persistence.py::test_monitor_relaunch_after_restart tests/api/test_lightning_backoff.py::test_backoff_progression_on_mint_error tests/api/test_lightning_backoff.py::test_jitter_present_in_polling tests/api/test_lightning_backoff.py::test_no_backoff_hammering_on_mint_error tests/api/test_payment_regression.py::test_ecash_payment_end_to_end tests/api/test_payment_regression.py::test_ecash_payment_minimum_token tests/api/test_payment_regression.py::test_ecash_payment_verify_allotment tests/api/test_mint_url_fuzzy.py::test_payment_with_trailing_slash_mismatch tests/api/test_mint_url_fuzzy.py::test_payment_with_path_normalization tests/api/test_double_spend.py::test_same_invoice_queried_twice_returns_same_state tests/api/test_double_spend.py::test_duplicate_invoice_request_returns_distinct_quote tests/api/test_double_spend.py::test_invoice_expiry_state_transitions tests/api/test_edge_tokens.py::test_empty_token_rejected tests/api/test_edge_tokens.py::test_garbage_token_rejected tests/api/test_edge_tokens.py::test_malformed_cashu_prefix tests/api/test_edge_tokens.py::test_duplicate_token_immediate_reuse"
 PRTA_RUNNER_URL_BASE=https://raw.githubusercontent.com/Amperstrand/kali-live-headless/ci-jobvm/prta-profile-20261230/tools/ci-jobvm-profiles
-PRTA_RUNNER_SHA256_LAB=23da885ab50b2fc4ab47c27f15f601efb6544485e673a75a5d17518d8b00ec0d
+PRTA_RUNNER_SHA256_LAB=928fb2025aef0a1fe9b18166bcccd52ae19aec5a0803e54236b1060d1f8bb358
 PRTA_RUNNER_SHA256_RECEIPT=d23a7aab68c307f7612469ee2abb7c7742fe8ff49e72491e820e5dbccf03cddb
 PRTA_RUNNER_SHA256_PREFLIGHT=7e408eb594d1543584d25c9eddb9ac051233802866c42a29fd1f74054788641a
 
@@ -134,7 +140,7 @@ HOME=$GOLD
 LAB=$GOLD/tollgate-virtual-lab
 export HOME
 run_step 'client: prepare images' sh -c "mkdir -p '$LAB/images' '$LAB/overlays' && ln '$OPT/images/$PRTA_OPENWRT_IMAGE' '$LAB/images/$PRTA_OPENWRT_IMAGE' && ln '$OPT/images/$PRTA_DEBIAN_IMAGE' '$LAB/images/$PRTA_DEBIAN_IMAGE'"
-run_step 'client: prepare-image' sh -c "cd '$OPT/prta' && python3 scripts/virtual-lab.py prepare-image --host localhost --workdir '$LAB'"
+run_step 'client: prepare-image' sh -c "cd '$OPT/prta' && python3 scripts/virtual-lab.py prepare-image --openwrt-version $PRTA_OPENWRT_VERSION --host localhost --workdir '$LAB'"
 run_step 'client: prepare-debian' sh -c "cd '$OPT/prta' && python3 scripts/virtual-lab.py prepare-debian --host localhost --workdir '$LAB'"
 run_step 'client: first boot (persistent mode)' sh -c "cd '$OPT/prta' && TOLLGATE_VLAB_PROVISION_TIMEOUT=900 python3 scripts/virtual-lab.py start-poc --host localhost --workdir '$LAB'"
 run_step 'client: seed packages present' sh -c "sshpass -p \"\$(jq -r .password '$OPT/prta/credentials/virtual-lab-credentials.json')\" ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 root@10.99.99.100 'for p in openssh-server curl iputils-ping iproute2 chromium python3-pip; do if dpkg -s \$p >/dev/null 2>&1; then echo \"client_package_\$p=present\"; else echo \"client_package_\$p=absent\"; fi; done' | tee -a '$REC'"

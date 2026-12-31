@@ -29,7 +29,7 @@ host-side check. No new scheduler, VM platform or runner: the factory is `tools/
 | `prta-receipt.py` | `build` (guest) and `verify` (host) of `amperstrand-prta-receipt/v1`; `job` validates the job input. The host **re-derives** the verdict from the junit files and the job input; the guest's receipt is compared, never trusted |
 | `prta-qual.sh` | the one deterministic command on the host (below) |
 | `prta-pin-runners.sh` | re-writes the three entrypoints' sha256 into the profile and the hook after editing one |
-| `../../tests/test_prta_profile.py` | 30 offline tests: contract, option refusals, job validator, receipt round-trip with negative fixtures, preflight verdict logic |
+| `../../tests/test_prta_profile.py` | 32 offline tests: contract, option refusals, job validator, receipt round-trip with negative fixtures, preflight verdict logic |
 
 The factory gained two shell options for this (reviewed separately in the PR): `--no-egress` (no proxy,
 no allowlist, no guestfwd — the namespace and the tunnel gate are untouched) and `--evidence DIR
@@ -42,7 +42,7 @@ a command that exits 0 and sends none leaves status 125).
 | pin | value | verified how |
 |---|---|---|
 | PRTA | `3af856aa7ddd135103f0a51d10d8870fddf902ca` (upstream main; not the archived Amperstrand fork) | `git rev-parse origin/main` |
-| OpenWrt | 24.10.1 x86/64 `generic-ext4-combined.img.gz` · `924e4b83a34d600914841d53df51bba930d4a56070032a30cba5bca87273c213` | the release's own `sha256sums`, **GPG-verified 2026-12-31**: Good signature, "OpenWrt Build System (NitroKey3)", primary key `8A8BC12F46B836C0F9CDB36F1D53D1877742E911`; the pin line is in the signed file; the hook checks it appears in the file it downloads |
+| OpenWrt | **25.12.7** x86/64 `generic-ext4-combined.img.gz` · `968ef1e1c9aaa312048a13f175c9fe98de758b304fffa08cb9e61e182fca4821` | the minimum supported series per **D-110** (amperstrand-ops #291; owner ruling 2026-12-25, restated 2026-12-31) — 24.10.x is out of interest. The release's own `sha256sums`, **GPG-verified 2026-12-31**: Good signature, "OpenWrt Build System (NitroKey3)", primary key `8A8BC12F46B836C0F9CDB36F1D53D1877742E911`; the pin line is in the signed file; the hook checks it appears in the file it downloads. Not PRTA's `DEFAULT_OPENWRT_VERSION` (24.10.1 at the pin): every `prepare-image` call passes `--openwrt-version` explicitly (a test holds it) |
 | Debian | bookworm `20261217-2695` `debian-12-generic-amd64-20261217-2695.qcow2` (dated, versioned) · SHA512 `f06282cb…9ef9` | that directory's `SHA512SUMS` — **unsigned** (cloud.debian.org publishes no `.signatures` there): digest over TLS, nothing more; the hook checks the pin appears in it |
 | cdk-mintd | 0.18.0, `--no-default-features --features fakewallet,sqlite --locked` | `run-local-tests.sh`'s `CDK_VER` default; the features of TollGate's own `tests/cloud-lab/Dockerfile.mint`; `--locked` = the published Cargo.lock. No publisher hash exists for the binary: the image records its own |
 | the entrypoints | three sha256 in the profile | computed from the files on this branch (`prta-pin-runners.sh`); fetched from the branch URL, kept only at the digest |
@@ -57,7 +57,7 @@ a command that exits 0 and sends none leaves status 125).
 CI_JOBVM_ALLOWLIST=$PWD/tools/ci-jobvm-profiles/prta-allow.list \
   tools/ci-jobvm.sh image build --profile tools/ci-jobvm-profiles/prta.sh --smp 4 --mem 6144
 tools/ci-jobvm.sh image verify --image "$CI_JOBVM_STORE/golden-prta.qcow2"     # VERDICT: PASS/FAIL; the manifest beside it
-# 1. a job input: a git repo with job.json + inputs/<artifact>.ipk + inputs/SHA256SUMS (see prta-qual.sh)
+# 1. a job input: a git repo with job.json + inputs/<artifact>.apk + inputs/SHA256SUMS (see prta-qual.sh)
 # 2. the lab, with no model anywhere:
 tools/ci-jobvm-profiles/prta-qual.sh --job-dir /path/to/job --out /path/to/evidence --smp 4 --mem 8192 --max-lifetime 2700
 # → <out>/<run_id>/{factory.log, evidence.tgz, evidence/, host-verdict.json, host-receipt.json}; exit 0 PASS · 1 FAIL · 2 BLOCKED · 3 NOT_RUN · 125 no evidence
@@ -65,8 +65,9 @@ tools/ci-jobvm-profiles/prta-qual.sh --job-dir /path/to/job --out /path/to/evide
 
 `job.json` (`amperstrand-prta-job/v1`): `run_id` (`prta-YYYYMMDDTHHMMSSZ-8hex`), `artifact {name,
 sha256}`, `prta_revision`, `required_tests` — the same list the profile pins; a job cannot choose what
-runs. The artifact is a synthetic `.ipk` (24.10 era) built from the candidate; baseline and candidate
-are two jobs with two artifacts.
+runs. The artifact is a `.apk` (25.12 era) built from the candidate — e.g. the release asset
+`tollgate-wrt_v0.5.0_x86_64.apk`; PRTA's `install-package` picks `apk add --allow-untrusted` by the
+extension. Baseline and candidate are two jobs with two artifacts.
 
 ## Trust model — read before using this for a candidate
 
@@ -122,12 +123,18 @@ for after the first measured run. Targets from the work order (warm ready ≤ 5 
 3. The sudoers line and the trust model above — the owner's call whether this venue's class (pinned
    root in the outer guest; untrusted artifact confined to the inner VM) is acceptable for candidates.
 4. The three unpinned Python packages (recorded, not hashed) and the unverified signature files.
+5. **router apk dependency closure — owed from #755.** The hook stages the 25.12.7 router image but
+   NOT tollgate-wrt's runtime dependencies as offline `.apk`s; that closure is owed from the x280 lane
+   (amperstrand-ops #755, branch `ci-jobvm/prta-overnight-20261231`) and is not derived here. Until it
+   lands, `apk add --allow-untrusted tollgate-wrt.apk` on the router fails in a no-egress guest and the
+   lab BLOCKS at `install-package` — the correct fail-closed behaviour, not a bug to paper over.
 
 ## Tests
 
-`python3 -m unittest tests.test_prta_profile` — 30 tests, offline, no root: the profile/hook contract
+`python3 -m unittest tests.test_prta_profile` — 32 tests, offline, no root: the profile/hook contract
 (every `PRTA_*` equal in both; the runner digests equal the files; sourcing prints nothing; run as a
-program it is the preflight), the allowlist is add-only, the rendered build script parses, the shell
+program it is the preflight; every `prepare-image` passes `--openwrt-version`; `PRTA_OPENWRT_VERSION`
+is at or above the D-110 floor 25.12.7), the allowlist is add-only, the rendered build script parses, the shell
 options' refusals, the job validator (traversal, odd names, unbound digest, foreign test ids), the
 receipt round-trip (PASS; missing test → BLOCKED; skipped → NOT_RUN; failure → FAIL; forged PASS with
 and without re-written SUMS → BLOCKED; swapped artifact, altered evidence, pin drift, dirty runner,

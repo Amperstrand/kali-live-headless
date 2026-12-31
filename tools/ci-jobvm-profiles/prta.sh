@@ -35,13 +35,18 @@ PROFILE_BUILD_HOOK=tools/ci-jobvm-profiles/hooks/prta.sh
 # PRTA: upstream main at the spike's audit (2026-12-30); not the archived Amperstrand fork.
 PRTA_REVISION=3af856aa7ddd135103f0a51d10d8870fddf902ca
 PRTA_URL=https://github.com/OpenTollGate/physical-router-test-automation.git
-# OpenWrt: PRTA's DEFAULT_OPENWRT_VERSION; the digest is the release's own sha256sums line
-# (downloads.openwrt.org/releases/24.10.1/targets/x86/64/sha256sums, read 2026-12-30; the
-# sha256sums.sig was not verified in this spike — the hook checks the pin appears in the file).
-PRTA_OPENWRT_VERSION=24.10.1
-PRTA_OPENWRT_IMAGE=openwrt-24.10.1-x86-64-generic-ext4-combined.img.gz
-PRTA_OPENWRT_IMAGE_URL=https://downloads.openwrt.org/releases/24.10.1/targets/x86/64/openwrt-24.10.1-x86-64-generic-ext4-combined.img.gz
-PRTA_OPENWRT_IMAGE_SHA256=924e4b83a34d600914841d53df51bba930d4a56070032a30cba5bca87273c213
+# OpenWrt: 25.12.7, the minimum supported series per D-110 (amperstrand-ops #291; the owner's
+# ruling of 2026-12-25, restated 2026-12-31) — 24.10.x is out of interest. NOT PRTA's
+# DEFAULT_OPENWRT_VERSION (still 24.10.1 at the pin), so every prepare-image call passes
+# --openwrt-version explicitly (the hook and prta-lab.sh; tests/test_prta_profile.py holds them
+# to it). The artifact era is .apk: PRTA's install-package picks apk by the extension. The digest
+# is the release's own sha256sums line (downloads.openwrt.org/releases/25.12.7/targets/x86/64/
+# sha256sums), GPG-verified 2026-12-31 — "Good signature from OpenWrt Build System (NitroKey3)",
+# primary key 8A8BC12F46B836C0F9CDB36F1D53D1877742E911; the hook checks the pin appears in the file.
+PRTA_OPENWRT_VERSION=25.12.7
+PRTA_OPENWRT_IMAGE=openwrt-25.12.7-x86-64-generic-ext4-combined.img.gz
+PRTA_OPENWRT_IMAGE_URL=https://downloads.openwrt.org/releases/25.12.7/targets/x86/64/openwrt-25.12.7-x86-64-generic-ext4-combined.img.gz
+PRTA_OPENWRT_IMAGE_SHA256=968ef1e1c9aaa312048a13f175c9fe98de758b304fffa08cb9e61e182fca4821
 # Debian: PRTA's URL says `latest`; this pins the dated snapshot `latest` named on
 # 2026-12-30 (20261217-2695) by its VERSIONED file name, with the digest from that
 # directory's SHA512SUMS — which cloud.debian.org publishes UNSIGNED (no .signatures
@@ -67,7 +72,7 @@ PRTA_CASHU_VERSION=0.21.0
 # The entrypoints, fetched from this branch by digest (the URL names a branch; the
 # sha256 is the pin): prta-lab.sh, prta-receipt.py, prta-preflight.py.
 PRTA_RUNNER_URL_BASE=https://raw.githubusercontent.com/Amperstrand/kali-live-headless/ci-jobvm/prta-profile-20261230/tools/ci-jobvm-profiles
-PRTA_RUNNER_SHA256_LAB=23da885ab50b2fc4ab47c27f15f601efb6544485e673a75a5d17518d8b00ec0d
+PRTA_RUNNER_SHA256_LAB=928fb2025aef0a1fe9b18166bcccd52ae19aec5a0803e54236b1060d1f8bb358
 PRTA_RUNNER_SHA256_RECEIPT=d23a7aab68c307f7612469ee2abb7c7742fe8ff49e72491e820e5dbccf03cddb
 PRTA_RUNNER_SHA256_PREFLIGHT=7e408eb594d1543584d25c9eddb9ac051233802866c42a29fd1f74054788641a
 # The envelope (the work order's proposal for one PRTA lab; the preflight's floors are
