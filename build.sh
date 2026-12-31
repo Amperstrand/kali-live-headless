@@ -11,7 +11,12 @@
 #                                                   runtime scripts)
 #        - hooks/live/zz-headless-configure.hook.chroot
 #   3. Stage generated secrets (NetworkManager profile with the Wi-Fi PSK,
-#      authorized_keys, hostname, regdom defaults) into the same tree.
+#      hostname, regdom defaults) and the authorized_keys list into the same
+#      tree. The key list is an explicit build input: AUTHORIZED_KEYS_FILE
+#      (a committed or operator-supplied authorized_keys file), else the
+#      historical SSH_PUBKEY_PATH + SSH_EXTRA_PUBKEYS from ./config. Every
+#      line must parse as a public key or the build stops; the build log and
+#      the manifest carry the fingerprints of what was baked.
 #   4. Run upstream ./build.sh (host) or ./build-in-container.sh (Docker).
 #   5. Archive the ISO into output/iso-build<N>/ (checksums + provenance,
 #      see BUILDS.md) and point the output/kali-*.iso slot symlink at it.
@@ -58,7 +63,7 @@ KEEP_ARTIFACTS=false
 POOL_DIR=""
 ARCHIVE=true
 SQUASHFS_COMP="zstd"
-OPT_OUT="" OPT_VARIANT="" OPT_ARCH="" OPT_BRANCH="" OPT_REF="" OPT_NUMBER="" OPT_SDE=""
+OPT_OUT="" OPT_VARIANT="" OPT_ARCH="" OPT_BRANCH="" OPT_REF="" OPT_NUMBER="" OPT_SDE="" OPT_AUTHORIZED_KEYS=""
 
 usage() {
   cat <<EOF
@@ -70,6 +75,15 @@ Options:
   -a, --arch A         Architecture (default: amd64)
   -b, --branch B       Kali branch (default: kali-rolling)
   -R, --ref REF        Pin upstream kali-live git ref (commit or branch)
+      --authorized-keys FILE
+                        Bake exactly this authorized_keys file instead of
+                        SSH_PUBKEY_PATH + SSH_EXTRA_PUBKEYS: one public key
+                        per line, '#' comments allowed, baked verbatim. Every
+                        line must parse (ssh-keygen -lf) or the build stops.
+                        A relative path resolves against the repo root; the
+                        same variable in the environment or ./config has the
+                        same effect. keys/authorized_keys is the committed
+                        fleet list — copy it to supply your own.
       --sde EPOCH      Pin SOURCE_DATE_EPOCH explicitly. A build is identified
                        by (commit, sde): re-running the same pair is a
                        *reproduction check*, not a new artifact — build.sh
@@ -99,6 +113,10 @@ Environment:
   BASE=kali|debian   Distro base for the image (default kali — the
                      historical flow, byte-identical). debian = trixie with
                      the same headless stack; see lib/distro/.
+  AUTHORIZED_KEYS_FILE=FILE
+                      The authorized_keys file to bake (same as
+                      --authorized-keys). Unset = SSH_PUBKEY_PATH +
+                      SSH_EXTRA_PUBKEYS from ./config.
 EOF
   exit 0
 }
@@ -110,6 +128,7 @@ EOF
     -a|--arch)         OPT_ARCH=${2:?}; shift 2 ;;
     -b|--branch)       OPT_BRANCH=${2:?}; shift 2 ;;
     -R|--ref)          OPT_REF=${2:?}; shift 2 ;;
+    --authorized-keys) OPT_AUTHORIZED_KEYS=${2:?}; shift 2 ;;
     --keep-artifacts)  KEEP_ARTIFACTS=true; shift ;;
     --pool)            POOL_DIR="${KLH_DEB_POOL:-$HOME/.local/share/kali-live-headless/deb-pool}"
                        KEEP_ARTIFACTS=true; shift ;;
@@ -126,8 +145,14 @@ EOF
   esac
 done
 
+# AUTHORIZED_KEYS_FILE precedence: --authorized-keys > environment > ./config.
+# The environment's value is captured BEFORE the config is sourced, so a
+# config line never clobbers an explicit environment request.
+_env_authorized_keys="${AUTHORIZED_KEYS_FILE:-}"
 klh_load_config "$CONFIG_FILE"
 klh_check_config_perms "$CONFIG_FILE"
+AUTHORIZED_KEYS_FILE="${OPT_AUTHORIZED_KEYS:-${_env_authorized_keys:-${AUTHORIZED_KEYS_FILE:-}}}"
+unset _env_authorized_keys
 
 # ------------------------------------------------------------- distro base
 # BASE (env or ./config; default kali) selects the distro adapter that owns
@@ -190,8 +215,21 @@ next_build_number() {
 BUILD_NUM=${OPT_NUMBER:-$(next_build_number)}
 STAGE_OUT="$OUT_DIR/.stage-$BUILD_NUM"
 
-SSH_PUBKEY_PATH=$(klh_expand_tilde "$SSH_PUBKEY_PATH")
-[ -f "$SSH_PUBKEY_PATH" ] || klh_die "SSH public key not found: $SSH_PUBKEY_PATH (re-run ./configure.sh)"
+# The key list is resolved and checked BEFORE anything slow happens: a list
+# that does not parse stops the build here, not minutes into a clone. Both
+# sources end in the same line-by-line check (klh_authorized_keys_check).
+if [ -n "$AUTHORIZED_KEYS_FILE" ]; then
+  AUTHORIZED_KEYS_FILE=$(klh_resolve_keys_path "$AUTHORIZED_KEYS_FILE")
+  [ -f "$AUTHORIZED_KEYS_FILE" ] || klh_die "AUTHORIZED_KEYS_FILE not found: $AUTHORIZED_KEYS_FILE (a relative path resolves against the repo root)"
+  klh_authorized_keys_check "$AUTHORIZED_KEYS_FILE" >/dev/null
+  klh_ok "authorized_keys: $AUTHORIZED_KEYS_FILE parses (AUTHORIZED_KEYS_FILE)"
+  KEYS_SOURCE="AUTHORIZED_KEYS_FILE"
+else
+  [ -n "${SSH_PUBKEY_PATH:-}" ] || klh_die "SSH_PUBKEY_PATH not set in $CONFIG_FILE — run ./configure.sh, or bake a key list with AUTHORIZED_KEYS_FILE=<file>"
+  SSH_PUBKEY_PATH=$(klh_resolve_keys_path "$SSH_PUBKEY_PATH")
+  [ -f "$SSH_PUBKEY_PATH" ] || klh_die "SSH public key not found: $SSH_PUBKEY_PATH (re-run ./configure.sh)"
+  KEYS_SOURCE="SSH_PUBKEY_PATH + SSH_EXTRA_PUBKEYS"
+fi
 
 # ------------------------------------------------------------- environment
 klh_require_cmd git
@@ -482,18 +520,17 @@ KLH_SSID="$WIFI_SSID" KLH_PSK="$WIFI_PSK" KLH_KEYMGMT="$WIFI_KEYMGMT" \
   "$GEN" > "$NM_PROFILE"
 chmod 0600 "$NM_PROFILE"
 
-# 2) authorized_keys (public data, but keep tight perms anyway)
+# 2) authorized_keys (public data, but keep tight perms anyway). The list is
+#    an explicit build input: AUTHORIZED_KEYS_FILE (verbatim) or the historical
+#    SSH_PUBKEY_PATH + SSH_EXTRA_PUBKEYS concatenation — see lib/common.sh.
+#    klh_stage_authorized_keys writes the file and prints one fingerprint
+#    line per key after EVERY line passed ssh-keygen -lf; those lines go to
+#    the log and the manifest (public data only — never a private key).
 STAGE_ETC="$KLH_COMMON/includes.chroot/etc/kali-live-headless"
 mkdir -p "$STAGE_ETC" "$KLH_COMMON/includes.chroot/etc/default"
-install -m 0644 "$SSH_PUBKEY_PATH" "$STAGE_ETC/authorized_keys"
-if [ -n "$SSH_EXTRA_PUBKEYS" ]; then
-  for k in $SSH_EXTRA_PUBKEYS; do
-    k=$(klh_expand_tilde "$k")
-    [ -f "$k" ] || klh_die "extra public key not found: $k"
-    cat "$k" >> "$STAGE_ETC/authorized_keys"
-  done
-fi
-chmod 0600 "$STAGE_ETC/authorized_keys"
+BAKED_KEY_FPS=$(klh_stage_authorized_keys "$STAGE_ETC/authorized_keys")
+klh_ok "authorized_keys staged: $(printf '%s\n' "$BAKED_KEY_FPS" | wc -l) key(s), every line parsed"
+printf '%s\n' "$BAKED_KEY_FPS" | sed 's/^/    /'
 
 # 3) runtime config consumed by /usr/local/sbin/kali-live-headless-provision
 printf '%s\n' "$HOSTNAME" > "$STAGE_ETC/hostname"
@@ -556,8 +593,8 @@ MANIFEST="$OUT_DIR/build-manifest-$(date -u '+%Y%m%dT%H%M%SZ').txt"
   echo "boot default    : $BOOT_DEFAULT (auto-boot 5s)"
   echo "console password: $LIVE_PASSWORD_MODE"
   echo "kvm stack       : $WITH_KVM"
-  echo "authorized keys :"
-  awk '{print "  " $1 " " substr($2,1,16) "... " $3}' "$STAGE_ETC/authorized_keys"
+  echo "authorized keys : $(printf '%s\n' "$BAKED_KEY_FPS" | wc -l) key(s) from $KEYS_SOURCE, fingerprints (public data)"
+  printf '%s\n' "$BAKED_KEY_FPS" | sed 's/^/  /'
   echo "note            : WIFI_PSK deliberately NOT recorded"
 } > "$MANIFEST"
 klh_ok "manifest: $MANIFEST"

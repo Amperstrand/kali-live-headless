@@ -7,7 +7,7 @@ test, it is listed as **unproven** — do not trust it. Run:
     ./test.sh --iso output/iso-build<N>/kali-linux-rolling-live-amd64.iso   # suite
     tools/hw-check.sh                                                      # on hardware
 
-Last reviewed: 2026-10-25 (identity unification + stick registry + blackbox forensic logs).
+Last reviewed: 2026-10-25 (identity unification + stick registry + blackbox forensic logs); 2026-12-27 the key list became a validated build input (`AUTHORIZED_KEYS_FILE`, see "Supplying the keys an image carries").
 
 ## Access and authentication
 
@@ -17,6 +17,52 @@ Last reviewed: 2026-10-25 (identity unification + stick registry + blackbox fore
 | Root login rejected | suite + hw-check: `PermitRootLogin no`, live `root@` attempt refused | |
 | The console password is randomized each boot | suite + hw-check: `kali`'s shadow hash ≠ Kali's stock hash | `LIVE_PASSWORD_MODE=kali` builds deliberately skip this — the check honors the baked mode |
 | `~/.ssh` and `authorized_keys` are tight (0700/0600, owned by `kali`) | suite + hw-check `stat` assertions | |
+| The baked key list is an explicit, validated build input | stage-a `AUTHORIZED_KEYS_FILE` fixtures: override baked verbatim; bad line / private key / CRLF / empty / comments-only refused with `file:line`; legacy concatenation byte-identical; glued keys refused. Stage-b compares the shipped file's fingerprint **set and count** with the configured list | `AUTHORIZED_KEYS_FILE` — else `SSH_PUBKEY_PATH` + `SSH_EXTRA_PUBKEYS`; `keys/authorized_keys` is the committed fleet list; public halves only (kali-live-headless#104) |
+
+### Supplying the keys an image carries
+
+The list of SSH public keys an image bakes (`/etc/kali-live-headless/authorized_keys`,
+installed for the live user at every boot) is a build input, not a constant:
+
+```sh
+./build.sh --authorized-keys keys/authorized_keys   # the committed fleet list
+AUTHORIZED_KEYS_FILE=~/my-keys ./build.sh           # or from the environment
+./configure.sh --authorized-keys ~/my-keys          # or persisted in ./config
+```
+
+* **Format:** one public key per line; blank lines and `#` comments allowed;
+  the file is baked **verbatim** (comments included — the provisioner counts
+  key lines itself). `keys/authorized_keys` carries every key's fingerprint
+  and the host it was read from; copy it to supply your own.
+* **Validation:** every line must parse as a public key (`ssh-keygen -lf`),
+  checked **line by line** — on a whole file `ssh-keygen -lf` skips a bad
+  line and still exits 0. A bad line stops the build before anything is
+  cloned, naming `file:line`; a private key file is refused the same way, and
+  nothing but fingerprints is ever printed. In the legacy concatenation a
+  source without its trailing newline glues two keys onto one line (the
+  second becomes the first one's comment, which sshd accepts) — the key
+  **count** is what refuses it.
+* **What was baked is on record:** the build log and `BUILD-MANIFEST.txt`
+  list `SHA256:…` fingerprints of every key (public data), so a stick's key
+  set can be audited against the fleet list.
+* **Unset, nothing changes:** the build bakes `SSH_PUBKEY_PATH` +
+  `SSH_EXTRA_PUBKEYS` from `./config` byte for byte, as it always did (now
+  checked too — a garbage extra file used to ship silently). `SSH_PUBKEY_PATH`
+  remains the key the suite and `tools/hw-check.sh` log in with: keep it
+  **inside** the list you bake.
+* **Precedence:** `--authorized-keys` > `AUTHORIZED_KEYS_FILE` in the
+  environment > `./config`. A relative path resolves against the repo root,
+  so `tools/remote-build.sh` (which syncs the repo and `./config`) finds it
+  on the builder.
+* `tools/iso-hotpatch.sh` does not restage keys — a new list means a full
+  `./build.sh`.
+
+Accepted risk: `keys/authorized_keys` is public by design (public halves
+only). It names the keys that open every stick built from it; removing a line
+and rebuilding closes that key on *future* sticks only. The TCU recovery
+payload for the HP fleet is a different root (built in `uefi-spike`,
+`tcu/04-payloads`) with its own hard-coded list — see the header of
+`keys/authorized_keys`.
 | No SSH host key is baked into the image (each boot gets fresh keys) | suite Stage B fails if any `ssh_host_*` file ships in the squashfs; boot stages assert a live key exists and is self-consistent; the SSH transport itself is `StrictHostKeyChecking=no` *because* the identity is per-boot by design | clients must expect a new host identity each boot — key auth + no strict checking, or read the session fingerprint from the console banner |
 | Passwordless sudo for the live user | suite + hw-check `sudo -n true` | accepted risk, see below |
 

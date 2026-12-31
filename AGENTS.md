@@ -636,3 +636,15 @@ when the lane changes state.
    = GLOBALLY reachable (public relay adverts + NAT hole-punching).
    The hardened template is `tools/seedling-wifi/fips-hardened.yaml`.
    Standing UFW rules now deny fips0/tun0 ingress by default.
+
+49. **A key list lies to every whole-file check** (2026-12-27, the
+    `AUTHORIZED_KEYS_FILE` parameter, #104): `ssh-keygen -lf` on a
+    multi-key file prints the keys it recognises, exits 0 and silently
+    SKIPS a line it cannot parse — a whole-file check passes garbage, and
+    the suite's old single-fingerprint compare both false-failed every
+    build with an extra key and could not see a dropped one. Check line by
+    line (`klh_authorized_keys_check`), and compare a fingerprint SET plus
+    the COUNT. Second face, found by the fixture: a `.pub` without its
+    trailing newline glues the next key onto its line, where the second key
+    becomes the first one's COMMENT — which ssh-keygen and sshd both
+    accept — so only the count sees it. Same family as #27/#29.

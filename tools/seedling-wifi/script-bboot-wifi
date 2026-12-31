@@ -7,8 +7,10 @@
 # version does NOTHING for 30 seconds — udev loads drivers and creates
 # interfaces in its own order — and only intervenes as a last resort.
 #
-# Config discovery: bb.wifi=<path> on the cmdline, else a vfat partition
-# labeled BBOOT (the stick's ESP) carrying /wifi.conf at its root.
+# Config discovery: bb.wifi=<path> on the cmdline (a file inside the
+# initramfs); bb.wifi=LABEL=<label>[:<path>] or PARTLABEL=<label>[:<path>]
+# for a vfat partition by filesystem / GPT label; else this project's own
+# stick: the vfat partition labeled BBOOT carrying /wifi.conf at its root.
 #
 # Behavior: fails open. Any error → wired path. bb.nowifi=1 disables.
 PREREQ=""
@@ -19,16 +21,38 @@ esac
 
 say() { echo "bboot-wifi: $*" >&2; }
 
+# --- which stick partition carries wifi.conf + the boot journal ---
+# The label is a parameter, not a constant: another kit's ESP reuses this
+# initrd by naming its own label on the cmdline (the uefi-spike TCU kit's
+# ESP is TCU4ESP and already carries the same wifi.conf for its own
+# payload — one credential file, two consumers). CMDLINE_FILE exists for
+# the unit test only.
+STICK_TAG="LABEL=BBOOT"
+CONF_REL=/wifi.conf
+stick_spec() {
+	_spec=""
+	for x in $(cat "${CMDLINE_FILE:-/proc/cmdline}" 2>/dev/null); do
+		case "$x" in bb.wifi=*) _spec="${x#bb.wifi=}" ;; esac
+	done
+	case "$_spec" in
+	LABEL=*|PARTLABEL=*)
+		STICK_TAG="${_spec%%:*}"
+		case "$_spec" in *:*) CONF_REL="${_spec#*:}" ;; esac
+		;;
+	esac
+}
+
 # --- boot journal: writes to the stick's own ESP, persists across boots ---
 JOURNAL_DIR=/run/bboot-journal
 journal_setup() {
+	stick_spec
 	mkdir -p "$JOURNAL_DIR" 2>/dev/null
 	modprobe -q vfat 2>/dev/null || modprobe -q fat 2>/dev/null || true
 	# WAIT for USB enumeration (the device isn't there for the first
 	# seconds of initramfs — found after three empty-journal attempts)
 	w=0
 	while [ $w -lt 10 ]; do
-		JOURNAL_DEV=$(blkid -l -t LABEL=BBOOT -o device 2>/dev/null || true)
+		JOURNAL_DEV=$(blkid -l -t "$STICK_TAG" -o device 2>/dev/null || true)
 		[ -n "$JOURNAL_DEV" ] && break
 		sleep 1
 		w=$((w + 1))
@@ -161,18 +185,18 @@ CONF=""
 if [ -n "$WIFI_SPEC" ] && [ -f "$WIFI_SPEC" ]; then
 	CONF="$WIFI_SPEC"
 else
-	# journal_setup already mounted the stick's ESP (same LABEL=BBOOT
+	# journal_setup already mounted the stick's ESP (the $STICK_TAG
 	# device) at JOURNAL_DIR — a second mount of the same device fails
 	# silently in busybox initramfs, and that killed wifi.conf discovery
 	# while the journal wrote happily to the same partition (found by
 	# e2e assoc 2026-11-13: "no wifi.conf; staying wired").
-	if [ "$JOURNAL_DIR" != "/dev/null" ] && [ -f "$JOURNAL_DIR/wifi.conf" ]; then
-		CONF="$JOURNAL_DIR/wifi.conf"
+	if [ "$JOURNAL_DIR" != "/dev/null" ] && [ -f "$JOURNAL_DIR$CONF_REL" ]; then
+		CONF="$JOURNAL_DIR$CONF_REL"
 	fi
 	if [ -z "$CONF" ]; then
 		dev=""
 		for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-			dev=$(blkid -l -t LABEL=BBOOT -o device 2>/dev/null || true)
+			dev=$(blkid -l -t "$STICK_TAG" -o device 2>/dev/null || true)
 			[ -n "$dev" ] && break
 			sleep 2
 		done
@@ -180,7 +204,7 @@ else
 			if modprobe vfat 2>/dev/null || modprobe fat 2>/dev/null; then
 				mkdir -p /run/bboot-wifi
 				if mount -t vfat -o ro "$dev" /run/bboot-wifi 2>/dev/null; then
-					[ -f /run/bboot-wifi/wifi.conf ] && CONF=/run/bboot-wifi/wifi.conf
+					[ -f "/run/bboot-wifi$CONF_REL" ] && CONF="/run/bboot-wifi$CONF_REL"
 				fi
 			fi
 		fi

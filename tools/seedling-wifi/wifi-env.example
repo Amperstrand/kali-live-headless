@@ -12,4 +12,9 @@ RELAY_PORT=8443
 NTP_LAN=192.168.1.1
 # e2e also expects, in SEEDLING_DIR:
 #   .m1-nsec            the test nsec (never printed, never committed)
-#   testenv-m1/pki/ca.crt  the testenv CA
+#   testenv-lan/pki/ca.crt  the LAN testenv CA (or set CA_PEM below)
+#   wifi-creds          0600 wpa_supplicant wifi.conf content — THE single
+#                      Wi-Fi credential source for every stick/kit builder
+# (2026-12-28, added by the uefi-spike kit wiring): also understood there —
+CA_PEM=$SEEDLING_DIR/testenv-lan/pki/ca.crt
+WIFI_CREDS=$SEEDLING_DIR/wifi-creds

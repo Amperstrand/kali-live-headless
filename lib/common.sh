@@ -118,6 +118,110 @@ klh_validate_bool() {
   case "$1" in true|false) return 0 ;; *) return 1 ;; esac
 }
 
+# ---------------------------------------------------------- authorized keys
+# The key list an image bakes is an explicit build input (kali-live-headless#104).
+# ONE knob: AUTHORIZED_KEYS_FILE names an authorized_keys-format file — one
+# public key per line, blank lines and '#' comments allowed — that is baked
+# VERBATIM (comments included; provision counts key lines itself). Unset, the
+# build keeps the historical list: SSH_PUBKEY_PATH + SSH_EXTRA_PUBKEYS
+# concatenated byte for byte, so every existing ./config builds the image it
+# always built. keys/authorized_keys is the committed fleet list. Whichever
+# source is used, every line must parse as a public key before it ships.
+
+# Resolve an operator-given key-list path: a leading ~, then a relative path
+# against the repo root — so ./config, tools/remote-build.sh and the suite all
+# agree on `keys/authorized_keys` wherever they are started from.
+klh_resolve_keys_path() {
+  local p
+  p=$(klh_expand_tilde "$1")
+  case "$p" in
+    /*) printf '%s\n' "$p" ;;
+    *)  printf '%s/%s\n' "${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}" "$p" ;;
+  esac
+}
+
+# klh_authorized_keys_check FILE — every line must parse as a public key.
+# Prints one fingerprint line per key ("SHA256:… comment (TYPE)"); dies, naming
+# FILE:LINE, on anything else. LINE BY LINE on purpose: on a whole file
+# `ssh-keygen -lf` prints the keys it recognises, exits 0 and silently SKIPS a
+# bad line (measured 2026-12-27, OpenSSH 9.6) — a whole-file check passes
+# garbage. A private key file is refused too (its first line is a marker, not a
+# key), and nothing but fingerprints is ever printed.
+klh_authorized_keys_check() {
+  local f="$1" n=0 keys=0 line fp bad
+  [ -f "$f" ] || klh_die "authorized keys file not found: $f"
+  [ -s "$f" ] || klh_die "authorized keys file is empty: $f — want at least one public key line"
+  klh_require_cmd ssh-keygen
+  # `|| [ -n "$line" ]`: read returns non-zero at EOF even when it filled the
+  # variable — without it the last line of an unterminated list is never seen.
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    case "$line" in
+      *$'\r'*) klh_die "$f:$n: carriage return inside the line (a CRLF file?) — sshd may not parse it; convert it with dos2unix" ;;
+    esac
+    line=${line#"${line%%[![:space:]]*}"}
+    case "$line" in ''|'#'*) continue ;; esac
+    if ! fp=$(printf '%s\n' "$line" | ssh-keygen -lf /dev/stdin 2>/dev/null | sed 's/^ *[0-9]* //') || [ -z "$fp" ]; then
+      # echo the first WORD only when it is a key type; anything else may be
+      # private material (a private key file pointed at by mistake)
+      bad=${line%% *}
+      case "$bad" in
+        ssh-*|ecdsa-*|sk-*) bad="type '$bad'" ;;
+        *)                 bad="$(printf '%s' "$line" | wc -w) words, none a key type" ;;
+      esac
+      klh_die "$f:$n: not a public key line ($bad) — want one key per line, 'ssh-ed25519 AAAA… comment'; a PRIVATE key file is refused as well (point at the .pub)"
+    fi
+    keys=$((keys + 1))
+    printf '%s\n' "$fp"
+  done < "$f"
+  [ "$keys" -gt 0 ] || klh_die "authorized keys file has no key line: $f (only comments and blank lines)"
+}
+
+# klh_stage_authorized_keys DEST — write the list the build bakes, from the
+# selected source, and print one fingerprint line per key on STDOUT, nothing
+# else (the info line goes to stderr): the build log and the manifest carry
+# exactly these lines — public data only. build.sh calls it; the suite calls
+# the same function with fixtures.
+klh_stage_authorized_keys() {
+  local dest="$1" k want=0 got fps
+  # Every source is checked BY NAME before it is copied, so a refusal names
+  # the operator's file, not the staged copy under build/.
+  if [ -n "${AUTHORIZED_KEYS_FILE:-}" ]; then
+    AUTHORIZED_KEYS_FILE=$(klh_resolve_keys_path "$AUTHORIZED_KEYS_FILE")
+    [ -f "$AUTHORIZED_KEYS_FILE" ] || klh_die "AUTHORIZED_KEYS_FILE not found: $AUTHORIZED_KEYS_FILE (a relative path resolves against the repo root)"
+    # `|| exit 1`: the check has already printed its message; this only
+    # propagates the refusal in shells without `set -e` (the suite)
+    fps=$(klh_authorized_keys_check "$AUTHORIZED_KEYS_FILE") || exit 1
+    want=$(printf '%s\n' "$fps" | wc -l)
+    klh_info "authorized_keys: $AUTHORIZED_KEYS_FILE (AUTHORIZED_KEYS_FILE — baked verbatim)" >&2
+    install -m 0600 "$AUTHORIZED_KEYS_FILE" "$dest"
+  else
+    [ -n "${SSH_PUBKEY_PATH:-}" ] || klh_die "SSH_PUBKEY_PATH not set — run ./configure.sh, or bake a key list with AUTHORIZED_KEYS_FILE=<file>"
+    SSH_PUBKEY_PATH=$(klh_resolve_keys_path "$SSH_PUBKEY_PATH")
+    [ -f "$SSH_PUBKEY_PATH" ] || klh_die "SSH public key not found: $SSH_PUBKEY_PATH (re-run ./configure.sh)"
+    fps=$(klh_authorized_keys_check "$SSH_PUBKEY_PATH") || exit 1
+    want=$(printf '%s\n' "$fps" | wc -l)
+    install -m 0644 "$SSH_PUBKEY_PATH" "$dest"
+    for k in ${SSH_EXTRA_PUBKEYS:-}; do
+      k=$(klh_resolve_keys_path "$k")
+      [ -f "$k" ] || klh_die "extra public key not found: $k"
+      fps=$(klh_authorized_keys_check "$k") || exit 1
+      want=$((want + $(printf '%s\n' "$fps" | wc -l)))
+      cat "$k" >> "$dest"
+    done
+    chmod 0600 "$dest"
+    klh_info "authorized_keys: $SSH_PUBKEY_PATH${SSH_EXTRA_PUBKEYS:+ + $(printf '%s\n' $SSH_EXTRA_PUBKEYS | wc -w) extra key file(s)} (SSH_PUBKEY_PATH + SSH_EXTRA_PUBKEYS)" >&2
+  fi
+  # The file that ships, as a whole. In the legacy concatenation a source
+  # without its trailing newline glues the next key onto its line — the
+  # second key then becomes part of the first one's COMMENT, which ssh-keygen
+  # and sshd both accept, so the key count is the only thing that sees it.
+  fps=$(klh_authorized_keys_check "$dest") || exit 1
+  got=$(printf '%s\n' "$fps" | wc -l)
+  [ "$got" -eq "$want" ] || klh_die "authorized_keys: $want key(s) in the source files became $got on the shipped lines — a source file lacks its trailing newline (two keys glued on one line); fix the file"
+  printf '%s\n' "$fps"
+}
+
 # Source the config file and apply defaults. Call as: klh_load_config ./config
 klh_load_config() {
   local f="$1"
@@ -137,6 +241,9 @@ klh_load_config() {
   : "${WIFI_HIDDEN:=false}"
   : "${WIFI_REGDOM:=}"
   : "${SSH_EXTRA_PUBKEYS:=}"
+  # unset = the historical SSH_PUBKEY_PATH + SSH_EXTRA_PUBKEYS list (see the
+  # authorized-keys block above); set = the file baked verbatim
+  : "${AUTHORIZED_KEYS_FILE:=}"
   : "${KALI_LIVE_REF:=$KLH_DEFAULT_KALI_LIVE_REF}"
   : "${VARIANT:=minimal}"
   : "${ARCH:=amd64}"

@@ -1025,6 +1025,14 @@ start_proxy() {
     # and must neither open nor own it (no --log: that would re-open the path).
     # Inside the namespace its 127.0.0.1 is the namespace's own: nothing
     # outside can reach the proxy.
+    # The allowlist: the installed default — unless this run installed its
+    # own (CI_JOBVM_ALLOWLIST, prepare_allowlist's .run copy), which is the
+    # list the run's log line already announced. (Found 2026-12-27 on the
+    # HP: start_proxy read the installed list even when prepare_allowlist
+    # had installed a run list — the env var was announced and then not
+    # used; the first agent-dev guest had its model endpoint refused while
+    # the log said 17 entries. The .run file exists only while such a run
+    # is live, so this changes nothing for a run without the env var.)
     [ -r "$LIB/ci-jobvm-egress.py" ] || { printf 'ci-jobvm: %s is missing — tools/ci-jobvm.sh install\n' "$LIB/ci-jobvm-egress.py" >&2; exit 3; }
     # The list in force is the run's: the installed default, or — when
     # prepare_allowlist made one — its copy with the run's additions. (Until
@@ -1884,10 +1892,24 @@ teardown_vm() {
     # on the user's own terminal).
     local dir=$1 pid
     if [ -n "${QEMU_PID:-}" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
-        kill "$QEMU_PID" 2>/dev/null || true
-        sleep 2
-        kill -9 "$QEMU_PID" 2>/dev/null || true
-        wait "$QEMU_PID" 2>/dev/null || true
+        # The pid file names this job's QEMU, or it names nothing we may signal:
+        # a stale file whose PID the kernel has reused points at someone else's
+        # process (measured 2026-12-28: a stand-in process was killed; REUSE-20
+        # R4A, amperstrand-ops reports/reuse20-r4a-vmspawn-vs-libvirt). QEMU
+        # runs in the job dir under the process name qemu-system-x86: both must
+        # match. A mismatch is a leak, never a wrong kill; the caller's teardown
+        # of the directory goes on below.
+        local cwd; cwd=$(readlink "/proc/$QEMU_PID/cwd" 2>/dev/null)
+        if [ "$(cat "/proc/$QEMU_PID/comm" 2>/dev/null)" = qemu-system-x86 ] && \
+           { [ "$cwd" = "$(readlink -f "$dir" 2>/dev/null)" ] || [ "$cwd" = "$dir (deleted)" ]; }; then
+            kill "$QEMU_PID" 2>/dev/null || true
+            # QEMU leaves within milliseconds of SIGTERM (measured: 5 ms). Wait
+            # for that, bounded, instead of the fixed 2 s every stop used to pay
+            # (4 s for two VMs stopped one after the other).
+            local i; for i in $(seq 40); do kill -0 "$QEMU_PID" 2>/dev/null || break; sleep 0.05; done
+            kill -9 "$QEMU_PID" 2>/dev/null || true
+            wait "$QEMU_PID" 2>/dev/null || true
+        fi
     fi
     if [ -d "$dir" ]; then
         if [ "${2:-}" != no-log ]; then
@@ -2777,6 +2799,11 @@ cmd_shell() {
     CUR_ID='' CUR_DIR=''
     rmdir "$SHELL_RUNS" 2>/dev/null || true
     ram_unmount                     # the memory its layer held is the host's again
+    # local mode does its own teardown and then clears the trap: the run's
+    # own allowlist copy dies here too, not only in cleanup() (found on the
+    # accel20 leg 2026-12-27: a shell run's .run file outlived the run and
+    # would have served the next run as its boundary)
+    [ -n "${CI_JOBVM_ALLOWLIST:-}" ] && rm -f "$LIB/ci-jobvm-allow.list.run"
     trap - EXIT INT TERM
     note "VM gone; layer deleted (wall ${VM_WALL:-?} s)"
     exit "$code"
@@ -3381,6 +3408,35 @@ CALLS
             || die "self-test: the rendered cargo install line does not pin the profile's version"
         grep -qF 'for t in cargo-deny@0.9.1; do ~/.cargo/bin/${t%%@*} --version' "$tmp/p" \
             || die "self-test: the build does not report the version of the tool's binary (the entry is name@version)"
+        # The opencode feature: the profile's pin drives the download URL, the
+        # release's own SHA256SUMS and the binary's digest are both checked,
+        # and /etc/ci-jobvm/opencode records both. A malformed pin is refused
+        # before anything is built; the pin without the feature is refused too.
+        oc_profile() { printf '%s\n' 'PROFILE_NAME=t' 'PROFILE_LAYER=project' "PROFILE_FEATURES=$1" \
+            "PROFILE_OPENCODE_VERSION=${2:-}" "PROFILE_OPENCODE_SHA256=${3:-}" > "$tmp/t.sh"; }
+        oc_profile "opencode" "2.6.7" "$(printf 'e%.0s' $(seq 64))"
+        ( load_profile "$tmp/t.sh"; core_fake "$tmp"; guest_project_script 3128 ) > "$tmp/p"
+        grep -qF 'releases/download/v2.6.7/opencode-linux-x64.tar.gz' "$tmp/p" \
+            || die "self-test: the rendered opencode download does not name the pinned release"
+        grep -qF 'got=$(sha256sum opencode.tar.gz | cut -d" " -f1) && want=$(grep " opencode-linux-x64.tar.gz\$" opencode-sums | cut -d" " -f1)' "$tmp/p" \
+            || die "self-test: the build does not check the tarball's digest against the release's own SHA256SUMS"
+        grep -qF "$(printf 'e%.0s' $(seq 64))  /tmp/opencode-unpack/opencode'" "$tmp/p" \
+            || die "self-test: the unpacked binary is not checked against the profile's sha256"
+        grep -qF "printf '%s\\n' '2.6.7 $(printf 'e%.0s' $(seq 64))' > /etc/ci-jobvm/opencode" "$tmp/p" \
+            || die "self-test: /etc/ci-jobvm/opencode does not record the version and the digest"
+        oc_profile "opencode" "" "$(printf 'e%.0s' $(seq 64))"
+        rc=0; out=$( load_profile "$tmp/t.sh" 2>&1 >/dev/null ) || rc=$?
+        { [ "$rc" != 0 ] && case "$out" in *opencode*) true;; *) false;; esac; } \
+            || die "self-test: the opencode feature was accepted without a version"
+        oc_profile "opencode" "2.6.7" "nothex"
+        rc=0; out=$( load_profile "$tmp/t.sh" 2>&1 >/dev/null ) || rc=$?
+        { [ "$rc" != 0 ] && case "$out" in *PROFILE_OPENCODE_SHA256*) true;; *) false;; esac; } \
+            || die "self-test: PROFILE_OPENCODE_SHA256 accepted a non-hex digest"
+        oc_profile "rust" "2.6.7" "$(printf 'e%.0s' $(seq 64))"
+        rc=0; out=$( load_profile "$tmp/t.sh" 2>&1 >/dev/null ) || rc=$?
+        { [ "$rc" != 0 ] && case "$out" in *"the opencode feature is not"*) true;; *) false;; esac; } \
+            || die "self-test: PROFILE_OPENCODE_* was accepted without the opencode feature"
+        echo "ci-jobvm: self-test: the opencode feature pins the release, checks both digests, records /etc/ci-jobvm/opencode, and refuses a malformed pin"
         ( load_profile "$HERE/ci-jobvm-profiles/micronuts.sh"; resolve_rust_toolchain; guest_project_script 3128 ) > "$tmp/p"
         grep -qF 'CI_JOBVM_IMAGE: cache-commit $(printf' "$tmp/p" || die "self-test: the crates-cache step does not say which commit it resolved to"
         grep -qF '&& git rev-parse HEAD && cd /home/runner && rm -rf /home/runner/project-cache' "$tmp/p" \
@@ -3473,6 +3529,22 @@ V
         grep -qE 'usermod [^|]*sudo|adduser [^|]*sudo|chmod [^|]*docker[.]sock|sudoers|NOPASSWD' "$tmp/p" && die "self-test: the docker feature grants sudo or loosens the socket"
         grep -q 'rustup' "$tmp/p" && die "self-test: a go+docker layer touches rustup — it holds only its difference from the core"
         echo "ci-jobvm: self-test: go is the repository's pinned toolchain — exact, digest-checked from go.dev/dl; docker is docker.io + buildx, the runner in the docker group and the daemon at boot, no sudo"
+        printf '%s\n' 'PROFILE_NAME=t' 'PROFILE_LAYER=project' 'PROFILE_FEATURES="go docker opencode"' \
+            'PROFILE_GO_VERSION=1.26.10' "PROFILE_GO_SHA256=$gosha" \
+            'PROFILE_OPENCODE_VERSION=2.6.7' "PROFILE_OPENCODE_SHA256=$(printf 'e%.0s' $(seq 64))" > "$tmp/t.sh"
+        ( load_profile "$tmp/t.sh"; guest_project_script 3128 ) > "$tmp/p"
+        grep -qF 'go1.26.10.linux-amd64.tar.gz' "$tmp/p" &&
+            grep -qF "usermod -aG docker runner" "$tmp/p" &&
+            grep -qF 'releases/download/v2.6.7/opencode-linux-x64.tar.gz' "$tmp/p" \
+            || die "self-test: a go+docker+opencode project does not install every feature"
+        sed -i 's/PROFILE_LAYER=project/PROFILE_LAYER=core/' "$tmp/t.sh"
+        printf '%s\n' 'PROFILE_PACKAGES=curl' 'PROFILE_RUNNER_VERSION=2.338.2' "PROFILE_RUNNER_SHA256=$(printf '0%.0s' $(seq 64))" >> "$tmp/t.sh"
+        ( load_profile "$tmp/t.sh"; guest_core_script 3128 ) > "$tmp/p"
+        grep -qF 'go1.26.10.linux-amd64.tar.gz' "$tmp/p" &&
+            grep -qF "usermod -aG docker runner" "$tmp/p" &&
+            grep -qF 'releases/download/v2.6.7/opencode-linux-x64.tar.gz' "$tmp/p" \
+            || die "self-test: a go+docker+opencode core does not install every feature"
+        echo "ci-jobvm: self-test: go, docker and opencode can be installed together in either layer"
         # image verify by feature: with docker, the docker group is allowed and the daemon must answer; without it, a runner in the docker group fails; sudo, never.
         printf 'profile=t\nlayer=project\nfeatures=go docker\ngo_version=1.26.10\n' > "$tmp/m.gd"
         cat > "$tmp/v.gd" <<'V'
@@ -3672,6 +3744,39 @@ VLOG
         v_fail check-equal 'where nothing is pinned' 'rc=1 ci-jobvm: the active toolchain is stable, not the one'
         v_fail check-missing 'under a pin this image cannot have' 'rc=0 ci-jobvm: the active toolchain is 1.23.45 — the one this image was built for'
         echo "ci-jobvm: self-test: image verify refuses an image whose toolchain record is not the manifest's, or whose check script does not pass and refuse as it should"
+        # The opencode check of a verification boot: an agent-dev layer's log
+        # with the pinned version, the recorded pair and a matching digest
+        # passes; a moved version, a wrong record or a digest that no longer
+        # matches fails.
+        cat > "$tmp/v.oc" <<'VLOG'
+CI_JOBVM_CHECK: listener 2.338.2 (rc=0)
+CI_JOBVM_CHECK: rustc rustc 1.99.0 (0000000 2026-01-01)
+CI_JOBVM_CHECK: toolchains 1.99.0-x86_64-unknown-linux-gnu (default)
+CI_JOBVM_CHECK: targets thumbv7em-none-eabihf
+CI_JOBVM_CHECK: components clippy-x86_64-unknown-linux-gnu rustfmt-x86_64-unknown-linux-gnu
+CI_JOBVM_CHECK: tools
+CI_JOBVM_CHECK: runner groups runner
+CI_JOBVM_CHECK: sudo group 0
+CI_JOBVM_CHECK: toolchain-file 1.99.0
+CI_JOBVM_CHECK: check-equal rc=0 ci-jobvm: the active toolchain is 1.99.0 — the one this image was built for
+CI_JOBVM_CHECK: check-missing rc=1 ci-jobvm: this repository pins 1.23.45; the image was built for 1.99.0 — rebuild the image before trusting this job
+CI_JOBVM_CHECK: opencode opencode v2.6.7
+CI_JOBVM_CHECK: opencode-file 2.6.7 e92f7128630d206bd32ae5a8e9adfed106b1c97082ffdc591e742ae6a396d34f
+CI_JOBVM_CHECK: opencode-digest rc=0
+CI_JOBVM_CHECK: DONE
+VLOG
+        printf 'profile=agent-dev\nlayer=project\nfeatures=opencode\nopencode_version=2.6.7\nopencode_sha256=e92f7128630d206bd32ae5a8e9adfed106b1c97082ffdc591e742ae6a396d34f\ncore_sha256=%s\n' "$(printf '%064d' 0)" > "$tmp/m.oc"
+        verify_verdict "$tmp/m.oc" "$tmp/v.oc" >/dev/null || die "self-test: image verify refuses an agent-dev log that has everything the manifest requires"
+        v_oc_fail() {
+            local rc=0 out
+            awk -v k="CI_JOBVM_CHECK: $1 " -v r="$3" 'index($0, k) == 1 { if (r != "none") print k r; next } { print }' "$tmp/v.oc" > "$tmp/v.oc.bad"
+            out=$(verify_verdict "$tmp/m.oc" "$tmp/v.oc.bad" 2>&1) || rc=$?
+            { [ "$rc" = 1 ] && case "$out" in *"VERDICT: FAIL"*"$2"*) true;; *) false;; esac; } \
+                || die "self-test: image verify did not refuse an agent-dev log where '$1' is '$3' (rc=$rc: $(printf '%s' "$out" | tail -1 | cut -c1-200))"
+        }
+        v_oc_fail opencode 'want the pinned release' 'opencode v2.6.8'
+        v_oc_fail opencode-file "/etc/ci-jobvm/opencode is" '2.6.7 0000000000000000000000000000000000000000000000000000000000000000'
+        v_oc_fail opencode-digest 'does not digest to the recorded pin' 'rc=1'
         # The manifest carries what the build VM said the image contains — the
         # package list by file and sha256, the cargo tools by version, the
         # commit the crates cache was filled from — and is written whole or
@@ -5641,7 +5746,7 @@ EOS
 # /usr/local/bin/ci-jobvm-check-toolchain: what a job runs after checkout to
 # see that the toolchain rustup picks for its repository is that one.
 
-feature_list() { echo "rust cargo-tools pcsclite crates-cache go docker"; }
+feature_list() { echo "rust cargo-tools pcsclite crates-cache go docker opencode"; }
 
 feature_apt() {
     # The apt packages a feature needs. Dies on an unknown feature, so a typo
@@ -5650,7 +5755,7 @@ feature_apt() {
     # toolchain comes from go.dev/dl (guest_go_install) — a distro's Go would
     # not be the one the repository's manifest names.
     case "$1" in
-        rust|cargo-tools|crates-cache|go) ;;
+        rust|cargo-tools|crates-cache|go|opencode) ;;
         pcsclite) echo libpcsclite-dev ;;
         # docker.io is the daemon alone on Debian 13: the CLI is docker-cli,
         # a Recommends of it — and nothing here installs recommends.
@@ -5693,7 +5798,7 @@ load_profile() {
     unset PROFILE_NAME PROFILE_LAYER PROFILE_FEATURES PROFILE_PACKAGES PROFILE_RUST_TOOLCHAIN \
         PROFILE_RUST_COMPONENTS PROFILE_RUST_TARGETS PROFILE_RUST_EXTRA_TOOLCHAINS PROFILE_CARGO_INSTALL \
         PROFILE_PROJECT_URL PROFILE_PROJECT_REF PROFILE_RUNNER_VERSION PROFILE_RUNNER_SHA256 PROFILE_BUILD_HOOK \
-        PROFILE_GO_VERSION PROFILE_GO_SHA256 \
+        PROFILE_GO_VERSION PROFILE_GO_SHA256 PROFILE_OPENCODE_VERSION PROFILE_OPENCODE_SHA256 \
         RUST_TOOLCHAIN_SOURCE RUST_TOOLCHAIN_BLOB RUST_TOOLCHAIN_VERSION
     # A profile declares itself first — its first line that says anything
     # is PROFILE_NAME — and a file that does not is refused before any of
@@ -5773,6 +5878,19 @@ load_profile() {
         || die "$p: PROFILE_RUST_* is set, but the rust feature is not"
     has_word "$PROFILE_FEATURES" cargo-tools || [ -z "$PROFILE_CARGO_INSTALL" ] \
         || die "$p: PROFILE_CARGO_INSTALL is set, but the cargo-tools feature is not"
+    PROFILE_OPENCODE_VERSION=${PROFILE_OPENCODE_VERSION:-}
+    PROFILE_OPENCODE_SHA256=${PROFILE_OPENCODE_SHA256:-}
+    case "$PROFILE_OPENCODE_VERSION" in '') ;; *) version_ok "$PROFILE_OPENCODE_VERSION" \
+        || die "$p: PROFILE_OPENCODE_VERSION must be an exact numeric release (e.g. 2.6.7) — the form of the official tarball's URL" ;; esac
+    case "$PROFILE_OPENCODE_SHA256" in '') ;; *[!0-9a-f]*) die "$p: PROFILE_OPENCODE_SHA256 must be a lowercase hex sha256 of the standalone binary" ;; esac
+    [ ${#PROFILE_OPENCODE_SHA256} -eq 64 ] || [ -z "$PROFILE_OPENCODE_SHA256" ] \
+        || die "$p: PROFILE_OPENCODE_SHA256 must be 64 hex digits"
+    if has_word "$PROFILE_FEATURES" opencode; then
+        [ -n "$PROFILE_OPENCODE_VERSION" ] && [ -n "$PROFILE_OPENCODE_SHA256" ] \
+            || die "$p: the opencode feature needs PROFILE_OPENCODE_VERSION and PROFILE_OPENCODE_SHA256 — the upstream release, exact, with the binary's digest (never a package registry's)"
+    elif [ -n "$PROFILE_OPENCODE_VERSION$PROFILE_OPENCODE_SHA256" ]; then
+        die "$p: PROFILE_OPENCODE_* is set, but the opencode feature is not"
+    fi
     if has_word "$PROFILE_FEATURES" crates-cache; then
         [ -n "$PROFILE_PROJECT_URL" ] && [ -n "$PROFILE_PROJECT_REF" ] || die "$p: the crates-cache feature needs PROFILE_PROJECT_URL and PROFILE_PROJECT_REF"
     fi
@@ -5958,6 +6076,7 @@ image_manifest() {
         printf 'built=%s\n' "$(date -u +%FT%TZ)"
         printf 'features=%s\n' "$PROFILE_FEATURES"
         has_word "$PROFILE_FEATURES" go && printf 'go_version=%s\ngo_sha256=%s\n' "$PROFILE_GO_VERSION" "$PROFILE_GO_SHA256"
+        has_word "$PROFILE_FEATURES" opencode && printf 'opencode_version=%s\nopencode_sha256=%s\n' "$PROFILE_OPENCODE_VERSION" "$PROFILE_OPENCODE_SHA256"
         if [ "$PROFILE_LAYER" = core ]; then
             printf 'base=%s\n' "$BASE_NAME"
             printf 'base_sha512=%s\n' "$BASE_SHA512"
@@ -6344,6 +6463,27 @@ echo "CI_JOBVM: docker daemon proxied through $PROXY_IN_VM:$1"
 DOCKER
 }
 
+guest_opencode_install() {
+    # $1 = exact opencode version, $2 = the sha256 of its standalone Linux
+    # x64 binary. The official release tarball from github.com/sst/opencode
+    # — served from githubusercontent.com after the redirect, both on the
+    # allowlist — checked first against the release's own SHA256SUMS, then
+    # the unpacked binary against the pin here. One Bun-compiled ELF at
+    # /usr/local/bin/opencode (libc only: no Node, no npm, no bun runtime in
+    # the guest), recorded in /etc/ci-jobvm/opencode, and never fetched
+    # again by anything that runs this image.
+    guest_echo "opencode $1 (github.com/sst/opencode, digest-pinned)"
+    printf '%s\n' \
+        "run_step 'opencode download' curl -fsSL --retry 3 -o /tmp/opencode.tar.gz https://github.com/sst/opencode/releases/download/v$1/opencode-linux-x64.tar.gz" \
+        "run_step 'opencode release sums' curl -fsSL --retry 3 -o /tmp/opencode-sums https://github.com/sst/opencode/releases/download/v$1/SHA256SUMS" \
+        "run_step 'opencode tarball digest' sh -c 'cd /tmp && got=\$(sha256sum opencode.tar.gz | cut -d\" \" -f1) && want=\$(grep \" opencode-linux-x64.tar.gz\\\$\" opencode-sums | cut -d\" \" -f1) && [ -n \"\$want\" ] && [ \"\$got\" = \"\$want\" ] || { echo \"CI_JOBVM_IMAGE: FAIL opencode tarball digest (got \$got, want \$want)\"; systemctl poweroff; exit 1; }'" \
+        "run_step 'opencode unpack' sh -c 'rm -rf /tmp/opencode-unpack && mkdir -p /tmp/opencode-unpack && tar -xzf /tmp/opencode.tar.gz -C /tmp/opencode-unpack'" \
+        "echo '$2  /tmp/opencode-unpack/opencode' | sha256sum -c - >/dev/null || { echo 'CI_JOBVM_IMAGE: FAIL opencode digest'; systemctl poweroff; exit 1; }" \
+        "run_step 'opencode install' sh -c 'install -m 755 /tmp/opencode-unpack/opencode /usr/local/bin/opencode && rm -rf /tmp/opencode-unpack /tmp/opencode.tar.gz /tmp/opencode-sums'" \
+        "mkdir -p /etc/ci-jobvm && printf '%s\\n' '$1 $2' > /etc/ci-jobvm/opencode" \
+        "echo \"CI_JOBVM_IMAGE: opencode \$(opencode --version) (sha256-pinned)\""
+}
+
 guest_package_export() {
     # What the image contains, as dpkg knows it when the build is done and
     # before the cleanup: every installed package, `name=version`, sorted.
@@ -6441,6 +6581,7 @@ DEPENDENCIES
             pcsclite) ;;
             go) guest_go_install "$PROFILE_GO_VERSION" "$PROFILE_GO_SHA256" ;;
             docker) guest_docker_setup ;;
+            opencode) guest_opencode_install "$PROFILE_OPENCODE_VERSION" "$PROFILE_OPENCODE_SHA256" ;;
         esac
     done
     has_word "$PROFILE_FEATURES" rust && guest_toolchain_record "$PROFILE_RUST_TOOLCHAIN"
@@ -6484,6 +6625,7 @@ guest_feature_project() {
         pcsclite) has_word "$CORE_FEATURES" pcsclite || echo "apt_install $(feature_apt pcsclite)" ;;
         go) guest_go_install "$PROFILE_GO_VERSION" "$PROFILE_GO_SHA256" ;;
         docker) has_word "$CORE_FEATURES" docker || { echo "apt_install $(feature_apt docker)"; guest_docker_setup; } ;;
+        opencode) guest_opencode_install "$PROFILE_OPENCODE_VERSION" "$PROFILE_OPENCODE_SHA256" ;;
     esac
 }
 
@@ -6682,6 +6824,17 @@ if command -v docker >/dev/null 2>&1; then
     echo "CI_JOBVM_CHECK: docker $(timeout 60 runuser -u runner -- docker version --format '{{.Server.Version}}' 2>&1 | tr '\n' ' ')"
     echo "CI_JOBVM_CHECK: docker-info $(docker info --format '{{.ServerVersion}} {{.Driver}}' 2>&1 | tr '\n' ' ')"
 fi
+# OpenCode, when the image has it: the binary the runner sees, the image's
+# own record of it (/etc/ci-jobvm/opencode: version and sha256), and the
+# installed binary still digesting to that record. No network is needed.
+if command -v opencode >/dev/null 2>&1; then
+echo "CI_JOBVM_CHECK: opencode $(p opencode --version)"
+echo "CI_JOBVM_CHECK: opencode-file $(cat /etc/ci-jobvm/opencode 2>&1)"
+ocr=$(printf '%s  /usr/local/bin/opencode\n' "$(awk '{print $2}' /etc/ci-jobvm/opencode 2>/dev/null)" | sha256sum -c - >/dev/null 2>&1 && echo rc=0 || echo rc=1)
+echo "CI_JOBVM_CHECK: opencode-digest $ocr"
+else
+echo "CI_JOBVM_CHECK: opencode none (the image has no OpenCode)"
+fi
 # The check script, both outcomes, in a VM that has no network at all: in /
 # the image's own toolchain is the active one; under a pin no image can have
 # (1.23.45 was never released) it refuses — and installs nothing to help itself.
@@ -6781,6 +6934,15 @@ if man.get("rust_toolchain", ""):
     cm = get("check-missing")
     if not cm.startswith("rc=1") or "this repository pins 1.23.45" not in cm:
         bad.append(f"ci-jobvm-check-toolchain under a pin this image cannot have: {cm[:160]!r}, want rc=1 naming the pin")
+if man.get("opencode_version", ""):
+    ov = get("opencode")
+    if not re.search(r"v?" + re.escape(man["opencode_version"]) + r"(?![\w.])", ov):
+        bad.append(f"opencode: {ov[:120]!r}, want the pinned release {man['opencode_version']}")
+    rec = (get("opencode-file") or "").split()
+    if len(rec) != 2 or rec[0] != man["opencode_version"] or rec[1] != man["opencode_sha256"]:
+        bad.append(f"/etc/ci-jobvm/opencode is {get('opencode-file')[:120]!r}, want '{man['opencode_version']} {man['opencode_sha256']}'")
+    if not get("opencode-digest").startswith("rc=0"):
+        bad.append(f"/usr/local/bin/opencode does not digest to the recorded pin: {get('opencode-digest')[:80]!r}")
 # each cargo tool, by exactly the version the manifest names (name@X.Y.Z)
 reported = {}
 for item in get("tools").split("; "):
