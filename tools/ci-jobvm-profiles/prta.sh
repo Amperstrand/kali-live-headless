@@ -43,17 +43,27 @@ PRTA_OPENWRT_IMAGE=openwrt-24.10.1-x86-64-generic-ext4-combined.img.gz
 PRTA_OPENWRT_IMAGE_URL=https://downloads.openwrt.org/releases/24.10.1/targets/x86/64/openwrt-24.10.1-x86-64-generic-ext4-combined.img.gz
 PRTA_OPENWRT_IMAGE_SHA256=924e4b83a34d600914841d53df51bba930d4a56070032a30cba5bca87273c213
 # Debian: PRTA's URL says `latest`; this pins the dated snapshot `latest` named on
-# 2026-12-30, with the digest from that directory's SHA512SUMS (official; signed
-# release files not verified in this spike).
+# 2026-12-30 (20261217-2695) by its VERSIONED file name, with the digest from that
+# directory's SHA512SUMS — which cloud.debian.org publishes UNSIGNED (no .signatures
+# there): the check is the digest over TLS, nothing more; said plainly.
 PRTA_DEBIAN_SNAPSHOT=20261217-2695
 PRTA_DEBIAN_IMAGE=debian-12-generic-amd64.qcow2
-PRTA_DEBIAN_IMAGE_URL=https://cloud.debian.org/images/cloud/bookworm/20261217-2695/debian-12-generic-amd64.qcow2
+PRTA_DEBIAN_IMAGE_URL=https://cloud.debian.org/images/cloud/bookworm/20261217-2695/debian-12-generic-amd64-20261217-2695.qcow2
 PRTA_DEBIAN_IMAGE_SHA512=f06282cbd7cff52406d93e1bf205ec41c0d841bbac9664fc32044b148bb96033fff736655b5dff045f887927c41973ba7a697198af8ed6a6bca4ff38872f9ef9
 # The mint: cdk-mintd 0.18.0, run-local-tests.sh's CDK_VER default, built --locked with
 # FakeWallet and sqlite — the features TollGate's own tests/cloud-lab/Dockerfile.mint
 # uses. No publisher hash exists for the binary; the image records its own.
 PRTA_CDK_MINTD_VERSION=0.18.0
 PRTA_CDK_MINTD_FEATURES=fakewallet,sqlite
+# The three Amperstrand Python packages PRTA's requirements.txt names at @main, pinned to
+# the commits their main carried on 2026-12-31 (the hook rewrites @main to these before
+# pip sees the file, and refuses any @main left); cashu (the /opt/cashu-venv the tests
+# expect) at its PyPI version of that day. The PyPI closure itself is resolved at the
+# build and RECORDED (pip freeze, its digest in the record), not hash-pinned.
+PRTA_DEP_NOSTR_PUBLISH=20ca9ba1cd9536ccb6eee9f9f3d90ef734cad14e
+PRTA_DEP_TOLLGATE_LAB=34afaa872b117b12cd7705f34c1c67d84769150b
+PRTA_DEP_SHC_TOOLKIT=d18730aec7533c1918cb5e8c76895b5d114ffc8b
+PRTA_CASHU_VERSION=0.21.0
 # The entrypoints, fetched from this branch by digest (the URL names a branch; the
 # sha256 is the pin): prta-lab.sh, prta-receipt.py, prta-preflight.py.
 PRTA_RUNNER_URL_BASE=https://raw.githubusercontent.com/Amperstrand/kali-live-headless/ci-jobvm/prta-profile-20261230/tools/ci-jobvm-profiles

@@ -42,12 +42,13 @@ a command that exits 0 and sends none leaves status 125).
 | pin | value | verified how |
 |---|---|---|
 | PRTA | `3af856aa7ddd135103f0a51d10d8870fddf902ca` (upstream main; not the archived Amperstrand fork) | `git rev-parse origin/main` |
-| OpenWrt | 24.10.1 x86/64 `generic-ext4-combined.img.gz` · `924e4b83a34d600914841d53df51bba930d4a56070032a30cba5bca87273c213` | the release's own `sha256sums` (fetched; the hook checks the pin appears in the file it downloads). **`sha256sums.sig` not verified** in this spike |
-| Debian | bookworm `20261217-2695` `debian-12-generic-amd64.qcow2` · SHA512 `f06282cb…9ef9` | `…/latest/SHA512SUMS` (official); `latest` named `20261217-2695` on 2026-12-30. Signed release files not verified in this spike |
+| OpenWrt | 24.10.1 x86/64 `generic-ext4-combined.img.gz` · `924e4b83a34d600914841d53df51bba930d4a56070032a30cba5bca87273c213` | the release's own `sha256sums`, **GPG-verified 2026-12-31**: Good signature, "OpenWrt Build System (NitroKey3)", primary key `8A8BC12F46B836C0F9CDB36F1D53D1877742E911`; the pin line is in the signed file; the hook checks it appears in the file it downloads |
+| Debian | bookworm `20261217-2695` `debian-12-generic-amd64-20261217-2695.qcow2` (dated, versioned) · SHA512 `f06282cb…9ef9` | that directory's `SHA512SUMS` — **unsigned** (cloud.debian.org publishes no `.signatures` there): digest over TLS, nothing more; the hook checks the pin appears in it |
 | cdk-mintd | 0.18.0, `--no-default-features --features fakewallet,sqlite --locked` | `run-local-tests.sh`'s `CDK_VER` default; the features of TollGate's own `tests/cloud-lab/Dockerfile.mint`; `--locked` = the published Cargo.lock. No publisher hash exists for the binary: the image records its own |
 | the entrypoints | three sha256 in the profile | computed from the files on this branch (`prta-pin-runners.sh`); fetched from the branch URL, kept only at the digest |
 | the plan | PRTA's default local plan + `test_double_spend.py` + `test_edge_tokens.py`; **19 required tests** | the test names read at the pin; all module-level, so junit ids are `file::test` |
-| three Amperstrand Python packages | `nostr-publish`, `tollgate-lab`, `shc-toolkit` at `@main` in PRTA's requirements | **resolved at the image build and RECORDED** (`/etc/ci-jobvm/prta-pip-freeze.txt`), not pre-pinned — a follow-up |
+| three Amperstrand Python packages | `nostr-publish-file-metadata-action@20ca9ba1`, `tollgate-lab@34afaa87`, `shc-toolkit@d18730ae` (their `main` of 2026-12-31) | the hook rewrites PRTA's `@main` to these commits before pip sees the file and refuses any `@main` left |
+| `cashu` | 0.21.0 (PyPI, 2026-12-31) | pinned; the PyPI closure of PRTA's `>=` specs is resolved at the build and RECORDED (`pip freeze`, digest in the record), not hash-pinned |
 
 ## The one command (host side; needs the factory: `install`, `net-up`, `golden-prta.qcow2`)
 

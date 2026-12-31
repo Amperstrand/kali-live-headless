@@ -31,10 +31,14 @@ PRTA_OPENWRT_IMAGE_URL=https://downloads.openwrt.org/releases/24.10.1/targets/x8
 PRTA_OPENWRT_IMAGE_SHA256=924e4b83a34d600914841d53df51bba930d4a56070032a30cba5bca87273c213
 PRTA_DEBIAN_SNAPSHOT=20261217-2695
 PRTA_DEBIAN_IMAGE=debian-12-generic-amd64.qcow2
-PRTA_DEBIAN_IMAGE_URL=https://cloud.debian.org/images/cloud/bookworm/20261217-2695/debian-12-generic-amd64.qcow2
+PRTA_DEBIAN_IMAGE_URL=https://cloud.debian.org/images/cloud/bookworm/20261217-2695/debian-12-generic-amd64-20261217-2695.qcow2
 PRTA_DEBIAN_IMAGE_SHA512=f06282cbd7cff52406d93e1bf205ec41c0d841bbac9664fc32044b148bb96033fff736655b5dff045f887927c41973ba7a697198af8ed6a6bca4ff38872f9ef9
 PRTA_CDK_MINTD_VERSION=0.18.0
 PRTA_CDK_MINTD_FEATURES=fakewallet,sqlite
+PRTA_DEP_NOSTR_PUBLISH=20ca9ba1cd9536ccb6eee9f9f3d90ef734cad14e
+PRTA_DEP_TOLLGATE_LAB=34afaa872b117b12cd7705f34c1c67d84769150b
+PRTA_DEP_SHC_TOOLKIT=d18730aec7533c1918cb5e8c76895b5d114ffc8b
+PRTA_CASHU_VERSION=0.21.0
 PRTA_MIN_MEM_MB=3072
 PRTA_SCRATCH_MIN_GB=6
 PRTA_TEST_PLAN="tests/api/test_quote_persistence.py tests/api/test_lightning_backoff.py tests/api/test_payment_regression.py tests/api/test_mint_url_fuzzy.py tests/api/test_double_spend.py tests/api/test_edge_tokens.py"
@@ -76,6 +80,9 @@ record openwrt_version "$PRTA_OPENWRT_VERSION"
 record openwrt_image "$PRTA_OPENWRT_IMAGE"
 record openwrt_image_sha256 "$PRTA_OPENWRT_IMAGE_SHA256"
 run_step 'debian: download' curl -fsSL --retry 3 --max-time 1800 -o "$OPT/images/$PRTA_DEBIAN_IMAGE" "$PRTA_DEBIAN_IMAGE_URL"
+run_step 'debian: snapshot SHA512SUMS' curl -fsSL --retry 3 --max-time 120 -o /tmp/debian-SHA512SUMS "$(dirname "$PRTA_DEBIAN_IMAGE_URL")/SHA512SUMS"
+run_step 'debian: pin in SHA512SUMS' sh -c "grep -q '^$PRTA_DEBIAN_IMAGE_SHA512  ${PRTA_DEBIAN_IMAGE_URL##*/}\$' /tmp/debian-SHA512SUMS"
+rm -f /tmp/debian-SHA512SUMS
 run_step 'debian: digest' sh -c "printf '%s  %s\n' '$PRTA_DEBIAN_IMAGE_SHA512' '$OPT/images/$PRTA_DEBIAN_IMAGE' | sha512sum -c -"
 record debian_snapshot "$PRTA_DEBIAN_SNAPSHOT"
 record debian_image "$PRTA_DEBIAN_IMAGE"
@@ -105,12 +112,18 @@ record cdk_mintd_sha256 "$(sha256sum /opt/cdk-mintd/cdk-mintd | cut -d' ' -f1)"
 
 # 6. The two venvs run-local-tests.sh expects (its own paths): the test venv in the
 #    lab home, the cashu venv at /opt/cashu-venv. PRTA's requirements name three
-#    Amperstrand packages at @main — resolved here, at the build, and RECORDED (pip
-#    freeze), not pre-pinned: the README says so; pinning them is a follow-up.
+#    Amperstrand packages at @main: rewritten to the profile's commits before pip sees
+#    the file (any @main left refuses the step); the PyPI closure is resolved at the
+#    build and RECORDED (pip freeze, its digest in the record), not hash-pinned.
 GOLD=$OPT/home.golden
 run_step 'python: test venv' python3 -m venv "$GOLD/.tollgate-test-venv"
-run_step 'python: test venv requirements' sh -c "cd '$OPT/prta' && '$GOLD/.tollgate-test-venv/bin/pip' install --quiet --disable-pip-version-check -r requirements.txt"
-run_step 'python: cashu venv' sh -c "python3 -m venv /opt/cashu-venv && /opt/cashu-venv/bin/pip install --quiet --disable-pip-version-check cashu"
+run_step 'python: requirements pinned' sh -c "cd '$OPT/prta' && grep -q 'nostr-publish-file-metadata-action.git@main' requirements.txt && grep -q 'tollgate-lab.git@main' requirements.txt && grep -q 'shc-toolkit.git@main' requirements.txt && sed -e 's|nostr-publish-file-metadata-action.git@main|nostr-publish-file-metadata-action.git@$PRTA_DEP_NOSTR_PUBLISH|' -e 's|tollgate-lab.git@main|tollgate-lab.git@$PRTA_DEP_TOLLGATE_LAB|' -e 's|shc-toolkit.git@main|shc-toolkit.git@$PRTA_DEP_SHC_TOOLKIT|' requirements.txt > /tmp/prta-requirements.txt && ! grep -q '@main' /tmp/prta-requirements.txt"
+run_step 'python: test venv requirements' sh -c "cd '$OPT/prta' && '$GOLD/.tollgate-test-venv/bin/pip' install --quiet --disable-pip-version-check -r /tmp/prta-requirements.txt"
+run_step 'python: cashu venv' sh -c "python3 -m venv /opt/cashu-venv && /opt/cashu-venv/bin/pip install --quiet --disable-pip-version-check 'cashu==$PRTA_CASHU_VERSION' && /opt/cashu-venv/bin/cashu --version"
+record dep_nostr_publish "$PRTA_DEP_NOSTR_PUBLISH"
+record dep_tollgate_lab "$PRTA_DEP_TOLLGATE_LAB"
+record dep_shc_toolkit "$PRTA_DEP_SHC_TOOLKIT"
+record cashu_version "$PRTA_CASHU_VERSION"
 run_step 'python: record freeze' sh -c "'$GOLD/.tollgate-test-venv/bin/pip' freeze > /etc/ci-jobvm/prta-pip-freeze.txt && sha256sum /etc/ci-jobvm/prta-pip-freeze.txt | cut -d' ' -f1 | sed 's/^/pip_freeze_sha256=/' >> '$REC'"
 run_step 'python: the modules the tests import' sh -c "'$GOLD/.tollgate-test-venv/bin/python' -c 'import pytest, coincurve, cbor2, requests, paramiko, yaml, httpx'"
 
