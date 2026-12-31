@@ -293,6 +293,140 @@ if [ -r "$REPO_DIR/config" ]; then
   fi
 fi
 
+# The fingerprint SET the image must carry, resolved exactly as build.sh
+# resolves it (AUTHORIZED_KEYS_FILE from the environment or ./config, else
+# SSH_PUBKEY_PATH + SSH_EXTRA_PUBKEYS) — through the same function, so the
+# content stage compares the shipped file against what the build was asked
+# to bake. stage-b compares the set AND the count: the old single-fingerprint
+# compare false-failed every build with an extra key, and `ssh-keygen -lf`
+# on a whole file silently skips a line it cannot parse (count-zero lesson).
+KEYS_FPS_EXPECTED=""
+KEYS_N_EXPECTED=0
+if [ -r "$REPO_DIR/config" ] && command -v ssh-keygen >/dev/null 2>&1; then
+  rm -f "$SCRATCH/keys-expected"
+  # env wins over the config line, as in build.sh (captured before the source)
+  # shellcheck disable=SC1091
+  if ( _env_akf="${AUTHORIZED_KEYS_FILE:-}"
+       source "$REPO_DIR/lib/common.sh"; klh_load_config "$REPO_DIR/config"
+       AUTHORIZED_KEYS_FILE="${_env_akf:-${AUTHORIZED_KEYS_FILE:-}}"
+       klh_stage_authorized_keys "$SCRATCH/keys-expected" >/dev/null ) 2>"$SCRATCH/keys-expected.err" \
+     && KEYS_FPS_EXPECTED=$(LC_ALL=C ssh-keygen -lf "$SCRATCH/keys-expected" 2>/dev/null | sed 's/^ *[0-9]* //' | LC_ALL=C sort) \
+     && [ -n "$KEYS_FPS_EXPECTED" ]; then
+    KEYS_N_EXPECTED=$(printf '%s\n' "$KEYS_FPS_EXPECTED" | wc -l)
+    record pass "configured key list resolves" "$KEYS_N_EXPECTED key(s)"
+  elif grep -q -E 'not a public key line|carriage return|is empty|no key line' "$SCRATCH/keys-expected.err" 2>/dev/null; then
+    # the list exists but does not parse — build.sh would refuse it too
+    record fail "configured key list parses" "$(head -1 "$SCRATCH/keys-expected.err" 2>/dev/null)"
+  else
+    # a path this host cannot read (an ISO built elsewhere): nothing to compare against
+    record skip "configured key list resolves" "$(head -1 "$SCRATCH/keys-expected.err" 2>/dev/null)"
+  fi
+else
+  record skip "configured key list resolves" "no config or no ssh-keygen"
+fi
+
+# ---- authorized_keys as a build input (kali-live-headless#104) -------------
+# klh_stage_authorized_keys (lib/common.sh) is what build.sh calls; these
+# fixtures drive THAT function: the committed fleet list must parse; an
+# override must replace (not extend) the legacy list, byte for byte; a bad
+# line must be refused with its file:line; a private key file must be
+# refused without leaking its body; and the legacy concatenation must stay
+# byte-identical to what it always was. Throwaway keys are generated here so
+# the parse is real and nothing depends on an operator's key ring.
+if command -v ssh-keygen >/dev/null 2>&1; then
+  AKD="$SCRATCH/keys"; mkdir -p "$AKD"
+  for _i in 1 2 3; do ssh-keygen -q -t ed25519 -N '' -C "klh-test-$_i" -f "$AKD/k$_i" >/dev/null 2>&1; done
+  if [ -s "$REPO_DIR/keys/authorized_keys" ]; then
+    if _fps=$(bash -c 'source "$1/lib/common.sh"; klh_authorized_keys_check "$1/keys/authorized_keys"' _ "$REPO_DIR" 2>/dev/null) && [ "$(printf '%s\n' "$_fps" | wc -l)" -ge 11 ]; then
+      record pass "keys/authorized_keys: the committed fleet list parses" "$(printf '%s\n' "$_fps" | wc -l) keys"
+    else
+      record fail "keys/authorized_keys: the committed fleet list parses" "every line must be a public key"
+    fi
+    # a relative AUTHORIZED_KEYS_FILE resolves against the repo root from any cwd
+    ( cd / && AUTHORIZED_KEYS_FILE=keys/authorized_keys SSH_PUBKEY_PATH="" SSH_EXTRA_PUBKEYS="" \
+        klh_stage_authorized_keys "$AKD/relative" >/dev/null 2>&1 ) \
+      && cmp -s "$AKD/relative" "$REPO_DIR/keys/authorized_keys" \
+      && record pass "AUTHORIZED_KEYS_FILE: relative path resolves against the repo root" \
+      || record fail "AUTHORIZED_KEYS_FILE: relative path resolves against the repo root"
+  else
+    record fail "keys/authorized_keys present" "the committed fleet list is missing"
+  fi
+  # the override REPLACES the legacy list and is baked verbatim (comments kept)
+  { echo "# a comment line"; cat "$AKD/k1.pub"; echo; cat "$AKD/k2.pub"; } > "$AKD/list.ak"
+  _fps=$( AUTHORIZED_KEYS_FILE="$AKD/list.ak" SSH_PUBKEY_PATH="$AKD/k3.pub" SSH_EXTRA_PUBKEYS="" \
+          klh_stage_authorized_keys "$AKD/out" 2>/dev/null )
+  if [ "$(printf '%s\n' "$_fps" | wc -l)" = 2 ] && printf '%s\n' "$_fps" | grep -q 'klh-test-1' \
+     && printf '%s\n' "$_fps" | grep -q 'klh-test-2' && ! printf '%s\n' "$_fps" | grep -q 'klh-test-3' \
+     && cmp -s "$AKD/out" "$AKD/list.ak" && [ "$(stat -c %a "$AKD/out")" = 600 ]; then
+    record pass "AUTHORIZED_KEYS_FILE: override baked verbatim, SSH_PUBKEY_PATH ignored" "2 fingerprints logged"
+  else
+    record fail "AUTHORIZED_KEYS_FILE: override baked verbatim, SSH_PUBKEY_PATH ignored" "got: $(printf '%s' "$_fps")"
+  fi
+  # negative controls — each must die with the reason, naming file:line
+  ak_refuse() { # description file want-in-message (the file's basename must be named too)
+    local desc=$1 f=$2 want=$3 out rc
+    out=$( AUTHORIZED_KEYS_FILE="$f" SSH_PUBKEY_PATH="$AKD/k1.pub" SSH_EXTRA_PUBKEYS="" \
+           klh_stage_authorized_keys "$AKD/refuse" 2>&1 )
+    rc=$?
+    if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q -F -- "$want" \
+       && printf '%s\n' "$out" | grep -q -F -- "$(basename "$f")"; then
+      record pass "AUTHORIZED_KEYS_FILE: $desc"
+    else
+      record fail "AUTHORIZED_KEYS_FILE: $desc" "rc=$rc, message: $(printf '%s\n' "$out" | grep -m1 ERROR)"
+    fi
+  }
+  { cat "$AKD/k1.pub"; echo "this is not a key"; } > "$AKD/bad.ak"
+  ak_refuse "a bad line is refused with file:line" "$AKD/bad.ak" "bad.ak:2: not a public key line"
+  ak_refuse "a private key file is refused" "$AKD/k1" "k1:1: not a public key line"
+  _body=$(sed -n 2p "$AKD/k1")
+  out=$( AUTHORIZED_KEYS_FILE="$AKD/k1" klh_stage_authorized_keys "$AKD/refuse" 2>&1 )
+  case "$out" in
+    *"$_body"*) record fail "AUTHORIZED_KEYS_FILE: a refused private key leaves its body out of the message" ;;
+    *)          record pass "AUTHORIZED_KEYS_FILE: a refused private key leaves its body out of the message" ;;
+  esac
+  printf '%s\r\n' "$(cat "$AKD/k1.pub")" > "$AKD/crlf.ak"
+  ak_refuse "a CRLF line is refused" "$AKD/crlf.ak" "crlf.ak:1: carriage return"
+  : > "$AKD/empty.ak"
+  ak_refuse "an empty file is refused" "$AKD/empty.ak" "authorized keys file is empty"
+  printf '# only a comment\n\n' > "$AKD/comments.ak"
+  ak_refuse "a comments-only file is refused" "$AKD/comments.ak" "has no key line"
+  ak_refuse "a missing file is refused" "$AKD/does-not-exist.ak" "AUTHORIZED_KEYS_FILE not found"
+  # the legacy list: byte for byte the concatenation it always was, and now
+  # checked too (a garbage extra file used to be baked silently)
+  cat "$AKD/k1.pub" "$AKD/k2.pub" "$AKD/k3.pub" > "$AKD/legacy.want"
+  _fps=$( AUTHORIZED_KEYS_FILE="" SSH_PUBKEY_PATH="$AKD/k1.pub" SSH_EXTRA_PUBKEYS="$AKD/k2.pub $AKD/k3.pub" \
+          klh_stage_authorized_keys "$AKD/legacy" 2>/dev/null )
+  if [ "$(printf '%s\n' "$_fps" | wc -l)" = 3 ] && cmp -s "$AKD/legacy" "$AKD/legacy.want" && [ "$(stat -c %a "$AKD/legacy")" = 600 ]; then
+    record pass "legacy SSH_PUBKEY_PATH + SSH_EXTRA_PUBKEYS: byte-identical concatenation" "3 keys"
+  else
+    record fail "legacy SSH_PUBKEY_PATH + SSH_EXTRA_PUBKEYS: byte-identical concatenation"
+  fi
+  echo "garbage" > "$AKD/bad.pub"
+  out=$( AUTHORIZED_KEYS_FILE="" SSH_PUBKEY_PATH="$AKD/k1.pub" SSH_EXTRA_PUBKEYS="$AKD/bad.pub" \
+         klh_stage_authorized_keys "$AKD/legacy-bad" 2>&1 )
+  rc=$?
+  [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q 'bad.pub:1: not a public key line' \
+    && record pass "legacy list: a garbage extra key file is refused (was baked silently)" \
+    || record fail "legacy list: a garbage extra key file is refused (was baked silently)" "rc=$rc out=$(printf '%s' "$out" | head -1)"
+  # a .pub without its trailing newline glues the next key onto its line —
+  # the glued line still PARSES (the second key becomes the first one's
+  # comment), so only the key COUNT sees it: 2 source keys, 1 shipped line
+  printf '%s' "$(cat "$AKD/k1.pub" | tr -d '\n')" > "$AKD/nonl.pub"
+  out=$( AUTHORIZED_KEYS_FILE="" SSH_PUBKEY_PATH="$AKD/nonl.pub" SSH_EXTRA_PUBKEYS="$AKD/k2.pub" \
+         klh_stage_authorized_keys "$AKD/legacy-glued" 2>&1 )
+  rc=$?
+  [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q '2 key(s) in the source files became 1' \
+    && record pass "legacy list: a source without trailing newline (glued keys) is refused" \
+    || record fail "legacy list: a source without trailing newline (glued keys) is refused" "rc=$rc out=$(printf '%s' "$out" | head -1)"
+  out=$( AUTHORIZED_KEYS_FILE="" SSH_PUBKEY_PATH="" SSH_EXTRA_PUBKEYS="" klh_stage_authorized_keys "$AKD/none" 2>&1 )
+  rc=$?
+  [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'SSH_PUBKEY_PATH not set' \
+    && record pass "no key source at all is refused with the knob named" \
+    || record fail "no key source at all is refused with the knob named" "rc=$rc"
+else
+  record skip "authorized_keys build input" "ssh-keygen not available"
+fi
+
 # generate + structurally validate an NM profile via the shared generator
 GEN="$REPO_DIR/overlay/kali-config/common/includes.chroot/usr/local/sbin/kali-live-headless-wifi-gen"
 if [ -r "$REPO_DIR/config" ] && command -v python3 >/dev/null && [ -x "$GEN" ]; then

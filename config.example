@@ -40,6 +40,14 @@ SSH_PUBKEY_PATH=~/.ssh/id_ed25519.pub
 # Optional: extra public keys (space-separated) merged into authorized_keys
 # (useful for a dedicated test key)
 SSH_EXTRA_PUBKEYS=
+# Or bake a whole authorized_keys file VERBATIM instead of the two lines
+# above: one public key per line, '#' comments allowed. Relative paths
+# resolve against the repo root. Every line must parse as a public key or
+# the build stops, and the build log/manifest list the fingerprints baked.
+# keys/authorized_keys is the committed fleet list — copy it to supply your
+# own. (Same as ./build.sh --authorized-keys FILE or the environment
+# variable of the same name; the environment wins over this line.)
+#AUTHORIZED_KEYS_FILE=keys/authorized_keys
 
 # --- Boot behavior ------------------------------------------------------
 # Default boot-menu entry (auto-boots after 5s in any case):

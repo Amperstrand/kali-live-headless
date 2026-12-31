@@ -126,9 +126,17 @@ else
       record pass "skel authorized_keys shipped"
       [ "$(sq %a etc/skel/.ssh)" = "700" ] && record pass "skel .ssh mode 0700" || record fail "skel .ssh mode 0700"
       [ "$(sq %a "$ak")" = "600" ] && record pass "skel authorized_keys mode 0600" || record fail "skel authorized_keys mode 0600"
-      if [ -n "$PUBKEY_FP_EXPECTED" ]; then
-        AK_FP=$(sudo ssh-keygen -lf "$SQ_MNT/$ak" 2>/dev/null | sed 's/^ *[0-9]* //')
-        [ "$AK_FP" = "$PUBKEY_FP_EXPECTED" ] && record pass "authorized_keys fingerprint matches config" || record fail "authorized_keys fingerprint matches config"
+      if [ -n "$KEYS_FPS_EXPECTED" ]; then
+        # the SET and the COUNT: ssh-keygen -lf on a whole file skips a line it
+        # cannot parse and still exits 0, so a fingerprint compare alone can
+        # pass over a dropped or mangled key (kali-live-headless#104)
+        AK_FP=$(LC_ALL=C sudo ssh-keygen -lf "$SQ_MNT/$ak" 2>/dev/null | sed 's/^ *[0-9]* //' | LC_ALL=C sort)
+        AK_N=$(sudo grep -cv '^[[:space:]]*\(#\|$\)' "$SQ_MNT/$ak" 2>/dev/null || true)
+        if [ "$AK_FP" = "$KEYS_FPS_EXPECTED" ] && [ "${AK_N:-0}" = "$KEYS_N_EXPECTED" ]; then
+          record pass "authorized_keys fingerprint set matches the configured list" "$KEYS_N_EXPECTED key(s)"
+        else
+          record fail "authorized_keys fingerprint set matches the configured list" "shipped ${AK_N:-?} key(s), want $KEYS_N_EXPECTED: $(printf '%s' "$AK_FP" | tr '\n' ';')"
+        fi
       fi
     else record fail "skel authorized_keys shipped"; fi
 
