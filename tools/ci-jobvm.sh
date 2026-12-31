@@ -47,6 +47,7 @@
 #   tools/ci-jobvm.sh clean [--repo OWNER/NAME]
 #   tools/ci-jobvm.sh shell --profile FILE [--dir CHECKOUT] [--smp N] [--mem MB]
 #                       [--max-lifetime S] [--layer-tmpfs] [--import NAME=FILE]...
+#                       [--no-egress] [--evidence DIR [--evidence-out FILE]]
 #                       [--ram-limit-gb N] [-- COMMAND…]
 #   tools/ci-jobvm.sh fuzz [SECONDS] [--seed N] [--min-cases N]
 #   tools/ci-jobvm.sh --self-test
@@ -181,6 +182,18 @@
 #               goes. The VM's layer is in memory for it, as with --layer-tmpfs.
 #               An image holds no credential: every session imports what it
 #               needs, every time it boots.
+#   --no-egress  for shell with a command: no proxy, no allowlist, no
+#               guestfwd — the VM has nothing to connect to (as a
+#               verification boot). The namespace and the tunnel gate stay.
+#   --evidence DIR  for shell with a command: a directory of the guest's,
+#               absolute and plain, that the guest hands out as it ends —
+#               tarred to the VM's data port (the one a job VM's runner logs
+#               leave by, at most 64 MB), written by QEMU to a file on the
+#               host's disk and taken by root once the VM is gone, as
+#               --evidence-out FILE (default: $STORE/logs/<vm id>-evidence.tgz),
+#               mode 600, its bytes and sha256 said. Nothing reads it as
+#               anything but bytes to be checked; a command that exits 0 and
+#               sends none leaves the shell's status 125, said why.
 #   --        for shell: what follows is the command the VM runs
 #   --label   extra runner label (repeatable). Jobs target ONE run: its
 #               session label is part of the address:
@@ -351,6 +364,9 @@ IMPORTS=()                # `shell --import NAME=FILE`: what the session sends i
 IMPORT_MAX_BYTES=4194304  # an import is a credential or a config, not a checkout: at most 4 MiB
 IMPORT_PORT=ci-jobvm-import   # the virtio-serial port the guest reads its imports from
 SHELL_TMPFS=              # `shell --layer-tmpfs`: the VM's layer on a bounded, noswap tmpfs of this run's, as a job VM's is
+SHELL_NO_EGRESS=          # `shell --no-egress`: no proxy, no allowlist, no guestfwd
+SHELL_EVIDENCE=           # `shell --evidence DIR`: the guest directory the VM hands out as it ends
+SHELL_EVIDENCE_OUT=       # `shell --evidence-out FILE`: where root keeps it (default: the store's logs/)
 CONSOLE_SEEN=0            # `shell`: console lines already streamed
 CONSOLE_ON=''             # `shell`: set once the guest's first CI_JOBVM: line was seen
 CONSOLE_STOP=''           # `shell`: a command's exit line — the console is shown up to it
@@ -1134,6 +1150,9 @@ case "$rc" in ''|*[!0-9]*) rc=125 ;; esac
 rm -f /run/ci-jobvm-shell.rc
 echo
 echo "CI_JOBVM_SHELL: exit $rc"
+SHELL
+        guest_evidence_export
+        cat <<'SHELL'
 systemctl poweroff
 SHELL
     else
@@ -2319,6 +2338,76 @@ shell_layer_in_ram() {
     [ -n "$SHELL_TMPFS" ] || [ ${#IMPORTS[@]} -gt 0 ]
 }
 
+guest_evidence_export() {
+    # `shell --evidence DIR`: the directory the command left (the guest's, said by the
+    # host: an absolute, plain path) leaves the VM as data through its second serial
+    # port — the one a job VM's runner logs leave by — into a file on the host's disk.
+    # The host keeps what arrives only after checking it (evidence_keep). Over 64 MB
+    # is not sent — said on the console, with the size. Nothing is emitted without
+    # --evidence, so every other shell's start-up script is as it was.
+    [ -n "${SHELL_EVIDENCE:-}" ] || return 0
+    printf 'evidence_dir=%s\n' "$(sh_word "$SHELL_EVIDENCE")"
+    cat <<EVIDENCE
+diag_port=/dev/serial/by-id/virtio-ports/$DIAG_PORT
+diag_wait=0
+while [ ! -e "\$diag_port" ] && [ "\$diag_wait" -lt 100 ]; do sleep 0.1; diag_wait=\$((diag_wait + 1)); done
+if [ ! -e "\$diag_port" ]; then
+    for diag_dev in /sys/class/virtio-ports/*; do
+        [ -r "\$diag_dev/name" ] && [ "\$(cat "\$diag_dev/name")" = "$DIAG_PORT" ] && diag_port=/dev/\$(basename "\$diag_dev")
+    done
+fi
+if [ ! -e "\$diag_port" ]; then
+    echo "CI_JOBVM: evidence not sent: no serial port for $DIAG_PORT"
+elif [ ! -d "\$evidence_dir" ]; then
+    echo "CI_JOBVM: evidence not sent: \$evidence_dir does not exist"
+else
+    ev_mb=\$(du -sm "\$evidence_dir" | cut -f1)
+    if [ "\${ev_mb:-0}" -gt 64 ]; then
+        echo "CI_JOBVM: evidence not sent: \${ev_mb} MB in \$evidence_dir, over 64 MB"
+    elif tar -C / -czf /tmp/ci-jobvm-evidence.tgz "\${evidence_dir#/}" 2>/tmp/ci-jobvm-evidence.err; then
+        ev_bytes=\$(wc -c < /tmp/ci-jobvm-evidence.tgz)
+        if cat /tmp/ci-jobvm-evidence.tgz > "\$diag_port"; then
+            echo "CI_JOBVM: evidence sent: \$ev_bytes bytes of \$evidence_dir to \$diag_port"
+        else
+            echo "CI_JOBVM: evidence not sent: writing to \$diag_port failed"
+        fi
+    else
+        echo "CI_JOBVM: evidence not sent: tar failed (\$(head -1 /tmp/ci-jobvm-evidence.err))"
+    fi
+    rm -f /tmp/ci-jobvm-evidence.tgz /tmp/ci-jobvm-evidence.err
+fi
+EVIDENCE
+}
+
+evidence_keep() {
+    # $1 = the file QEMU wrote the guest's evidence to; $2 = the VM's id. Asked for with
+    # --evidence: root takes the file (the VM is gone; nothing writes it again), checks
+    # it is a gzip archive, and keeps it where --evidence-out says (default: the store's
+    # logs/), mode 600, saying its bytes and sha256. What arrives is untrusted: nothing
+    # reads it as anything but bytes to be checked — the caller's verifier does the rest.
+    # Not asked for: nothing was made, nothing is kept, true. No file or not a gzip:
+    # said, and false — cmd_shell turns a 0 into 125 for it.
+    local f=$1 id=$2 out= bytes=
+    [ -n "${SHELL_EVIDENCE:-}" ] || return 0
+    if [ ! -s "$f" ]; then
+        note "evidence: none reached the host (--evidence $SHELL_EVIDENCE was asked for; the console above says why)"
+        return 1
+    fi
+    chown root:root "$f" && chmod 600 "$f" || { rm -f "$f"; die "could not take the evidence file $f"; }
+    if ! gzip -t "$f" 2>/dev/null; then
+        note "evidence: what arrived is not a gzip archive — deleted"
+        rm -f "$f"
+        return 1
+    fi
+    out=${SHELL_EVIDENCE_OUT:-$STORE/logs/$id-evidence.tgz}
+    [ -z "$SHELL_EVIDENCE_OUT" ] || install -d -m 700 "$(dirname "$out")"
+    mv "$f" "$out" || die "could not keep the evidence at $out"
+    chmod 600 "$out"
+    bytes=$(stat -c %s "$out")
+    note "evidence: $bytes bytes, sha256 $(sha256sum "$out" | cut -d' ' -f1), kept at $out (what the guest sent: bytes to be checked, nothing more)"
+    return 0
+}
+
 cmd_shell() {
     need_root
     need_cmds qemu-system-x86_64 qemu-img genisoimage nc socat python3 git tar
@@ -2371,24 +2460,32 @@ cmd_shell() {
     install -d -m 700 -o "$VM_USER" -g "$VM_USER" "$dir"
     n=$(checkout_tar "$dir_abs" "$dir/$SHELL_TARBALL" "$dir/list")
     port=$(free_port)
+    # --no-egress: no proxy and no guestfwd — the port is not given to the VM at all
+    [ -z "$SHELL_NO_EGRESS" ] || port=
     if [ "$mode" = command ]; then
         guest_script_shell "$port" command "${SHELL_CMD[@]}" > "$dir/user-data"
     else
         guest_script_shell "$port" shell "${TERM:-linux}" "$(stty size </dev/tty 2>/dev/null || true)" > "$dir/user-data"
     fi
     make_seed "$dir"
-    prepare_allowlist
-    start_proxy "$port" "$dir/egress.log"
-    sleep 0.5
-    kill -0 "$PROXY_PID" 2>/dev/null || die "the egress proxy did not start"
-    if shell_layer_in_ram; then
-        note "local mode, the $PROFILE image (built $(man_get "${img%.qcow2}.manifest" built | sed 's/^$/unknown/')), ${SMP} vCPU / ${MEM} MB; $n entries of $dir_abs copied in — nothing comes back; layer in memory: $dir (a tmpfs of at most $((RAM_LIMIT_MB / 1024)) GiB, noswap)"
-    else
-        note "local mode, the $PROFILE image (built $(man_get "${img%.qcow2}.manifest" built | sed 's/^$/unknown/')), ${SMP} vCPU / ${MEM} MB; $n entries of $dir_abs copied in — nothing comes back; layer on disk: $dir"
+    if [ -z "$SHELL_NO_EGRESS" ]; then
+        prepare_allowlist
+        start_proxy "$port" "$dir/egress.log"
+        sleep 0.5
+        kill -0 "$PROXY_PID" 2>/dev/null || die "the egress proxy did not start"
     fi
-    note "egress: the job's boundary ($ALLOWLIST); the VM ends after ${MAX_LIFETIME} s at most$( [ "$mode" = shell ] && printf ' — or earlier: leaving the shell makes it power off; Ctrl-A x ends it from here')"
+    if shell_layer_in_ram; then
+        note "local mode, the $PROFILE image (built $(man_get "${img%.qcow2}.manifest" built | sed 's/^$/unknown/')), ${SMP} vCPU / ${MEM} MB; $n entries of $dir_abs copied in — nothing comes back$( [ -n "$SHELL_EVIDENCE" ] && printf ' but %s' "$SHELL_EVIDENCE"); layer in memory: $dir (a tmpfs of at most $((RAM_LIMIT_MB / 1024)) GiB, noswap)"
+    else
+        note "local mode, the $PROFILE image (built $(man_get "${img%.qcow2}.manifest" built | sed 's/^$/unknown/')), ${SMP} vCPU / ${MEM} MB; $n entries of $dir_abs copied in — nothing comes back$( [ -n "$SHELL_EVIDENCE" ] && printf ' but %s' "$SHELL_EVIDENCE"); layer on disk: $dir"
+    fi
+    if [ -n "$SHELL_NO_EGRESS" ]; then
+        note "egress: none (--no-egress: no proxy, no allowlist, no guestfwd — the VM has nothing to connect to); the VM ends after ${MAX_LIFETIME} s at most"
+    else
+        note "egress: the job's boundary ($ALLOWLIST); the VM ends after ${MAX_LIFETIME} s at most$( [ "$mode" = shell ] && printf ' — or earlier: leaving the shell makes it power off; Ctrl-A x ends it from here')"
+    fi
     [ ${#IMPORTS[@]} -eq 0 ] || note "imports: ${#IMPORTS[@]} file(s) go in after boot, when the guest says it reads its port — never before, never on the seed disc"
-    start_vm "$dir" "$port" "" "$tty" "${IMPORTS[0]:+import}"
+    start_vm "$dir" "$port" "${SHELL_EVIDENCE:+$dir/evidence.tgz}" "$tty" "${IMPORTS[0]:+import}"
     [ -z "${RAM_MOUNT:-}" ] || cp -f "$dir/qemu.pid" "$SHELL_RUNS/$id.tmpfs.pid"    # a layer in memory: the one-at-a-time marker lives on the disk
     # the console up to the command's exit line; the VM's own shutting down is not shown
     CONSOLE_STOP=''; [ "$mode" != command ] || CONSOLE_STOP='CI_JOBVM_SHELL: exit '
@@ -2412,6 +2509,10 @@ cmd_shell() {
     [ -z "$SHELL_ENDED" ] || note "the VM was ended: $SHELL_ENDED"
     # a layer in memory: how much it held, said before it is gone (as a job's is)
     [ -z "${RAM_MOUNT:-}" ] || layer_size_line "$dir"
+    # --evidence: what the guest handed out, taken by root before its directory goes
+    if [ "$mode" = command ] && ! evidence_keep "$dir/evidence.tgz" "$id"; then
+        [ "$code" != 0 ] || code=125    # a command that exited 0 and sent no evidence: incomplete, said above
+    fi
     teardown_vm "$dir" no-log
     rm -f "$SHELL_RUNS/$id.tmpfs.pid"
     kill "$PROXY_PID" 2>/dev/null || true
@@ -6188,6 +6289,18 @@ while [ $# -gt 0 ]; do
         --layer-tmpfs)
             [ "$cmd" = shell ] || { printf 'ci-jobvm: --layer-tmpfs is an option of shell, not of %s\n\n' "$cmd" >&2; usage; }
             SHELL_TMPFS=1; shift ;;
+        --no-egress)
+            [ "$cmd" = shell ] || { printf 'ci-jobvm: --no-egress is an option of shell, not of %s\n\n' "$cmd" >&2; usage; }
+            SHELL_NO_EGRESS=1; shift ;;
+        --evidence)
+            # what the guest hands out as it ends; checked by cmd_shell, whole
+            [ "$cmd" = shell ] || { printf 'ci-jobvm: --evidence is an option of shell, not of %s\n\n' "$cmd" >&2; usage; }
+            [ $# -ge 2 ] || usage
+            SHELL_EVIDENCE=${2:?}; shift 2 ;;
+        --evidence-out)
+            [ "$cmd" = shell ] || { printf 'ci-jobvm: --evidence-out is an option of shell, not of %s\n\n' "$cmd" >&2; usage; }
+            [ $# -ge 2 ] || usage
+            SHELL_EVIDENCE_OUT=${2:?}; shift 2 ;;
         --) [ "$cmd" = shell ] || { printf 'ci-jobvm: unknown option for %s: --\n\n' "$cmd" >&2; usage; }
             # a `--` with nothing after it is neither a command nor "no -- at all"
             [ $# -ge 2 ] || { printf 'ci-jobvm: nothing follows -- : give the command the VM runs, or no -- at all for a shell\n\n' >&2; usage; }
@@ -6218,6 +6331,22 @@ fi
 # --dir is nobody else's — all refused here, whole, before anything is made.
 if [ "$cmd" = shell ]; then
     [ -n "$PROFILE_FILE" ] || { printf 'ci-jobvm: shell needs --profile FILE — the project whose image the VM boots\n\n' >&2; usage; }
+    # --no-egress and --evidence are for a command, never for an interactive shell; the
+    # directory is absolute and plain (it is written into the guest's start-up script);
+    # --evidence-out names nothing without --evidence. Refused here, whole.
+    if [ -n "$SHELL_NO_EGRESS$SHELL_EVIDENCE" ] && [ "${#SHELL_CMD[@]}" -eq 0 ]; then
+        printf 'ci-jobvm: --no-egress and --evidence are for a shell with a command (after --), not for an interactive shell\n\n' >&2; usage
+    fi
+    if [ -n "$SHELL_EVIDENCE" ]; then
+        case "$SHELL_EVIDENCE" in
+            /*) ;;
+            *) printf 'ci-jobvm: --evidence DIR must be absolute: %s\n\n' "$SHELL_EVIDENCE" >&2; usage ;;
+        esac
+        printf '%s\n' "$SHELL_EVIDENCE" | grep -qE '^/[A-Za-z0-9._/-]*$' && ! printf '%s\n' "$SHELL_EVIDENCE" | grep -qE '/\.\.(/|$)' \
+            || { printf 'ci-jobvm: --evidence DIR must be a plain path (letters, digits, . _ - and /; no ..): %s\n\n' "$SHELL_EVIDENCE" >&2; usage; }
+    elif [ -n "$SHELL_EVIDENCE_OUT" ]; then
+        printf 'ci-jobvm: --evidence-out is for a shell with --evidence\n\n' >&2; usage
+    fi
 elif [ -n "$SHELL_DIR" ]; then
     printf 'ci-jobvm: --dir is an option of shell, not of %s\n\n' "$cmd" >&2; usage
 fi
