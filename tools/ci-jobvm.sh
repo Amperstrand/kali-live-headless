@@ -239,6 +239,8 @@
 #   CI_JOBVM_RAM_MOUNT  /run/ci-jobvm            each run mounts its own bounded tmpfs (its layers and
 #                                            seeds; size = the limit) below this, and unmounts it at exit
 #   CI_JOBVM_LIB      /usr/local/lib/ci-jobvm    the proxy + allowlist the VM user runs
+#                      start_proxy says on the console which list the proxy was started on
+#                      (`egress proxy: started on <file> (N entries)`): the installed default, or the run's
 #   CI_JOBVM_NS       ci-jobvm                   the network namespace
 #   CI_JOBVM_WG_KEY   /etc/wireguard/wgci.key    this machine's tunnel key (wg genkey)
 #   CI_JOBVM_WG_ADDR  10.99.2.2                  this machine's /32 in the CI
@@ -811,6 +813,15 @@ start_proxy() {
     # list, the proxy held another.)
     local list=$LIB/ci-jobvm-allow.list
     [ "$ALLOWLIST" = "$LIB/ci-jobvm-allow.list.run" ] && list=$ALLOWLIST
+    # The line says which list that is — on the console, where the launcher
+    # reads it. #106 made the proxy take the run's list; a ci-jobvm.sh from
+    # before it announces the run's list just the same and starts the proxy
+    # on another (seen 2027-01-01 on hp-tg01: the log said 21 entries, the
+    # proxy denied pypi.org — the installed tool was five days behind main,
+    # and nothing on the console told the two apart). A launcher that cannot
+    # patch the installed tool — it is never patched — reads this line, or
+    # its absence, and knows.
+    note "egress proxy: started on $list ($(grep -cvE '^[[:space:]]*(#|$)' "$list") entries)"
     as_vm_user
     "${VM_LAUNCH[@]}" python3 "$LIB/ci-jobvm-egress.py" --listen "127.0.0.1:$1" \
         --allow "$list" 2>>"$2" &
@@ -3838,9 +3849,13 @@ EOS
     [ "$(stat -c %a "$tmp/lib/ci-jobvm-allow.list.run")" = 644 ] || die "self-test: the run's list is not one the unprivileged proxy can read (mode $(stat -c %a "$tmp/lib/ci-jobvm-allow.list.run"))"
     ! grep -qx 'self-test-added.example' "$tmp/lib/ci-jobvm-allow.list" || die "self-test: the run's addition went into the installed default"
     ( PATH="$stub:$PATH" LIB=$tmp/lib VM_PATH="$stub:$VM_PATH" ALLOWLIST=$tmp/lib/ci-jobvm-allow.list.run
-      start_proxy 3128 "$tmp/chain/egress.log"; p=$PROXY_PID; sleep 0.3; kill "$p" 2>/dev/null; wait "$p" 2>/dev/null || true )
+      start_proxy 3128 "$tmp/chain/egress.log"; p=$PROXY_PID; sleep 0.3; kill "$p" 2>/dev/null; wait "$p" 2>/dev/null || true ) 2> "$tmp/chain/proxy.err"
     [ "$(proxy_list)" = "$tmp/lib/ci-jobvm-allow.list.run" ] \
         || die "self-test: a run made its own list, and the proxy is handed another (got: $(proxy_list))"
+    grep -qF "egress proxy: started on $tmp/lib/ci-jobvm-allow.list.run (" "$tmp/chain/proxy.err" \
+        || die "self-test: the console does not say which list the proxy was started on (got: $(head -1 "$tmp/chain/proxy.err"))"
+    [ "$(sed -n 's/^ci-jobvm: egress proxy: started on .* (\([0-9]*\) entries)$/\1/p' "$tmp/chain/proxy.err")" = "$(grep -cvE '^[[:space:]]*(#|$)' "$tmp/lib/ci-jobvm-allow.list.run")" ] \
+        || die "self-test: the console's count is not the list's"
     ( PATH="$stub:$PATH" LIB=$tmp/lib VM_PATH="$stub:$VM_PATH" ALLOWLIST=$tmp/lib/ci-jobvm-allow.list
       start_proxy 3128 "$tmp/chain/egress.log"; p=$PROXY_PID; sleep 0.3; kill "$p" 2>/dev/null; wait "$p" 2>/dev/null || true )
     [ "$(proxy_list)" = "$tmp/lib/ci-jobvm-allow.list" ] \
