@@ -70,8 +70,8 @@ if [ "$SCRATCH_GB" != 0 ]; then
 # lane prta-overnight 2027-01-01 (owner: poll less, do not hammer the shared 5,000/h REST bucket): the
 # watcher interval is a knob; 15 s was ~2,700 req/h per host. Default 90 s here; the klh repo carries the PR.
 args="$args --interval ${CI_JOBVM_INTERVAL:-90}"
-# ops #841 (the owner's word 2027-01-02 ~10:44Z): HP1 runs up to --max-vm 3 job VMs (HP2 stays at 2)
-args="$args --max-vm ${CI_JOBVM_MAX_VM:-3}"
+# ops #841 (the owner's word 2027-01-02 ~10:44Z — HP1: 3, HP2: 2): the most job VMs the watcher runs here; the default is HP2's 2, HP1 sets CI_JOBVM_MAX_VM=3
+args="$args --max-vm ${CI_JOBVM_MAX_VM:-2}"
 fi
 nohup "$OPS/enter.sh" /bin/sh -c ". $OPS/env.sh && exec bash $WATCH $args --standing-label $LABEL" >> "$LOG/watch.log" 2>&1 < /dev/null &
 say "watcher started for $REPOS (standing label $LABEL${SCRATCH_GB:+; layers on $SCRATCH_DIR capped at $SCRATCH_GB GiB, VM disk $DISK_GB GB}); log $LOG/watch.log; status: $OPS/status.sh"
