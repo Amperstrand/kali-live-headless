@@ -569,6 +569,16 @@ boot or attached read-only". Whether a job VM — untrusted code — may see
 the kit at all, and on which host, is not this tool's to answer; until it
 is answered, the kit reaches a VM in no way built here.
 
+### The CI runner host's start script: `tools/ops-ci/`
+
+HP TG01 is brought up after every boot with `tools/ops-ci/start.sh`, the
+repository's copy of the host's `/toolchain/ops-ci/start.sh`; it starts
+the watcher. The watcher's limits are the host's to set, in the
+environment of that call: `CI_JOBVM_MAX_VM`, the most job VMs at once —
+default `2`, which is HP2's and stays so; **HP1 runs
+`CI_JOBVM_MAX_VM=3`** (the owner's word, 2027-01-02; restart between
+jobs, never while a job VM runs). `tools/ops-ci/README.md` has the table.
+
 ## 4. The hub end
 
 One WireGuard interface on the hub, separate in keys, port and subnet from
