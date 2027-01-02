@@ -43,8 +43,8 @@ fi
 "$OPS/enter.sh" /bin/true
 
 # 3. The tunnel: the CI namespace whose only route is the WireGuard tunnel to
-#    the inr2 hub — this machine's own /32 in it, its key /etc/wireguard/wgci.key in
-#    the chroot (= /toolchain/vmhost/etc/wireguard/wgci.key, persistent).
+#    the inr2 hub — this machine's own /32 in it, its key <the host's wgci.key path>
+#    in the chroot (= the same file under the chroot root on the host, persistent).
 #    net-status exits non-zero when the internet does not report the hub's
 #    pinned address: nothing runs without that (the factory refuses).
 if ! "$OPS/enter.sh" /bin/sh -c ". $OPS/env.sh && bash \$CI_JOBVM net-up && bash \$CI_JOBVM net-status"; then
